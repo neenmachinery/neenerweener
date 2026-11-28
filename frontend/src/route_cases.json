@@ -297,7 +297,7 @@
    "h1": [
     "demo"
    ],
-   "fetched": {
+   "data": {
     "/api/code/demo": {
      "name": "demo",
      "files": [
@@ -305,8 +305,7 @@
      ],
      "readme_html": null
     }
-   },
-   "data": {}
+   }
   },
   {
    "path": "/code/demo/hello.py",
@@ -321,19 +320,20 @@
     "demo/hello.py"
    ],
    "fetched": {
+    "/api/code/demo/file/hello.py": {
+     "path": "hello.py",
+     "html": "<span class=\"line\">print(1)</span>\n"
+    }
+   },
+   "data": {
     "/api/code/demo": {
      "name": "demo",
      "files": [
       "hello.py"
      ],
      "readme_html": null
-    },
-    "/api/code/demo/file/hello.py": {
-     "path": "hello.py",
-     "html": "<span class=\"line\">print(1)</span>\n"
     }
-   },
-   "data": {}
+   }
   },
   {
    "path": "/admin",
