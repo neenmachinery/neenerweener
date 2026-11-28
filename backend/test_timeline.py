@@ -259,6 +259,7 @@ def test_alembic_upgrade_from_empty(database_url):
 def test_alembic_upgrade_down_up_is_repeatable(database_url):
     from alembic import command
     from alembic.config import Config
+    from alembic.script import ScriptDirectory
     from sqlalchemy import create_engine, text
 
     config = Config(str(Path(__file__).with_name('alembic.ini')))
@@ -269,7 +270,7 @@ def test_alembic_upgrade_down_up_is_repeatable(database_url):
     engine = create_engine(database_url)
     try:
         with engine.connect() as connection:
-            assert connection.execute(text('select version_num from alembic_version')).scalar() == '012_post_annotations'
+            assert connection.execute(text('select version_num from alembic_version')).scalar() == ScriptDirectory.from_config(config).get_current_head()
     finally:
         engine.dispose()
         app.configure_logging()

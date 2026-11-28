@@ -49,7 +49,31 @@ def test_refuses_database_not_named_test_before_connecting():
 def test_ci_without_database_url_fails_instead_of_skipping():
     result, _ = run_pytest("test_posts.py", CI="true")
     assert result.returncode != 0
-    assert "DATABASE_URL is not set under CI" in result.stderr
+    assert "DATABASE_URL is not set under CI" in result.stdout + result.stderr
+
+
+def test_ci_without_database_url_passes_when_no_database_tests_are_collected():
+    result, _ = run_pytest("test_sshsig_portable.py", CI="true")
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_ci_false_counts_as_not_ci():
+    result, _ = run_pytest("test_posts.py", CI="false")
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_refuses_query_dbname_not_named_test_before_connecting():
+    result, attempts = run_pytest("test_admin_moderation.py", "ween_test?dbname=ween_prod")
+    assert attempts == 0
+    assert result.returncode != 0
+    assert "refusing to run tests against database 'ween_prod'" in result.stderr
+
+
+def test_malformed_database_url_exits_cleanly():
+    result, _ = run_pytest("test_posts.py", DATABASE_URL="garbage")
+    assert result.returncode != 0
+    assert "INTERNALERROR" not in result.stdout + result.stderr
+    assert "DATABASE_URL is not a valid database URL" in result.stderr
 
 
 def test_test_database_is_allowed_to_connect():
