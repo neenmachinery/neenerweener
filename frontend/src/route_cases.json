@@ -210,8 +210,7 @@
    "status": 200,
    "noindex": false,
    "page": {
-    "kind": "canvas",
-    "chrome": false
+    "kind": "canvas"
    },
    "data": {
     "/api/canvas": {
