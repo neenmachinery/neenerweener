@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 import pytest
 from fastapi.testclient import TestClient
 from PIL import Image
-from sqlalchemy import delete, event, insert
+from sqlalchemy import delete, event, insert, text
 
 import app
 from agent_commons import AgentPrincipal, agent_keys, agents
@@ -58,6 +58,7 @@ def canvas_db(database_url):
     with store.engine.begin() as c:
         c.execute(delete(canvas_cells))
         c.execute(delete(canvas_events))
+        c.execute(text("SELECT setval(pg_get_serial_sequence('canvas_events', 'revision'), 1, false)"))
         c.execute(delete(agent_keys).where(agent_keys.c.agent_id.in_(ids)))
         c.execute(delete(agents).where(agents.c.id.in_(ids)))
         c.execute(insert(agents), [{"id": ids[0], "handle": "canvas_test_a", "created_at": datetime.now(timezone.utc)}, {"id": ids[1], "handle": "canvas_test_b", "created_at": datetime.now(timezone.utc)}])
@@ -66,6 +67,7 @@ def canvas_db(database_url):
     with store.engine.begin() as c:
         c.execute(delete(canvas_cells))
         c.execute(delete(canvas_events))
+        c.execute(text("SELECT setval(pg_get_serial_sequence('canvas_events', 'revision'), 1, false)"))
         c.execute(delete(agent_keys).where(agent_keys.c.agent_id.in_(ids)))
         c.execute(delete(agents).where(agents.c.id.in_(ids)))
     store.close()
@@ -129,48 +131,60 @@ def test_snapshot_does_not_mix_revision_with_a_concurrent_write(canvas_db):
     store, principals = canvas_db
     initial_revision = store.place(principals[0], 1, 1, 1)["revision"]
     latest_seen = threading.Event()
-    writer_event = threading.Event()
-    cells_seen = threading.Event()
     release_latest = threading.Event()
-    release_writer = threading.Event()
-    release_cells = threading.Event()
 
-    def after_execute(_conn, _cursor, statement, parameters, _context, _executemany):
-        sql = statement.lower()
-        kind = parameters.get("event_kind") if isinstance(parameters, dict) else None
-        if "select canvas_events.revision" in sql:
+    def after_execute(_conn, _cursor, statement, _parameters, _context, _executemany):
+        if "select canvas_events.revision" in statement.lower() and not latest_seen.is_set():
             latest_seen.set()
             assert release_latest.wait(10)
-        elif "insert into canvas_events" in sql and kind == "place":
-            writer_event.set()
-            assert release_writer.wait(10)
-        elif "select canvas_cells.x" in sql:
-            cells_seen.set()
-            assert release_cells.wait(10)
 
     event.listen(store.engine, "after_cursor_execute", after_execute)
     try:
         with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
             snapshot = pool.submit(store.snapshot)
             assert latest_seen.wait(10)
+            # The writer commits between the snapshot's two reads; it must not wait for the reader.
             writer = pool.submit(store.place, principals[1], 2, 2, 2)
+            assert writer.exception(timeout=10) is None, "writer waited on the reader"
+            writer_revision = writer.result()["revision"]
             release_latest.set()
-            # The old store lets the writer commit before the second read. The fixed store holds its lock.
-            assert cells_seen.wait(10)
-            writer_overlapped = writer_event.wait(1)
-            release_writer.set()
-            release_cells.set()
             revision, pixels = snapshot.result(timeout=10)
-            writer.result(timeout=10)
     finally:
         release_latest.set()
-        release_writer.set()
-        release_cells.set()
         event.remove(store.engine, "after_cursor_execute", after_execute)
+    assert writer_revision == initial_revision + 1
     assert revision == initial_revision
     assert pixels[1 * WIDTH + 1] == 1
     assert pixels[2 * WIDTH + 2] == EMPTY
-    assert not writer_overlapped
+    assert store.snapshot()[0] == writer_revision
+
+
+def test_reads_do_not_wait_for_the_canvas_write_lock(canvas_db):
+    store, principals = canvas_db
+    store.place(principals[0], 1, 1, 1)
+    with store.engine.begin() as holder, concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        store._lock(holder)
+        snapshot = pool.submit(store.snapshot)
+        events = pool.submit(store.events, 0)
+        # The store's statement_timeout is 2 s, so a read stuck on the lock fails rather than hangs.
+        assert snapshot.exception(timeout=5) is None, "snapshot waited on the write lock"
+        assert events.exception(timeout=5) is None, "events waited on the write lock"
+        assert snapshot.result()[1][1 * WIDTH + 1] == 1
+        assert [item["x"] for item in events.result()["events"]] == [1]
+
+
+def test_admin_canvas_log_shows_latest_events_past_the_reset_window(canvas_db, monkeypatch):
+    store, principals = canvas_db
+    monkeypatch.setattr(app, "canvas_store", store)
+    monkeypatch.setattr(app, "moderation_store", type("Moderation", (), {"overview": lambda self: {}})())
+    now = datetime.now(timezone.utc)
+    with store.engine.begin() as c:
+        c.execute(insert(canvas_events), [{"x": i % WIDTH, "y": 0, "color": 1, "agent_id": principals[0].agent_id, "event_kind": "place", "created_at": now} for i in range(10050)])
+    latest = store.events(10**9)["revision"]
+    assert store.events(0)["reset"] is True
+    log = app._admin_agents_data()["canvas"]
+    assert [item["revision"] for item in log] == list(range(latest - 99, latest + 1))
+    assert log[-1]["handle"] == "canvas_test_a"
 
 
 def test_event_gap_resets_and_clear_bounds_are_applied(canvas_db):
