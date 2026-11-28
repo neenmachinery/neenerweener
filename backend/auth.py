@@ -296,6 +296,14 @@ class AuthStore:
             if identity.ip is not None:
                 cleared.append(identity.ip)
             connection.execute(delete(admin_login_failures).where(admin_login_failures.c.bucket_key.in_(cleared)))
+            # Login reserves one global failure before verify; a success gives it back.
+            is_global = (admin_login_failures.c.bucket_key == identity.global_) & (admin_login_failures.c.bucket_type == "global")
+            connection.execute(delete(admin_login_failures).where(is_global, admin_login_failures.c.failure_count == 1))
+            connection.execute(
+                admin_login_failures.update()
+                .where(is_global)
+                .values(failure_count=admin_login_failures.c.failure_count - 1)
+            )
             connection.execute(
                 insert(admin_sessions).values(
                     token_digest=token_digest(token),
