@@ -225,7 +225,7 @@ def test_login_rejects_unencodable_password_like_wrong_password(configured_app, 
     client = make_client(base_url="http://127.0.0.1")
 
     def attempt(value, ip):
-        headers = {"Origin": "http://127.0.0.1", "X-Forwarded-For": ip}
+        headers = {"Origin": "http://127.0.0.1", "X-Real-IP": ip}
         if "\ud800" in value:
             headers["Content-Type"] = "application/json"
             return client.post(
@@ -769,58 +769,39 @@ def test_admin_schema_errors_are_generic_and_no_store(configured_app, make_clien
 
 
 def rate_identity(ip: str | None = None, key: bytes = b"r" * 32) -> RateIdentity:
-    headers = [] if ip is None else [(b"x-forwarded-for", ip.encode())]
+    headers = [] if ip is None else [(b"x-real-ip", ip.encode())]
     return RateIdentity.from_headers(key, headers)
 
 
-def test_rightmost_forwarded_ip_wins_over_malicious_prefix(configured_app, make_client):
-    password, _, _ = configured_app
-    client = make_client(base_url="http://127.0.0.1")
-    for index in range(5):
-        response = client.post(
-            "/api/admin/login",
-            headers={
-                "Origin": "http://127.0.0.1",
-                "X-Forwarded-For": f"203.0.113.{index}, 198.51.100.10",
-            },
-            json={"password": password + secrets.token_hex(2)},
-        )
-        assert response.status_code == 401
-    limited = client.post(
-        "/api/admin/login",
-        headers={"Origin": "http://127.0.0.1", "X-Forwarded-For": "192.0.2.2, 198.51.100.10"},
-        json={"password": password + secrets.token_hex(2)},
-    )
-    assert limited.status_code == 429
-    assert limited.headers["Retry-After"].isdigit()
-    assert 1 <= int(limited.headers["Retry-After"]) <= 15 * 60
+def edge_headers(client_ip: str) -> dict[str, str]:
+    # What Railway's edge sends: XFF ends in a CDN node many visitors share; X-Real-IP is the client.
+    return {"Origin": "http://127.0.0.1", "X-Forwarded-For": f"{client_ip}, 198.51.100.200", "X-Real-IP": client_ip}
 
 
-def test_changing_rightmost_ip_uses_a_new_ip_bucket(configured_app, make_client):
+def test_clients_behind_one_cdn_node_get_separate_ip_buckets(configured_app, make_client):
     password, _, _ = configured_app
     client = make_client(base_url="http://127.0.0.1")
     for _ in range(5):
         response = client.post(
-            "/api/admin/login",
-            headers={"Origin": "http://127.0.0.1", "X-Forwarded-For": "malicious, 198.51.100.10"},
-            json={"password": password + secrets.token_hex(2)},
+            "/api/admin/login", headers=edge_headers("203.0.113.1"), json={"password": password + secrets.token_hex(2)}
         )
         assert response.status_code == 401
-    response = client.post(
-        "/api/admin/login",
-        headers={"Origin": "http://127.0.0.1", "X-Forwarded-For": "malicious, 198.51.100.11"},
-        json={"password": password + secrets.token_hex(2)},
+    limited = client.post(
+        "/api/admin/login", headers=edge_headers("203.0.113.1"), json={"password": password + secrets.token_hex(2)}
     )
-    assert response.status_code == 401
+    assert limited.status_code == 429
+    assert limited.headers["Retry-After"].isdigit()
+    assert 1 <= int(limited.headers["Retry-After"]) <= 15 * 60
+    other = client.post("/api/admin/login", headers=edge_headers("203.0.113.2"), json={"password": password})
+    assert other.status_code == 204, "a second client behind the same CDN node must not share the first one's lockout"
 
 
-def test_repeated_forwarded_fields_use_final_item():
+def test_repeated_real_ip_fields_skip_only_ip():
     identity = RateIdentity.from_headers(
         b"r" * 32,
-        [(b"x-forwarded-for", b"192.0.2.1"), (b"X-Forwarded-For", b"bad, 2001:0db8::1")],
+        [(b"x-forwarded-for", b"192.0.2.1, 198.51.100.200"), (b"x-real-ip", b"192.0.2.1"), (b"X-Real-IP", b"2001:db8::1")],
     )
-    assert identity.ip == rate_identity("2001:db8::1").ip
-    assert identity.ip != rate_identity("192.0.2.1").ip
+    assert identity.ip is None
 
 
 @pytest.mark.parametrize(
@@ -830,12 +811,12 @@ def test_repeated_forwarded_fields_use_final_item():
         (" 2001:0db8:0:0::1 ", "2001:db8::1"),
     ],
 )
-def test_forwarded_ip_is_canonical(value, canonical):
+def test_real_ip_is_canonical(value, canonical):
     assert rate_identity(value).ip == rate_identity(canonical).ip
 
 
 @pytest.mark.parametrize("value", [None, "", "unknown", '"192.0.2.1"', "192.0.2.1:80", "[2001:db8::1]", "fe80::1%eth0", "192.0.2.1\x00"])
-def test_missing_or_malformed_forwarded_ip_skips_only_ip(value):
+def test_missing_or_malformed_real_ip_skips_only_ip(value):
     identity = rate_identity(value)
     assert identity.ip is None
     assert [bucket_type for bucket_type, _key, _limit in identity.buckets()] == ["account", "global"]
@@ -849,7 +830,7 @@ def test_successful_login_clears_ip_but_not_global(configured_app, make_client):
     client = make_client(base_url="http://127.0.0.1")
     response = client.post(
         "/api/admin/login",
-        headers={"Origin": "http://127.0.0.1", "X-Forwarded-For": "198.51.100.8"},
+        headers={"Origin": "http://127.0.0.1", "X-Real-IP": "198.51.100.8"},
         json={"password": password},
     )
     assert response.status_code == 204
@@ -868,7 +849,7 @@ def test_rotating_ips_do_not_lock_out_another_ip(configured_app, make_client):
     client = make_client(base_url="http://127.0.0.1")
     response = client.post(
         "/api/admin/login",
-        headers={"Origin": "http://127.0.0.1", "X-Forwarded-For": "203.0.113.1"},
+        headers={"Origin": "http://127.0.0.1", "X-Real-IP": "203.0.113.1"},
         json={"password": password},
     )
     assert response.status_code == 204
@@ -1038,7 +1019,7 @@ def _wrong_login(make_client, ip):
     client = make_client(base_url="http://127.0.0.1")
     return client.post(
         "/api/admin/login",
-        headers={"Origin": "http://127.0.0.1", "X-Forwarded-For": ip},
+        headers={"Origin": "http://127.0.0.1", "X-Real-IP": ip},
         json={"password": "wrong"},
     )
 
@@ -1098,7 +1079,7 @@ def test_correct_login_after_wrong_ones_clears_reservations(configured_app, make
     client = make_client(base_url="http://127.0.0.1")
     response = client.post(
         "/api/admin/login",
-        headers={"Origin": "http://127.0.0.1", "X-Forwarded-For": "198.51.100.80"},
+        headers={"Origin": "http://127.0.0.1", "X-Real-IP": "198.51.100.80"},
         json={"password": password},
     )
     assert response.status_code == 204

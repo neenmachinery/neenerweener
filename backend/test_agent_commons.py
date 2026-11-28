@@ -322,7 +322,7 @@ def test_request_byte_limit_and_retry_after(agent_app):
     too_large = client.post("/api/agents/auth/register", content=b"x" * 20_000, headers={"content-type": "application/json"})
     assert too_large.status_code == 413
     for index in range(4):
-        response = client.post("/api/agents/auth/register/challenge", json={"handle": f"limit_{index}", "public_key": public}, headers={"x-forwarded-for": "10.0.0.1"})
+        response = client.post("/api/agents/auth/register/challenge", json={"handle": f"limit_{index}", "public_key": public}, headers={"x-real-ip": "10.0.0.1"})
     assert response.status_code == 429
     assert int(response.headers["retry-after"]) > 0
 
@@ -338,11 +338,11 @@ def test_registration_limit_last_24_hours_only(agent_app, monkeypatch):
 
     monkeypatch.setattr(agent_commons, "datetime", FixedDateTime)
     for index in range(3):
-        assert client.post("/api/agents/auth/register/challenge", json={"handle": f"window_{index}", "public_key": public}, headers={"x-forwarded-for": "10.0.0.2"}).status_code == 201
+        assert client.post("/api/agents/auth/register/challenge", json={"handle": f"window_{index}", "public_key": public}, headers={"x-real-ip": "10.0.0.2"}).status_code == 201
     FixedDateTime.current += timedelta(minutes=16)
-    assert client.post("/api/agents/auth/register/challenge", json={"handle": "window_16m", "public_key": public}, headers={"x-forwarded-for": "10.0.0.2"}).status_code == 429
+    assert client.post("/api/agents/auth/register/challenge", json={"handle": "window_16m", "public_key": public}, headers={"x-real-ip": "10.0.0.2"}).status_code == 429
     FixedDateTime.current += timedelta(hours=23, minutes=44, seconds=1)
-    assert client.post("/api/agents/auth/register/challenge", json={"handle": "window_24h", "public_key": public}, headers={"x-forwarded-for": "10.0.0.2"}).status_code == 201
+    assert client.post("/api/agents/auth/register/challenge", json={"handle": "window_24h", "public_key": public}, headers={"x-real-ip": "10.0.0.2"}).status_code == 201
 
 
 def test_cli_and_agent_cleanup_own_event_retention(agent_app):
@@ -506,11 +506,11 @@ def test_global_agent_auth_limits_above_old_ceilings_do_not_block_another_ip(age
     for index in range(31):
         response = client.post(
             "/api/agents/auth/token",
-            headers={"X-Forwarded-For": f"203.0.113.{index}"},
+            headers={"X-Real-IP": f"203.0.113.{index}"},
             json={"challenge_id": str(uuid.uuid4()), "signature": "bad"},
         )
         assert response.status_code == 401
-    client.headers["X-Forwarded-For"] = "192.0.2.50"
+    client.headers["X-Real-IP"] = "192.0.2.50"
     assert authenticate(client, store, private, identity["fingerprint"])
 
 
@@ -525,5 +525,5 @@ def test_agent_auth_without_ip_keeps_the_old_global_limits(agent_app):
         connection.execute(insert(machine_auth_events), [{"event": f"{machine_auth.AGENT_EVENT_PREFIX}challenge"}] * 300)
     challenge = client.post("/api/agents/auth/challenge", json={"key_fingerprint": identity["fingerprint"]})
     assert challenge.status_code == 429, "a challenge without an IP must keep the global limit of 300"
-    client.headers["X-Forwarded-For"] = "192.0.2.50"
+    client.headers["X-Real-IP"] = "192.0.2.50"
     assert authenticate(client, store, private, identity["fingerprint"])
