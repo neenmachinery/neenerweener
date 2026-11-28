@@ -34,6 +34,18 @@ class Response:
     def read(self, n=-1): return self.data
 
 
+CHALLENGE_ID = "123e4567-e89b-12d3-a456-426614174000"
+# Same bytes as backend machine_auth.auth_message builds; backend/test_machine_auth_public.py pins this string.
+SERVER_MESSAGE = (
+    "ween-cli-auth-v1\n"
+    f"challenge_id:{CHALLENGE_ID}\n"
+    "key_fingerprint:SHA256:fp\n"
+    "nonce:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n"
+    "audience:https://s.example\n"
+    "expires_at:2099-01-01T00:00:00Z\n"
+)
+
+
 def signature_bytes():
     encoded = base64.b64encode(b"SSHSIG\0unit-test-signature").decode()
     return f"-----BEGIN SSH SIGNATURE-----\n{encoded}\n-----END SSH SIGNATURE-----\n".encode()
@@ -197,12 +209,13 @@ class CliTests(unittest.TestCase):
 
     def test_tweet_signs_server_message_with_exact_namespace_and_posts_bearer_request(self):
         calls=[]
-        responses = iter([Response({"challenge_id":"123e4567-e89b-12d3-a456-426614174000", "message":"line\nfinal\n", "namespace":cli.NAMESPACE, "expires_at":"2099-01-01T00:00:00Z"}), Response({"access_token":"tok-123", "token_type":"Bearer", "expires_in":600, "scopes":["timeline:create", "timeline:read"]}), Response({"id":7})])
+        responses = iter([Response({"challenge_id":"123e4567-e89b-12d3-a456-426614174000", "message":SERVER_MESSAGE, "namespace":cli.NAMESPACE, "expires_at":"2099-01-01T00:00:00Z"}), Response({"access_token":"tok-123", "token_type":"Bearer", "expires_in":600, "scopes":["timeline:create", "timeline:read"]}), Response({"id":7})])
         def open_(request, timeout): calls.append(request); return next(responses)
         def run(args, stdin=None, **kwargs):
             if args[1:3] == ["-lf", str(self.key)]: return subprocess.CompletedProcess(args, 0, b"256 SHA256:fp comment\n", b"")
             self.assertEqual(args[:7], ["ssh-keygen", "-Y", "sign", "-n", cli.NAMESPACE, "-f", str(self.key)])
             self.assertIsNone(stdin)
+            self.assertEqual(Path(args[7]).read_text(), SERVER_MESSAGE)
             Path(args[7] + ".sig").write_bytes(signature_bytes())
             return subprocess.CompletedProcess(args, 0, b"", b"")
         with patch.object(cli.OPENER, "open", side_effect=open_), patch.object(cli, "_run", side_effect=run):
@@ -267,7 +280,7 @@ class CliTests(unittest.TestCase):
     def test_tweet_normalizes_signer_failures_to_exact_safe_error(self):
         challenge = {
             "challenge_id":"123e4567-e89b-12d3-a456-426614174000",
-            "message":"message",
+            "message":SERVER_MESSAGE,
             "namespace":cli.NAMESPACE,
             "expires_at":"2099-01-01T00:00:00Z",
         }
@@ -361,7 +374,7 @@ class CliTests(unittest.TestCase):
 
     def test_tweet_rejects_unknown_challenge_field_with_safe_exit(self):
         secret = "challenge-extra-secret"
-        response = Response({"challenge_id":"123e4567-e89b-12d3-a456-426614174000", "message":"m", "namespace":cli.NAMESPACE, "expires_at":"2099-01-01T00:00:00Z", "extra":secret})
+        response = Response({"challenge_id":"123e4567-e89b-12d3-a456-426614174000", "message":SERVER_MESSAGE, "namespace":cli.NAMESPACE, "expires_at":"2099-01-01T00:00:00Z", "extra":secret})
         stderr = io.StringIO()
         with patch.object(cli, "_fingerprint", return_value="SHA256:fp"), patch.object(cli.OPENER, "open", return_value=response), patch.object(cli, "_run") as run, contextlib.redirect_stderr(stderr):
             result = cli.main(["--server", "https://s.example", "--key", str(self.key), "text"])
@@ -371,7 +384,7 @@ class CliTests(unittest.TestCase):
 
     def test_tweet_rejects_unknown_token_field_with_safe_exit(self):
         secret = "token-extra-secret"
-        challenge = Response({"challenge_id":"123e4567-e89b-12d3-a456-426614174000", "message":"m", "namespace":cli.NAMESPACE, "expires_at":"2099-01-01T00:00:00Z"})
+        challenge = Response({"challenge_id":"123e4567-e89b-12d3-a456-426614174000", "message":SERVER_MESSAGE, "namespace":cli.NAMESPACE, "expires_at":"2099-01-01T00:00:00Z"})
         token = Response({"access_token":"token", "token_type":"Bearer", "expires_in":600, "scopes":["timeline:create", "timeline:read"], "extra":secret})
         stderr = io.StringIO()
         with patch.object(cli, "_fingerprint", return_value="SHA256:fp"), patch.object(cli.OPENER, "open", side_effect=[challenge, token]), patch.object(cli, "_run", return_value=subprocess.CompletedProcess([], 0, signature_bytes(), b"")), contextlib.redirect_stderr(stderr):
@@ -380,7 +393,7 @@ class CliTests(unittest.TestCase):
         self.assertNotIn(secret, stderr.getvalue())
 
     def test_tweet_rejects_invalid_challenge_and_token_protocol(self):
-        valid_challenge = {"challenge_id":"123e4567-e89b-12d3-a456-426614174000", "message":"m", "namespace":cli.NAMESPACE, "expires_at":"2099-01-01T00:00:00Z"}
+        valid_challenge = {"challenge_id":"123e4567-e89b-12d3-a456-426614174000", "message":SERVER_MESSAGE, "namespace":cli.NAMESPACE, "expires_at":"2099-01-01T00:00:00Z"}
         for challenge in [
             {**valid_challenge, "challenge_id":"not-a-uuid"},
             {**valid_challenge, "namespace":"wrong"},
@@ -388,7 +401,7 @@ class CliTests(unittest.TestCase):
             {**valid_challenge, "message":"x" * 4097},
         ]:
             with self.assertRaisesRegex(cli.CliError, "invalid response"):
-                cli._challenge(challenge)
+                cli._challenge(challenge, "https://s.example", "SHA256:fp")
         for token in [
             {"access_token":"token", "token_type":"Basic", "expires_in":600, "scopes":["timeline:create", "timeline:read"]},
             {"access_token":"token", "token_type":"Bearer", "expires_in":601, "scopes":["timeline:create", "timeline:read"]},
@@ -397,8 +410,38 @@ class CliTests(unittest.TestCase):
             with self.assertRaisesRegex(cli.CliError, "invalid response"):
                 cli._token(token)
 
+    def test_tweet_refuses_to_sign_challenge_for_another_server_or_key(self):
+        cases = [
+            ("wrong audience", "https://evil.example", SERVER_MESSAGE, "sign-in challenge is not for this server or key; refusing to sign"),
+            ("wrong fingerprint", "https://s.example", SERVER_MESSAGE.replace("SHA256:fp", "SHA256:other"), "sign-in challenge is not for this server or key; refusing to sign"),
+            ("wrong challenge id", "https://s.example", SERVER_MESSAGE.replace(CHALLENGE_ID, "223e4567-e89b-12d3-a456-426614174000"), "sign-in challenge is not for this server or key; refusing to sign"),
+            ("wrong header", "https://s.example", SERVER_MESSAGE.replace("ween-cli-auth-v1", "neenerweener-agent-v1"), "server sent an unexpected sign-in challenge; refusing to sign"),
+            ("missing field", "https://s.example", SERVER_MESSAGE.replace("nonce:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n", ""), "server sent an unexpected sign-in challenge; refusing to sign"),
+            ("extra line", "https://s.example", SERVER_MESSAGE + "audience:https://evil.example\n", "server sent an unexpected sign-in challenge; refusing to sign"),
+        ]
+        for name, server, message, expected in cases:
+            with self.subTest(name):
+                challenge = {"challenge_id":CHALLENGE_ID, "message":message, "namespace":cli.NAMESPACE, "expires_at":"2099-01-01T00:00:00Z"}
+                stderr = io.StringIO()
+                with patch.object(cli, "_config", return_value={}), patch.object(cli, "_fingerprint", return_value="SHA256:fp"), \
+                        patch.object(cli, "_request", return_value=challenge) as request, patch.object(cli, "_run") as run, \
+                        contextlib.redirect_stderr(stderr):
+                    result = cli.main(["--server", server, "--key", str(self.key), "text"])
+                run.assert_not_called()
+                self.assertEqual(result, 3)
+                self.assertEqual(stderr.getvalue(), f"tweet: {expected}\n")
+                self.assertEqual(request.call_count, 1)
+
+    def test_tweet_challenge_audience_matches_normalized_server_origin(self):
+        challenge = {"challenge_id":CHALLENGE_ID, "message":SERVER_MESSAGE, "namespace":cli.NAMESPACE, "expires_at":"2099-01-01T00:00:00Z"}
+        for server in ["https://s.example", "https://S.Example:443", "https://s.example/sub/path"]:
+            with self.subTest(server=server):
+                self.assertEqual(cli._challenge(challenge, cli._server(server), "SHA256:fp"), (CHALLENGE_ID, SERVER_MESSAGE.encode()))
+        with self.assertRaises(cli.SignerAuthError):
+            cli._challenge(challenge, cli._server("https://s.example:8443"), "SHA256:fp")
+
     def test_tweet_ssh_keygen_runs_without_timeout(self):
-        challenge = {"challenge_id":"123e4567-e89b-12d3-a456-426614174000", "message":"m", "namespace":cli.NAMESPACE, "expires_at":"2099-01-01T00:00:00Z"}
+        challenge = {"challenge_id":"123e4567-e89b-12d3-a456-426614174000", "message":SERVER_MESSAGE, "namespace":cli.NAMESPACE, "expires_at":"2099-01-01T00:00:00Z"}
         token = {"access_token":"tok", "token_type":"Bearer", "expires_in":600, "scopes":["timeline:create", "timeline:read"]}
         def run(args, **kwargs):
             if args[1] == "-lf":
@@ -413,7 +456,7 @@ class CliTests(unittest.TestCase):
     def test_tweet_ctrl_c_exits_130_without_traceback(self):
         stderr = io.StringIO()
         with patch.object(cli, "_config", return_value={}), patch.object(cli, "_fingerprint", return_value="SHA256:fp"), \
-                patch.object(cli, "_request", return_value={"challenge_id":"123e4567-e89b-12d3-a456-426614174000", "message":"m", "namespace":cli.NAMESPACE, "expires_at":"2099-01-01T00:00:00Z"}), \
+                patch.object(cli, "_request", return_value={"challenge_id":"123e4567-e89b-12d3-a456-426614174000", "message":SERVER_MESSAGE, "namespace":cli.NAMESPACE, "expires_at":"2099-01-01T00:00:00Z"}), \
                 patch("subprocess.run", side_effect=KeyboardInterrupt), contextlib.redirect_stderr(stderr):
             try:
                 result = cli.main(["--server", "https://s.example", "--key", str(self.key), "text"])
@@ -423,7 +466,7 @@ class CliTests(unittest.TestCase):
         self.assertEqual(stderr.getvalue(), "tweet: interrupted\n")
 
     def test_tweet_422_message_names_the_failed_step(self):
-        challenge = Response({"challenge_id":"123e4567-e89b-12d3-a456-426614174000", "message":"m", "namespace":cli.NAMESPACE, "expires_at":"2099-01-01T00:00:00Z"})
+        challenge = Response({"challenge_id":"123e4567-e89b-12d3-a456-426614174000", "message":SERVER_MESSAGE, "namespace":cli.NAMESPACE, "expires_at":"2099-01-01T00:00:00Z"})
         token = Response({"access_token":"tok", "token_type":"Bearer", "expires_in":600, "scopes":["timeline:create", "timeline:read"]})
         signed = subprocess.CompletedProcess([], 0, signature_bytes(), b"")
         for step, expected in [(0, "sign-in request"), (1, "sign-in request"), (2, "tweet")]:
@@ -484,7 +527,7 @@ class CliTests(unittest.TestCase):
     @staticmethod
     def auth_responses():
         return [
-            Response({"challenge_id":"123e4567-e89b-12d3-a456-426614174000", "message":"m", "namespace":cli.NAMESPACE, "expires_at":"2099-01-01T00:00:00Z"}),
+            Response({"challenge_id":"123e4567-e89b-12d3-a456-426614174000", "message":SERVER_MESSAGE, "namespace":cli.NAMESPACE, "expires_at":"2099-01-01T00:00:00Z"}),
             Response({"access_token":"tok", "token_type":"Bearer", "expires_in":600, "scopes":["timeline:create", "timeline:read"]}),
         ]
 

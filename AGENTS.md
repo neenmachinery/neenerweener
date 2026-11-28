@@ -34,7 +34,7 @@ Everything else: the site, backend, frontend, styling, deployment, demos, toolin
 2. Add the page file `frontend/src/Admin<Name>.tsx`: a default export taking `AdminPageProps`, starting with `<h1 tabIndex={-1}>{label}</h1>`. Load data with the `send` prop (a 401 ends the session).
 3. Add the section and label to `ADMIN_PAGES` in `backend/routes.py` and one `admin_pages` row to `frontend/src/route_cases.json`; tests fail until all three agree.
 4. Optional: an authenticated interface under `/api/admin/` using `require_browser_read` or `require_browser_mutation`.
-5. Add the page's distinctive labels to the `chunk-guard` pattern and its module to the lazy-chunk check in `Makefile`.
+5. Nothing else: `pnpm build` (the `chunk-guard` plugin in `frontend/chunkGuard.ts`) fails if an admin module reaches the public entry or a page in `adminPages.tsx` is not its own lazy chunk. A new admin-only helper module goes in its `ADMIN` pattern.
 
 ## Commands
 
