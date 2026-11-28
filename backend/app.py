@@ -4,6 +4,7 @@ import logging
 import os
 import posixpath
 import re
+import threading
 import time
 import uuid
 from contextlib import asynccontextmanager
@@ -967,6 +968,12 @@ def admin_session(request: Request, response: Response):
     return {"authenticated": True, "csrf_token": session.csrf_token}
 
 
+# Each argon2 verify takes 64 MiB; bound how many run at once in this process.
+LOGIN_VERIFY_CONCURRENCY = 2
+LOGIN_VERIFY_WAIT_SECONDS = 2.0
+_LOGIN_VERIFY_SLOTS = threading.BoundedSemaphore(LOGIN_VERIFY_CONCURRENCY)
+
+
 @app.post("/api/admin/login", status_code=204)
 def admin_login(payload: LoginRequest, request: Request, response: Response):
     config = _admin_config()
@@ -981,17 +988,19 @@ def admin_login(payload: LoginRequest, request: Request, response: Response):
     if identity is None:
         raise HTTPException(401, "invalid credentials")
     try:
-        retry = auth_store.retry_after(identity)
+        # Count the attempt as a failure before argon2, so parallel guesses cannot all pass the check; success clears it.
+        retry = auth_store.record_failure(identity)
         if retry is not None:
             raise HTTPException(429, "too many login attempts", headers={"Retry-After": str(retry)})
+        if not _LOGIN_VERIFY_SLOTS.acquire(timeout=LOGIN_VERIFY_WAIT_SECONDS):
+            raise HTTPException(429, "too many login attempts", headers={"Retry-After": "1"})
         try:
             verified = verify_password(payload.password, config.password_hash)
         except UnicodeEncodeError:
             verified = False
+        finally:
+            _LOGIN_VERIFY_SLOTS.release()
         if not verified:
-            retry = auth_store.record_failure(identity)
-            if retry is not None:
-                raise HTTPException(429, "too many login attempts", headers={"Retry-After": str(retry)})
             raise HTTPException(401, "invalid credentials")
         token, session = auth_store.create_session(config.password_hash or "", identity)
     except HTTPException:
