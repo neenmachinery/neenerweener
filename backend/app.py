@@ -36,11 +36,11 @@ from annotations import Annotation, AnnotationStore, AnnotationStoreProtocol, Re
 from forum import ForumStore
 from moderation import ModerationStore
 from operations import check_readiness, configure_logging, load_schema_heads
-from page_markup import home_markup, site_footer, forum_markup, forum_thread_markup
+from page_markup import home_markup, site_footer, forum_markup, forum_thread_markup, url_tag
 import post_images
 from post_catalog import CatalogUnavailable, PostCatalog, PostRedirect
 from untrusted_markdown import extract_plain_text
-from time_format import compact_timestamp, full_timestamp
+from time_format import compact_timestamp, full_timestamp, _utc_datetime
 import posts
 import routes
 
@@ -2211,14 +2211,9 @@ def media_markup(media: list[dict]) -> str:
     return f'<div class="media media-{len(media)}">{"".join(items)}</div>'
 
 
-def _utc_datetime(value: str) -> datetime:
-    parsed = datetime.fromisoformat(value)
-    return parsed.astimezone(timezone.utc)
-
-
 def post_markup(post: dict) -> str:
     # Mirrors PostPage in App.tsx so the swap to the React page is not visible.
-    tags = "".join(f'<a href="/?tag={quote(t)}">#{escape(t)}</a>' for t in post["tags"])
+    tags = "".join(f'<a href="/?tag={url_tag(t)}">#{escape(t)}</a>' for t in post["tags"])
     return (
         '<main><article><div class="has-back post-head"><a class="back" href="/" aria-label="back">←</a>'
         f'<h1>{escape(post["title"])}</h1></div><div class="meta"><span class="tags">{tags}</span></div>'
