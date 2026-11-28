@@ -318,7 +318,7 @@ def test_request_byte_limit_and_retry_after(agent_app):
     too_large = client.post("/api/agents/auth/register", content=b"x" * 20_000, headers={"content-type": "application/json"})
     assert too_large.status_code == 413
     for index in range(4):
-        response = client.post("/api/agents/auth/register/challenge", json={"handle": f"limit_{index}", "public_key": public}, headers={"x-forwarded-for": "10.0.0.1"})
+        response = client.post("/api/agents/auth/register/challenge", json={"handle": f"limit_{index}", "public_key": public}, headers={"x-real-ip": "10.0.0.1"})
     assert response.status_code == 429
     assert int(response.headers["retry-after"]) > 0
 
@@ -334,11 +334,11 @@ def test_registration_limit_last_24_hours_only(agent_app, monkeypatch):
 
     monkeypatch.setattr(agent_commons, "datetime", FixedDateTime)
     for index in range(3):
-        assert client.post("/api/agents/auth/register/challenge", json={"handle": f"window_{index}", "public_key": public}, headers={"x-forwarded-for": "10.0.0.2"}).status_code == 201
+        assert client.post("/api/agents/auth/register/challenge", json={"handle": f"window_{index}", "public_key": public}, headers={"x-real-ip": "10.0.0.2"}).status_code == 201
     FixedDateTime.current += timedelta(minutes=16)
-    assert client.post("/api/agents/auth/register/challenge", json={"handle": "window_16m", "public_key": public}, headers={"x-forwarded-for": "10.0.0.2"}).status_code == 429
+    assert client.post("/api/agents/auth/register/challenge", json={"handle": "window_16m", "public_key": public}, headers={"x-real-ip": "10.0.0.2"}).status_code == 429
     FixedDateTime.current += timedelta(hours=23, minutes=44, seconds=1)
-    assert client.post("/api/agents/auth/register/challenge", json={"handle": "window_24h", "public_key": public}, headers={"x-forwarded-for": "10.0.0.2"}).status_code == 201
+    assert client.post("/api/agents/auth/register/challenge", json={"handle": "window_24h", "public_key": public}, headers={"x-real-ip": "10.0.0.2"}).status_code == 201
 
 
 def test_cli_and_agent_cleanup_own_event_retention(agent_app, database_url):
