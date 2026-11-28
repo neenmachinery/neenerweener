@@ -1736,12 +1736,12 @@ app.mount("/images", StaticFiles(directory=POSTS_DIR / "images", check_dir=False
 def contained_file(root: Path, path: str) -> Path | None:
     """The file at root/path, or None if it is missing or resolves (via .., an absolute path, or a symlink) outside root."""
     root = root.resolve()
-    requested = (root / path).resolve()
     try:
+        requested = (root / path).resolve()
         requested.relative_to(root)
-    except ValueError:
+        return requested if requested.is_file() else None
+    except (OSError, ValueError):  # outside root, a NUL byte, or a name too long for the OS
         return None
-    return requested if requested.is_file() else None
 
 
 def project_root(project: str) -> Path:

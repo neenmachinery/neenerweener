@@ -183,3 +183,21 @@ def test_all_admin_agent_store_calls_leave_event_loop(monkeypatch, setup):
     finally:
         guard_client.close()
     assert not violations, violations
+
+
+def test_admin_agents_serializes_utc_under_non_utc_session_zone(setup, monkeypatch):
+    csrf = session(setup)
+    agent_id = uuid.uuid4(); now = datetime(2026, 1, 2, 3, 4, 5, tzinfo=timezone.utc)
+    with app.moderation_store.engine.begin() as c:
+        c.execute(text("INSERT INTO agents(id, handle, created_at) VALUES (:id, 'zone_agent', :now)"), {"id": agent_id, "now": now})
+        c.execute(text("INSERT INTO canvas_events(revision, x, y, color, agent_id, event_kind, created_at) VALUES (1, 2, 3, 4, :id, 'place', :now)"), {"id": agent_id, "now": now})
+    monkeypatch.setenv("PGTZ", "America/Toronto")  # libpq sends this zone on new connections
+    stores = [app.moderation_store, app.canvas_store]
+    try:
+        for store in stores: store.engine.dispose()
+        data = client.get("/api/admin/agents", headers={"X-CSRF-Token": csrf}).json()
+    finally:
+        monkeypatch.delenv("PGTZ")
+        for store in stores: store.engine.dispose()
+    assert data["agents"][0]["created_at"] == "2026-01-02T03:04:05+00:00"
+    assert data["canvas"][0]["created_at"] == "2026-01-02T03:04:05+00:00"
