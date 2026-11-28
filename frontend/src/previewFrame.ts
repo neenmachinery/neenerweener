@@ -64,6 +64,15 @@ function draw(s: FrameRender) {
   const parsed = document.createElement("template");
   parsed.innerHTML = s.html;
   parsed.content.querySelectorAll("meta[http-equiv]").forEach((m) => m.remove());
+  // Pasted images get their data: URL while still inert: once in the document, WebKit would fetch the /media URL,
+  // which 404s until a saved post uses the image.
+  const managed = new Map<string, HTMLImageElement>();
+  for (const meta of s.images) {
+    const img = [...parsed.content.querySelectorAll("img")].find((i) => i.getAttribute("src") === `/media/${meta.id}/lg.webp`);
+    if (!img) continue;
+    if (s.local[meta.id]) img.src = s.local[meta.id];
+    managed.set(meta.id, img);
+  }
   article.replaceChildren(parsed.content);
 
   const diagrams = document.querySelectorAll<HTMLElement>("pre.mermaid");
@@ -89,9 +98,8 @@ function draw(s: FrameRender) {
   }
 
   for (const meta of s.images) {
-    const img = [...article.querySelectorAll("img")].find((i) => i.getAttribute("src") === `/media/${meta.id}/lg.webp`);
+    const img = managed.get(meta.id);
     if (!img) continue;
-    if (s.local[meta.id]) img.src = s.local[meta.id];
     // Each move lands just before block `earlier` or `later`; for an image alone in its block, landing next to
     // itself is no move.
     const earlier = meta.standalone ? meta.block - 1 : meta.block;
@@ -152,8 +160,19 @@ function draw(s: FrameRender) {
       loaded(() => resize(shown() + sign * step(), "width"));
     });
     box.append(tools, handle);
-    // The tools bar sits just above the image; with no room above it in the frame, it goes just below instead.
-    const place = () => box.classList.toggle("ween-below", box.getBoundingClientRect().top + scrollY < tools.offsetHeight);
+    // The tools bar sits just above the image. It goes just below instead when there is no room above it in the
+    // frame, or when above it would cover more of another image (one in the paragraph above, or on the line above).
+    const place = () => {
+      const r = box.getBoundingClientRect();
+      const [w, h] = [tools.offsetWidth, tools.offsetHeight];
+      const covered = (top: number) =>
+        [...article.querySelectorAll("img")]
+          .filter((other) => other !== img)
+          .map((other) => other.getBoundingClientRect())
+          .reduce((area, o) => area + Math.max(0, Math.min(r.left + w, o.right) - Math.max(r.left, o.left)) * Math.max(0, Math.min(top + h, o.bottom) - Math.max(top, o.top)), 0);
+      const above = r.top + scrollY < h ? Infinity : covered(r.top - h);
+      box.classList.toggle("ween-below", above > 0 && covered(r.bottom) < above);
+    };
     box.addEventListener("pointerenter", place);
     box.addEventListener("focusin", place);
 
