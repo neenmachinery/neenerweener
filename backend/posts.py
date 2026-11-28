@@ -34,17 +34,14 @@ from sqlalchemy.engine import Connection, Engine
 from sqlalchemy.exc import IntegrityError
 
 from timeline import (
-    CONNECT_TIMEOUT_SECONDS,
-    POOL_TIMEOUT_SECONDS,
-    STATEMENT_TIMEOUT_MS,
     TORONTO,
     InvalidAttachment,
     _lock_assets,
     _replace_media_ownership,
-    database_engine,
     media_assets,
     metadata,
     site_profile,
+    store_engine,
 )
 
 MAX_TITLE_CHARS = 200
@@ -246,15 +243,7 @@ class PostStore:
         reserved_slugs: Callable[[], Collection[str]] = lambda: (),
         renderer: Callable[[str], str] = _default_renderer,
     ):
-        self.engine = engine or database_engine(
-            database_url,
-            pool_pre_ping=True,
-            pool_timeout=POOL_TIMEOUT_SECONDS,
-            connect_args={
-                "connect_timeout": CONNECT_TIMEOUT_SECONDS,
-                "options": f"-c statement_timeout={STATEMENT_TIMEOUT_MS}",
-            },
-        )
+        self.engine = engine or store_engine(database_url)
         self.reserved_slugs = reserved_slugs
         self.renderer = renderer
 

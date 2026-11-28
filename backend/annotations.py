@@ -8,7 +8,7 @@ from typing import Protocol, Sequence
 import copy
 
 import sqlalchemy as sa
-from timeline import CONNECT_TIMEOUT_SECONDS, POOL_TIMEOUT_SECONDS, STATEMENT_TIMEOUT_MS, database_engine
+from timeline import store_engine
 from markdown_it import MarkdownIt
 from mdit_py_plugins.dollarmath import dollarmath_plugin
 from anchors import add_heading_anchors
@@ -443,13 +443,7 @@ def render_with_annotations(body_markdown: str, rows: Sequence[Annotation], pars
 
 class AnnotationStore:
     def __init__(self, database_url: str, *, engine: Engine | None = None):
-        if engine is not None:
-            self.engine = engine
-        else:
-            options = {"pool_pre_ping": True, "pool_timeout": POOL_TIMEOUT_SECONDS}
-            if database_url.startswith(("postgres://", "postgresql://", "postgresql+psycopg://")):
-                options["connect_args"] = {"connect_timeout": CONNECT_TIMEOUT_SECONDS, "options": f"-c statement_timeout={STATEMENT_TIMEOUT_MS}"}
-            self.engine = database_engine(database_url, **options)
+        self.engine = engine or store_engine(database_url)
     def close(self): self.engine.dispose()
     def _rows(self, query):
         with self.engine.connect() as connection: return [self._row(r) for r in connection.execute(query).mappings()]

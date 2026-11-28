@@ -281,3 +281,48 @@ def test_alembic_upgrade_down_up_is_repeatable():
     finally:
         engine.dispose()
         app.configure_logging()
+
+
+STORE_CLASSES = [
+    ("timeline", "TimelineStore"), ("posts", "PostStore"), ("auth", "AuthStore"), ("machine_auth", "MachineAuthStore"),
+    ("agent_commons", "AgentCommonsStore"), ("canvas", "CanvasStore"), ("forum", "ForumStore"),
+    ("moderation", "ModerationStore"), ("annotations", "AnnotationStore"),
+]
+
+
+@pytest.mark.skipif(not os.environ.get('DATABASE_URL'), reason='DATABASE_URL not configured')
+@pytest.mark.parametrize("module, name", STORE_CLASSES)
+def test_every_store_engine_bounds_statements(module, name):
+    import importlib
+
+    from sqlalchemy import text
+
+    store = getattr(importlib.import_module(module), name)(os.environ['DATABASE_URL'])
+    try:
+        with store.engine.connect() as connection:
+            assert connection.execute(text('SHOW statement_timeout')).scalar() == '2s', f"{name} has no statement timeout"
+        assert store.engine.pool.timeout() == 1
+    finally:
+        store.engine.dispose()
+
+
+@pytest.mark.skipif(not os.environ.get('DATABASE_URL'), reason='DATABASE_URL not configured')
+def test_migrations_set_a_lock_timeout_but_no_statement_timeout(monkeypatch):
+    import timeline
+    from alembic import command
+    from alembic.config import Config
+    from sqlalchemy import text
+
+    engines = []
+    real = timeline.database_engine
+    monkeypatch.setattr(timeline, "database_engine", lambda *a, **k: engines.append(real(*a, **k)) or engines[-1])
+    try:
+        command.upgrade(Config(str(Path(__file__).with_name('alembic.ini'))), 'head')
+        assert len(engines) == 1
+        with engines[0].connect() as connection:
+            assert connection.execute(text('SHOW lock_timeout')).scalar() == '5s', "migrations wait forever on locks"
+            assert connection.execute(text('SHOW statement_timeout')).scalar() == '0'
+    finally:
+        for engine in engines:
+            engine.dispose()
+        app.configure_logging()

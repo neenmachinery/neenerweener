@@ -126,6 +126,19 @@ def database_engine(database_url: str, **kwargs) -> Engine:
     return create_engine(database_url, **kwargs)
 
 
+def store_engine(database_url: str) -> Engine:
+    """One bounded engine for request-serving stores: a slow database fails fast instead of hanging requests."""
+    return database_engine(
+        database_url,
+        pool_pre_ping=True,
+        pool_timeout=POOL_TIMEOUT_SECONDS,
+        connect_args={
+            "connect_timeout": CONNECT_TIMEOUT_SECONDS,
+            "options": f"-c statement_timeout={STATEMENT_TIMEOUT_MS}",
+        },
+    )
+
+
 class TimelineStoreProtocol(Protocol):
     def list(self, before: int | None, limit: int) -> list[dict]: ...
     def get(self, entry_id: int) -> dict | None: ...
@@ -175,15 +188,7 @@ def render_timeline(body: str) -> str:
 
 class TimelineStore:
     def __init__(self, database_url: str, engine: Engine | None = None):
-        self.engine = engine or database_engine(
-            database_url,
-            pool_pre_ping=True,
-            pool_timeout=POOL_TIMEOUT_SECONDS,
-            connect_args={
-                "connect_timeout": CONNECT_TIMEOUT_SECONDS,
-                "options": f"-c statement_timeout={STATEMENT_TIMEOUT_MS}",
-            },
-        )
+        self.engine = engine or store_engine(database_url)
 
     def list(self, before: int | None, limit: int) -> list[dict]:
         query = select(timeline_entries).order_by(desc(timeline_entries.c.id)).limit(limit + 1)
