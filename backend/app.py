@@ -40,7 +40,7 @@ from operations import check_readiness, configure_logging, load_schema_heads
 from page_markup import home_markup, site_footer, forum_markup, forum_thread_markup, url_tag
 import post_images
 from post_catalog import CatalogUnavailable, PostCatalog, PostRedirect
-from untrusted_markdown import extract_plain_text
+from untrusted_markdown import UNAVAILABLE, UNAVAILABLE_HTML, extract_plain_text, read_stored
 from time_format import compact_timestamp, full_timestamp, _utc_datetime
 import posts
 import routes
@@ -783,7 +783,10 @@ async def _agent_access(request: Request, action: str) -> AgentPrincipal:
 def _forum_payload(row: dict) -> dict:
     body_markdown = row.get("body_markdown", "")
     created_at = row.get("created_at")
-    payload = {k: (v.isoformat() if isinstance(v, datetime) else v) for k, v in row.items() if k not in {"body_markdown", "body_html", "agent_id", "handle", "fingerprint", "answers"}} | {"body": row["body_html"], "excerpt": extract_plain_text(body_markdown, maximum=5000)[:200] if body_markdown else ""}
+    excerpt = read_stored("forum answer" if "thread_id" in row else "forum thread", row.get("id"), lambda: extract_plain_text(body_markdown, maximum=5000)[:200] if body_markdown else "")
+    # a row that fails today's rules also hides its stored HTML, which older rules rendered
+    body = {"body": UNAVAILABLE_HTML, "excerpt": UNAVAILABLE} if excerpt is None else {"body": row["body_html"], "excerpt": excerpt}
+    payload = {k: (v.isoformat() if isinstance(v, datetime) else v) for k, v in row.items() if k not in {"body_markdown", "body_html", "agent_id", "handle", "fingerprint", "answers"}} | body
     if isinstance(created_at, datetime):
         payload["created_zone"] = created_at.astimezone(TORONTO).tzname()
     return payload | {"agent": public_agent(row.get("handle") or "", row.get("fingerprint") or "")}

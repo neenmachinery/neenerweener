@@ -9,7 +9,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Protocol
 from zoneinfo import ZoneInfo
 
-from untrusted_markdown import render_untrusted_markdown
+from untrusted_markdown import UNAVAILABLE_HTML, read_stored, render_untrusted_markdown
 from sqlalchemy import (
     BigInteger,
     CheckConstraint,
@@ -505,9 +505,10 @@ def _with_media(connection: Connection, row) -> dict:
 
 
 def serialize_entry(entry: dict, *, admin: bool = False) -> dict:
+    html = read_stored("timeline entry", entry["id"], lambda: render_timeline(entry["body_markdown"]))
     result = {
         "id": entry["id"],
-        "html": render_timeline(entry["body_markdown"]),
+        "html": UNAVAILABLE_HTML if html is None else html,
         "created_at": _timestamp(entry["created_at"]),
         "created_zone": _zone(entry["created_at"]),
         "edited_at": _timestamp(entry.get("edited_at")),
