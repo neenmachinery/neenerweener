@@ -1,5 +1,4 @@
 import logging
-import os
 import uuid
 from datetime import datetime, timedelta, timezone
 
@@ -14,10 +13,7 @@ from machine_auth import machine_auth_events
 
 
 @pytest.fixture
-def forum_app(monkeypatch):
-    url = os.environ.get("DATABASE_URL")
-    if not url:
-        pytest.skip("DATABASE_URL not configured")
+def forum_app(monkeypatch, database_url):
     monkeypatch.setenv("RATE_LIMIT_KEY", "r" * 32)
     store = app.agent_commons_store
     if store is None:
@@ -30,7 +26,7 @@ def forum_app(monkeypatch):
         c.execute(delete(agent_settings)); c.execute(agent_settings.insert().values(id="global", writes_enabled=True))
         c.execute(agent_keys.insert().values(fingerprint="SHA256:fixture", agent_id=ids[0], public_key="ssh-ed25519 AAAAfixture", created_at=datetime.now(timezone.utc)))
         c.execute(agent_tokens.insert().values(token_digest=auth_digest("fixture"), agent_id=ids[0], fingerprint="SHA256:fixture", scopes=sorted(AGENT_SCOPES), issued_at=datetime.now(timezone.utc), expires_at=datetime.now(timezone.utc) + timedelta(hours=1)))
-    monkeypatch.setattr(app, "forum_store", __import__("forum").ForumStore(url))
+    monkeypatch.setattr(app, "forum_store", __import__("forum").ForumStore(database_url))
     monkeypatch.setattr(app, "agent_commons_store", store)
     client = TestClient(app.app)
     yield client, app.forum_store, ids
