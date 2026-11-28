@@ -556,11 +556,15 @@ async def _bounded_body(request: Request, limit: int) -> bytes:
     return bytes(chunks)
 
 
+def _require_json(request: Request) -> None:
+    if request.headers.get("Content-Type", "").split(";", 1)[0].strip().lower() != "application/json":
+        raise HTTPException(415, "application/json required")
+
+
 async def _bounded_json(
     request: Request, model, *, invalid_status: int = 422, invalid_detail: str = "invalid request", limit: int = MAX_REQUEST_BYTES
 ):
-    if request.headers.get("Content-Type", "").split(";", 1)[0].strip().lower() != "application/json":
-        raise HTTPException(415, "application/json required")
+    _require_json(request)
     body = await _bounded_body(request, limit)
     try:
         return model.model_validate_json(body)
@@ -986,6 +990,7 @@ def _login_config(request: Request) -> AdminConfig:
 
 
 async def _login_body(request: Request) -> LoginRequest:
+    _require_json(request)
     body = await _bounded_body(request, MAX_LOGIN_JSON_BYTES)
     try:
         # json.loads keeps a lone surrogate (as FastAPI did), so it fails later like a wrong password, not as a 422.
