@@ -1,3 +1,4 @@
+import asyncio
 import concurrent.futures
 import logging
 import os
@@ -1206,3 +1207,56 @@ def test_auth_schema_has_expected_primary_keys_and_indexes():
         assert "admin_sessions_pkey" in session_plan
     finally:
         inspector.bind.dispose()
+
+
+def test_oversized_login_body_is_refused_before_rate_limit_or_argon2(configured_app, make_client, monkeypatch):
+    _, auth_store, _ = configured_app
+    reached = []
+    monkeypatch.setattr(auth_store, "record_failure", lambda *_args: reached.append("record_failure"))
+    monkeypatch.setattr(app, "verify_password", lambda *_args: reached.append("verify_password"))
+    response = make_client(base_url="http://127.0.0.1").post(
+        "/api/admin/login", headers={"Origin": "http://127.0.0.1"}, json={"password": "x" * 5000}
+    )
+    assert (response.status_code, response.json()) == (413, {"detail": "request too large"})
+    assert reached == []
+
+
+@pytest.mark.parametrize("path", ["/api/admin/profile", "/api/admin/timeline/1"])
+def test_unauthenticated_patch_is_refused_without_reading_the_body(monkeypatch, admin_password, path):
+    monkeypatch.setenv("ADMIN_ORIGIN", "http://127.0.0.1")
+    monkeypatch.setenv("ADMIN_PASSWORD_HASH", admin_password[1])
+    monkeypatch.setenv("RATE_LIMIT_KEY", "r" * 32)
+    chunk = b"x" * 1024 * 1024
+    chunks = 8
+    reads = []
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": "PATCH",
+        "scheme": "http",
+        "path": path,
+        "raw_path": path.encode(),
+        "query_string": b"",
+        "root_path": "",
+        "headers": [
+            (b"host", b"127.0.0.1"),
+            (b"origin", b"http://127.0.0.1"),
+            (b"content-type", b"application/json"),
+            (b"transfer-encoding", b"chunked"),
+        ],
+        "client": ("127.0.0.1", 50000),
+        "server": ("127.0.0.1", 80),
+    }
+    messages = []
+
+    async def receive():
+        reads.append(1)
+        return {"type": "http.request", "body": chunk, "more_body": len(reads) < chunks}
+
+    async def send(message):
+        messages.append(message)
+
+    asyncio.run(app.app(scope, receive, send))
+    assert messages[0]["status"] == 401
+    assert reads == [], "the body of an unauthenticated request is never read"
