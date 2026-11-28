@@ -594,6 +594,12 @@ div.avatar {
   }
 }
 
+/* The restored server shell after a render error: scripting works but main.tsx dropped the "js" class. */
+.admin-failed { display: none; }
+@media (scripting: enabled) {
+  html:not(.js) .admin-failed { display: block; }
+}
+
 /* Signed out: the admin h1, then one section under a hairline. */
 .admin .load-more {
   font-size: 0.9rem;

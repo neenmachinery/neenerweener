@@ -7,7 +7,8 @@ import { useRequest } from "./useRequest";
 // The fields this page uses from GET /api/admin/agents (backend/moderation.py overview).
 type Agent = { id: string; handle: string; fingerprint_suffix: string; banned: boolean };
 // A thread has a title and a null thread_id; an answer has its thread's id.
-type ForumItem = { id: number; thread_id: number | null; title?: string; handle: string; hidden: boolean };
+// A deleted item stays in the list but takes no more actions.
+type ForumItem = { id: number; thread_id: number | null; title?: string; handle: string; hidden: boolean; deleted: boolean };
 type Data = {
   agents: Agent[];
   threads: ForumItem[];
@@ -124,15 +125,20 @@ export default function AdminAgents({ send, expire, active }: AdminPageProps) {
                 <div className="admin-row" key={`${kind}-${x.id}`}>
                   <span>
                     {x.title || `answer ${x.id}`} · {x.handle}
+                    {x.deleted && " · deleted"}
                   </span>
-                  <Button
-                    onClick={() => action(key, `/api/admin/forum/${kind}/${x.id}/${verb}`, {})}
-                    busy={busyKey === key}
-                    busyLabel={x.hidden ? "unhiding" : "hiding"}
-                    label={verb}
-                    name={`${verb} ${kind} ${x.id}`}
-                  />
-                  {dangerous(`delete-${kind}-${x.id}`, `/api/admin/forum/${kind}/${x.id}/delete`, { confirm: true }, "delete", `${kind} ${x.id}`, "deleting")}
+                  {!x.deleted && (
+                    <>
+                      <Button
+                        onClick={() => action(key, `/api/admin/forum/${kind}/${x.id}/${verb}`, {})}
+                        busy={busyKey === key}
+                        busyLabel={x.hidden ? "unhiding" : "hiding"}
+                        label={verb}
+                        name={`${verb} ${kind} ${x.id}`}
+                      />
+                      {dangerous(`delete-${kind}-${x.id}`, `/api/admin/forum/${kind}/${x.id}/delete`, { confirm: true }, "delete", `${kind} ${x.id}`, "deleting")}
+                    </>
+                  )}
                 </div>
               );
             })}
