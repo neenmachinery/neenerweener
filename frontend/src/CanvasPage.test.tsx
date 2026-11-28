@@ -62,7 +62,7 @@ test("canvas events apply placements and clear regions in order", () => {
 test("the mobile activity modal traps the page and Escape returns focus", async () => {
   mockCanvas();
   vi.stubGlobal("innerWidth", 390);
-  stubMedia({ "(width < 900px)": true });
+  stubMedia({ "(max-width: 899.98px)": true });
   document.body.innerHTML = '<div id="root"></div>';
   await act(async () => { root = createRoot(document.getElementById("root")!); root.render(<CanvasPage snapshot={liveSnapshot} />); });
   const toggle = document.querySelector<HTMLButtonElement>('[aria-label="show activity"]')!;
@@ -235,11 +235,13 @@ const historyResponse = (events: canvasLive.CanvasEvent[]) => ({ ok: true, json:
 
 test("a failed history load returns to live and says replay failed", async () => {
   mockCanvas();
-  vi.stubGlobal("fetch", vi.fn((url: string) => url.startsWith("/api/canvas/history") ? Promise.resolve({ ok: false, status: 500 }) : url === "/api/canvas" ? Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(liveSnapshot) }) : new Promise(() => {})));
+  vi.stubGlobal("fetch", vi.fn((url: string) => url.startsWith("/api/canvas/history") ? Promise.resolve({ ok: false, status: 500 }) : url === "/api/canvas" ? Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(liveSnapshot) }) : Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ reset: false, revision: 1, events: [] }) })));
   document.body.innerHTML = '<div id="root"></div>';
   await act(async () => { root = createRoot(document.getElementById("root")!); root.render(<CanvasPage snapshot={liveSnapshot} />); });
   await act(async () => { document.querySelector<HTMLButtonElement>("button.canvas-pill-action")!.click(); await flush(); await flush(); });
   await act(async () => { await vi.waitFor(() => expect(document.querySelector(".canvas-transport")).toBe(null)); });
+  // The restore polls /api/canvas/events at once; let that poll succeed before checking the status.
+  await act(async () => { await vi.waitFor(() => expect(vi.mocked(fetch).mock.calls.some(([url]) => String(url).startsWith("/api/canvas/events"))).toBe(true)); await flush(); await flush(); });
   expect(document.querySelector("[aria-busy]")).toBe(null);
   expect(document.querySelector(".canvas-live")?.textContent).toContain("rev 1");
   expect(document.querySelector(".canvas-status")?.textContent).toBe("replay failed");
@@ -263,7 +265,7 @@ test("replay steps forward by applying only the new events", async () => {
 
 test("the activity panel is a modal dialog only on narrow screens and follows the media query", async () => {
   mockCanvas();
-  const media = stubMedia({ "(width < 900px)": false });
+  const media = stubMedia({ "(max-width: 899.98px)": false });
   document.body.innerHTML = '<div id="root"></div>';
   await act(async () => { root = createRoot(document.getElementById("root")!); root.render(<CanvasPage snapshot={liveSnapshot} />); });
   await act(async () => document.querySelector<HTMLButtonElement>('[aria-label="show activity"]')!.click());
@@ -271,7 +273,7 @@ test("the activity panel is a modal dialog only on narrow screens and follows th
   expect(panel.getAttribute("role")).toBe(null);
   expect(panel.hasAttribute("aria-modal")).toBe(false);
   expect(document.querySelector("main")?.hasAttribute("inert")).toBe(false);
-  await act(async () => media.set("(width < 900px)", true));
+  await act(async () => media.set("(max-width: 899.98px)", true));
   expect(panel.getAttribute("role")).toBe("dialog");
   expect(panel.getAttribute("aria-modal")).toBe("true");
   expect(document.querySelector("main")?.hasAttribute("inert")).toBe(true);

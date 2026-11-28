@@ -105,7 +105,7 @@ export default function CanvasPage({ snapshot: initial, initialEvents = [], init
   const [newest, setNewest] = useState<number>();
   const [now, setNow] = useState(() => initialNow ? Date.parse(initialNow) : Date.now());
   const empty = isEmpty(live.snapshot);
-  const mobileModal = useMedia("(width < 900px)");
+  const mobileModal = useMedia("(max-width: 899.98px)");
 
   useEffect(() => {
     const saved = window.innerWidth >= 900 && localStorage.getItem("canvas-activity") === "open";
