@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type RefObject } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react";
 import { fetchWithSignal } from "./request";
 import { applyCanvasEvents, drawCanvas, type CanvasEvent, type CanvasMode, type CanvasSnapshot, type EventResponse } from "./canvasLive";
 
@@ -44,6 +44,7 @@ export function useCanvasReplay({ mode, live, canvas, reduced }: {
   const [speed, setSpeed] = useState(1);
   const replayController = useRef<AbortController | undefined>(undefined);
   const playButton = useRef<HTMLButtonElement>(null);
+  const replayButton = useRef<HTMLButtonElement>(null);
   const wasPlaying = useRef(false);
   const frame = useRef<{ list: CanvasEvent[]; at: number; pixels: Uint8Array } | undefined>(undefined);
 
@@ -57,6 +58,7 @@ export function useCanvasReplay({ mode, live, canvas, reduced }: {
   };
 
   const start = async () => {
+    live.reportStatus("");
     live.enterReplay();
     setActive(true);
     setPlaying(!reduced);
@@ -93,6 +95,12 @@ export function useCanvasReplay({ mode, live, canvas, reduced }: {
   };
 
   useEffect(() => () => { replayController.current?.abort(); }, []);
+  const wasActive = useRef(false);
+  useLayoutEffect(() => {
+    // Stopping unmounts the transport; give focus back to the replay button if it was in there.
+    if (wasActive.current && !active && (!document.activeElement || document.activeElement === document.body)) replayButton.current?.focus();
+    wasActive.current = active;
+  }, [active]);
   useEffect(() => {
     if (!active || !playing || !history.length) return;
     const timer = window.setTimeout(() => setPosition((value) => {
@@ -114,7 +122,7 @@ export function useCanvasReplay({ mode, live, canvas, reduced }: {
   const endSeek = () => { if (wasPlaying.current && position < history.length) setPlaying(true); wasPlaying.current = false; };
 
   return {
-    active, playing, history, position, speed, playButton,
+    active, playing, history, position, speed, playButton, replayButton,
     revision: replayPositionToRevision(history, position),
     start, stop, seek, keySeek, beginSeek, endSeek,
     togglePlaying: () => setPlaying((value) => !value),

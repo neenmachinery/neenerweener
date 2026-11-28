@@ -274,9 +274,14 @@ const historyResponse = (events: canvasLive.CanvasEvent[]) => ({ ok: true, json:
 
 test("a failed history load returns to live and says replay failed", async () => {
   mockCanvas();
-  vi.stubGlobal("fetch", vi.fn((url: string) => url.startsWith("/api/canvas/history") ? Promise.resolve({ ok: false, status: 500 }) : url === "/api/canvas" ? Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(liveSnapshot) }) : Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ reset: false, revision: 1, events: [] }) })));
+  let historyFails = true;
+  vi.stubGlobal("fetch", vi.fn((url: string) => url.startsWith("/api/canvas/history") ? (historyFails ? Promise.resolve({ ok: false, status: 500 }) : new Promise(() => {})) : url === "/api/canvas" ? Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(liveSnapshot) }) : Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ reset: false, revision: 1, events: [] }) })));
   document.body.innerHTML = '<div id="root"></div>';
   await act(async () => { root = createRoot(document.getElementById("root")!); root.render(<CanvasPage snapshot={liveSnapshot} />); });
+  // The live region exists before any message, so screen readers announce the message when it comes.
+  expect(document.querySelector('[role="status"]')?.textContent).toBe("");
+  // Without a message the status line is hidden on desktop (the pill shows the revision there).
+  expect(document.querySelector(".canvas-status")?.hasAttribute("data-message")).toBe(false);
   await act(async () => { document.querySelector<HTMLButtonElement>("button.canvas-pill-action")!.click(); await flush(); await flush(); });
   await act(async () => { await vi.waitFor(() => expect(document.querySelector(".canvas-transport")).toBe(null)); });
   // The restore polls /api/canvas/events at once; let that poll succeed before checking the status.
@@ -284,6 +289,32 @@ test("a failed history load returns to live and says replay failed", async () =>
   expect(document.querySelector("[aria-busy]")).toBe(null);
   expect(document.querySelector(".canvas-live")?.textContent).toContain("rev 1");
   expect(document.querySelector(".canvas-status")?.textContent).toBe("replay failed");
+  // data-message keeps the status line shown at every width (index.css hides it on desktop only without one).
+  expect(document.querySelector(".canvas-status")?.hasAttribute("data-message")).toBe(true);
+  expect(document.querySelector('[role="status"]')?.textContent).toBe("replay failed");
+  historyFails = false;
+  await act(async () => { document.querySelector<HTMLButtonElement>("button.canvas-pill-action")!.click(); await flush(); });
+  expect(document.querySelector(".canvas-transport")).not.toBe(null);
+  expect(document.querySelector('[role="status"]')?.textContent).toBe("");
+  expect(document.querySelector(".canvas-status")?.hasAttribute("data-message")).toBe(false);
+});
+
+test("stopping replay with the button or Escape gives focus back to the replay button", async () => {
+  mockCanvas();
+  vi.stubGlobal("fetch", vi.fn((url: string) => Promise.resolve({ ok: true, json: () => Promise.resolve(url === "/api/canvas" ? liveSnapshot : url.startsWith("/api/canvas/history") ? { reset: false, revision: 1, events: [{ revision: 1, event_kind: "place", x: 0, y: 0, color: 0 }] } : { reset: false, revision: 1, events: [] }) })));
+  document.body.innerHTML = '<div id="root"></div>';
+  await act(async () => { root = createRoot(document.getElementById("root")!); root.render(<CanvasPage snapshot={liveSnapshot} />); });
+  const replayButton = () => document.querySelector<HTMLButtonElement>("button.canvas-pill-action")!;
+  await act(async () => { replayButton().click(); await flush(); });
+  const stop = document.querySelector<HTMLButtonElement>(".canvas-stop")!;
+  stop.focus();
+  await act(async () => { stop.click(); await flush(); await flush(); });
+  expect(document.activeElement).toBe(replayButton());
+  await act(async () => { replayButton().click(); await flush(); });
+  document.querySelector<HTMLInputElement>('[aria-label="replay position"]')!.focus();
+  await act(async () => { document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })); await flush(); await flush(); });
+  expect(document.querySelector(".canvas-transport")).toBe(null);
+  expect(document.activeElement).toBe(replayButton());
 });
 
 test("replay steps forward by applying only the new events", async () => {
