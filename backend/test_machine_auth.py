@@ -340,7 +340,7 @@ def test_malformed_exchange_fields_are_generic(machine_app):
 def test_malformed_exchange_is_persistently_rate_limited(machine_app):
     _private, _public, _store, _secret = machine_app
     client = TestClient(app.app, base_url="http://127.0.0.1")
-    headers = {"X-Forwarded-For": "198.51.100.7"}
+    headers = {"X-Real-IP": "198.51.100.7"}
     body = {"challenge_id": "not-a-uuid", "signature": "bad"}
     for _ in range(5):
         assert (
@@ -553,7 +553,7 @@ def test_bearer_create_and_authorization_precedence(machine_app, monkeypatch):
         )
     login = client.post(
         "/api/admin/login",
-        headers={"Origin": "http://127.0.0.1", "X-Forwarded-For": "198.51.100.7"},
+        headers={"Origin": "http://127.0.0.1", "X-Real-IP": "198.51.100.7"},
         json={"password": password},
     )
     assert login.status_code == 204
@@ -639,7 +639,7 @@ def test_challenge_and_exchange_rates_persist(machine_app):
     _private, _public, _store, _secret = machine_app
     client = TestClient(app.app, base_url="http://127.0.0.1")
     fingerprint = next(iter(MachineAuthConfig.from_env().keys))
-    headers = {"X-Forwarded-For": "spoofed, 198.51.100.7"}
+    headers = {"X-Forwarded-For": "spoofed, 192.0.2.9", "X-Real-IP": "198.51.100.7"}
     challenges = [
         client.post(
             "/api/cli/auth/challenge",
@@ -679,7 +679,7 @@ def test_successful_exchange_clears_ip_and_fingerprint_failures(machine_app):
     private, _public, store, _secret = machine_app
     client = TestClient(app.app, base_url="http://127.0.0.1")
     fingerprint = next(iter(MachineAuthConfig.from_env().keys))
-    headers = {"X-Forwarded-For": "198.51.100.7"}
+    headers = {"X-Real-IP": "198.51.100.7"}
     challenge = client.post(
         "/api/cli/auth/challenge",
         headers=headers,
@@ -712,26 +712,22 @@ def test_successful_exchange_clears_ip_and_fingerprint_failures(machine_app):
     assert failures == []
 
 
-def test_client_identity_final_field_hmac_and_no_raw_ip(machine_app):
+def test_client_identity_real_ip_hmac_and_no_raw_ip(machine_app):
     _private, _public, store, secret = machine_app
-    from starlette.requests import Request
-
     cases = [
         ([], None),
-        ([(b"x-forwarded-for", b"198.51.100.7")], "198.51.100.7"),
-        ([(b"x-forwarded-for", b"attacker, 198.51.100.7")], "198.51.100.7"),
-        (
-            [(b"x-forwarded-for", b"attacker"), (b"x-forwarded-for", b"2001:0db8::1")],
-            "2001:db8::1",
-        ),
-        ([(b"x-forwarded-for", b"198.51.100.7,")], None),
-        ([(b"x-forwarded-for", b"unknown")], None),
-        ([(b"x-forwarded-for", b"198.51.100.7:443")], None),
-        ([(b"x-forwarded-for", b"[2001:db8::1]")], None),
+        ([(b"x-real-ip", b"198.51.100.7")], "198.51.100.7"),
+        ([(b"x-forwarded-for", b"attacker, 192.0.2.9"), (b"x-real-ip", b"198.51.100.7")], "198.51.100.7"),
+        ([(b"x-forwarded-for", b"198.51.100.7")], None),
+        ([(b"x-real-ip", b"198.51.100.7"), (b"x-real-ip", b"2001:0db8::1")], None),
+        ([(b"x-real-ip", b"198.51.100.7,")], None),
+        ([(b"x-real-ip", b"unknown")], None),
+        ([(b"x-real-ip", b"198.51.100.7:443")], None),
+        ([(b"x-real-ip", b"[2001:db8::1]")], None),
+        ([(b"x-real-ip", b"2001:0db8::1")], "2001:db8::1"),
     ]
     for headers, expected in cases:
-        request = Request({"type": "http", "headers": headers})
-        assert railway_client_ip(request) == expected
+        assert railway_client_ip(headers) == expected
     config = MachineAuthConfig.from_env()
     store.issue_challenge(next(iter(config.keys)), "198.51.100.7", config)
     with store.engine.connect() as connection:
