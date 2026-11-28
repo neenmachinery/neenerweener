@@ -4,6 +4,7 @@ import logging
 import os
 import posixpath
 import re
+import threading
 import time
 import uuid
 from contextlib import asynccontextmanager
@@ -36,11 +37,11 @@ from annotations import Annotation, AnnotationStore, AnnotationStoreProtocol, Re
 from forum import ForumStore
 from moderation import ModerationStore
 from operations import check_readiness, configure_logging, load_schema_heads
-from page_markup import home_markup, site_footer, forum_markup, forum_thread_markup
+from page_markup import home_markup, site_footer, forum_markup, forum_thread_markup, url_tag
 import post_images
 from post_catalog import CatalogUnavailable, PostCatalog, PostRedirect
 from untrusted_markdown import extract_plain_text
-from time_format import compact_timestamp, full_timestamp
+from time_format import compact_timestamp, full_timestamp, _utc_datetime
 import posts
 import routes
 
@@ -414,7 +415,7 @@ def _public_profile(profile: dict) -> dict:
 
 
 def trusted_client_ip(request: Request) -> str | None:
-    return railway_client_ip(request)
+    return railway_client_ip(request.headers.raw)
 
 
 def _admin_config() -> AdminConfig:
@@ -967,6 +968,12 @@ def admin_session(request: Request, response: Response):
     return {"authenticated": True, "csrf_token": session.csrf_token}
 
 
+# Each argon2 verify takes 64 MiB; bound how many run at once in this process.
+LOGIN_VERIFY_CONCURRENCY = 2
+LOGIN_VERIFY_WAIT_SECONDS = 2.0
+_LOGIN_VERIFY_SLOTS = threading.BoundedSemaphore(LOGIN_VERIFY_CONCURRENCY)
+
+
 @app.post("/api/admin/login", status_code=204)
 def admin_login(payload: LoginRequest, request: Request, response: Response):
     config = _admin_config()
@@ -981,17 +988,19 @@ def admin_login(payload: LoginRequest, request: Request, response: Response):
     if identity is None:
         raise HTTPException(401, "invalid credentials")
     try:
-        retry = auth_store.retry_after(identity)
+        # Count the attempt as a failure before argon2, so parallel guesses cannot all pass the check; success clears it.
+        retry = auth_store.record_failure(identity)
         if retry is not None:
             raise HTTPException(429, "too many login attempts", headers={"Retry-After": str(retry)})
+        if not _LOGIN_VERIFY_SLOTS.acquire(timeout=LOGIN_VERIFY_WAIT_SECONDS):
+            raise HTTPException(429, "too many login attempts", headers={"Retry-After": "1"})
         try:
             verified = verify_password(payload.password, config.password_hash)
         except UnicodeEncodeError:
             verified = False
+        finally:
+            _LOGIN_VERIFY_SLOTS.release()
         if not verified:
-            retry = auth_store.record_failure(identity)
-            if retry is not None:
-                raise HTTPException(429, "too many login attempts", headers={"Retry-After": str(retry)})
             raise HTTPException(401, "invalid credentials")
         token, session = auth_store.create_session(config.password_hash or "", identity)
     except HTTPException:
@@ -1525,9 +1534,9 @@ def _catalog_unavailable(exc: CatalogUnavailable) -> HTTPException:
     return HTTPException(503, "posts unavailable")
 
 
-def _list_posts_data(tag: str | None = None) -> list[dict]:
+def _list_posts_data(tag: str | None = None, catalog: PostCatalog | None = None) -> list[dict]:
     try:
-        posts = post_catalog.list_public(tag)
+        posts = (catalog or post_catalog).list_public(tag)
     except CatalogUnavailable as exc:
         raise _catalog_unavailable(exc) from exc
     return [{k: post[k] for k in ("slug", "date", "title", "excerpt", "tags", "draft")} for post in posts]
@@ -1542,16 +1551,16 @@ def _get_post_data(slug: str) -> dict | PostRedirect | None:
         return post
     body = post.pop("body")
     is_file_post = bool(post.pop("_annotation_source", False))
-    rendered = render_post(body)
+    rendered = None
     if is_file_post and annotation_store is not None:
         try:
             rows = annotation_store.list_for_post(slug)
-            if any(result.status == "resolved" for result in resolve(body, rows)):
+            if rows:
                 rendered = caption_figures(render_with_annotations(body, rows, md).html)
         except Exception as exc:
+            # Annotations only decorate file posts: without them the post still renders.
             logger.warning("annotation storage unavailable: %s", type(exc).__name__)
-            raise HTTPException(503, "posts unavailable") from exc
-    return {**post, "html": rendered}
+    return {**post, "html": render_post(body) if rendered is None else rendered}
 
 
 class AnnotationSelectorRequest(BaseModel):
@@ -1727,12 +1736,12 @@ app.mount("/images", StaticFiles(directory=POSTS_DIR / "images", check_dir=False
 def contained_file(root: Path, path: str) -> Path | None:
     """The file at root/path, or None if it is missing or resolves (via .., an absolute path, or a symlink) outside root."""
     root = root.resolve()
-    requested = (root / path).resolve()
     try:
+        requested = (root / path).resolve()
         requested.relative_to(root)
-    except ValueError:
+        return requested if requested.is_file() else None
+    except (OSError, ValueError):  # outside root, a NUL byte, or a name too long for the OS
         return None
-    return requested if requested.is_file() else None
 
 
 def project_root(project: str) -> Path:
@@ -1889,7 +1898,11 @@ def frontend(path: str, request: Request):
         return FileResponse(file, headers=headers)
     match = routes.match(target)
     if match and match[0] == "post":
-        request.state.resolved_post = _get_post_data(match[1]["slug"])
+        try:
+            request.state.resolved_post = _get_post_data(match[1]["slug"])
+        except HTTPException as exc:
+            # The post DB is down and the slug is not a file post: post_page_data shows the error page.
+            request.state.resolved_post = exc
         if isinstance(request.state.resolved_post, PostRedirect):
             return RedirectResponse(f"/posts/{request.state.resolved_post.slug}", status_code=301)
     preload, head, markup, status_code = render_page(match, request)
@@ -1912,8 +1925,12 @@ def render_page(match: tuple[str, dict[str, str], bool] | None, request: Request
 
 
 def home_page(request: Request) -> tuple[dict, dict, str, int]:
-    posts = _list_posts_data()
-    return {"/api/posts": posts}, {"title": "neenerweener"}, home_markup(posts, request.query_params.get("tag")), 200
+    try:
+        posts, status_code = _list_posts_data(), 200
+    except HTTPException:
+        # The post DB is down: list the file posts only, with a 503 so crawlers know it is temporary.
+        posts, status_code = _list_posts_data(catalog=PostCatalog(post_catalog.file_loader)), 503
+    return {"/api/posts": posts}, {"title": "neenerweener"}, home_markup(posts, request.query_params.get("tag")), status_code
 
 
 def timeline_page_data(request: Request) -> tuple[dict, dict, str, int]:
@@ -2030,6 +2047,8 @@ def post_page_data(request: Request, slug: str) -> tuple[dict, dict, str, int]:
     post = getattr(request.state, "resolved_post", None)
     if post is None:
         return not_found_page("post not found", back=True)
+    if isinstance(post, HTTPException):
+        return not_found_page(post.detail, back=True, status_code=post.status_code)
     return {f"/api/posts/{slug}": post}, {"title": post["title"], "description": post["excerpt"] or summary(post["html"]), "published": post["date"]}, post_markup(post), 200
 
 
@@ -2088,13 +2107,13 @@ def forum_thread_page_data(request: Request, thread_id: str) -> tuple[dict, dict
 RENDERERS = {"home": home_page, "timeline": timeline_page_data, "forum": forum_page_data, "forum-thread": forum_thread_page_data, "canvas": canvas_page_data, "admin": admin_page, "post": post_page_data, "code": code_page_data}
 
 
-def not_found_page(label: str, back: bool = False) -> tuple[dict, dict, str, int]:
+def not_found_page(label: str, back: bool = False, status_code: int = 404) -> tuple[dict, dict, str, int]:
     """The one not-found view; the React app reads it from the preload and renders the same markup."""
     heading = f'<h1 class="muted">{escape(label)}</h1>'
     heading = f'<div class="has-back"><a class="back" href="/" aria-label="back">←</a>{heading}</div>' if back else f'{heading}<a href="/">neenerweener</a>'
     markup = f'<main>{heading}{site_footer(None)}</main>'
     page = {"kind": "not-found", "label": label, "back": back}
-    return {"page": page}, {"title": "not found", "robots": "noindex"}, markup, 404
+    return {"page": page}, {"title": "not found" if status_code == 404 else label, "robots": "noindex"}, markup, status_code
 
 
 def timeline_page(before: int | None, profile: dict) -> tuple[dict | None, str, int]:
@@ -2211,14 +2230,9 @@ def media_markup(media: list[dict]) -> str:
     return f'<div class="media media-{len(media)}">{"".join(items)}</div>'
 
 
-def _utc_datetime(value: str) -> datetime:
-    parsed = datetime.fromisoformat(value)
-    return parsed.astimezone(timezone.utc)
-
-
 def post_markup(post: dict) -> str:
     # Mirrors PostPage in App.tsx so the swap to the React page is not visible.
-    tags = "".join(f'<a href="/?tag={quote(t)}">#{escape(t)}</a>' for t in post["tags"])
+    tags = "".join(f'<a href="/?tag={url_tag(t)}">#{escape(t)}</a>' for t in post["tags"])
     return (
         '<main><article><div class="has-back post-head"><a class="back" href="/" aria-label="back">←</a>'
         f'<h1>{escape(post["title"])}</h1></div><div class="meta"><span class="tags">{tags}</span></div>'
