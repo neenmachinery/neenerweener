@@ -175,6 +175,45 @@ test("stopping replay commits the restored live revision and empty state", async
   expect(document.querySelector("button.canvas-pill-action")?.getAttribute("aria-disabled")).toBe("true");
 });
 
+function recordFrames() {
+  const frames: Uint8ClampedArray[] = [];
+  const context = { imageSmoothingEnabled: false, clearRect: vi.fn(), drawImage: vi.fn(), createImageData: () => ({ data: new Uint8ClampedArray(64 * 64 * 4) }), putImageData: (image: { data: Uint8ClampedArray }) => frames.push(image.data.slice()) };
+  vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(context as never);
+  return frames;
+}
+const fs = "node:fs";
+const styles: string = (await import(/* @vite-ignore */ fs)).readFileSync("src/index.css", "utf8");
+const alphaAt = (frame: Uint8ClampedArray, cell: number) => frame[cell * 4 + 3];
+
+test("a live placement draws new pixels onto the page canvas without reload", async () => {
+  vi.useFakeTimers();
+  const frames = recordFrames();
+  vi.stubGlobal("fetch", vi.fn(() => Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ reset: false, revision: 2, events: [{ revision: 2, event_kind: "place", x: 1, y: 0, color: 1 }] }) })));
+  document.body.innerHTML = '<div id="root"></div>';
+  await act(async () => { root = createRoot(document.getElementById("root")!); root.render(<CanvasPage snapshot={liveSnapshot} />); });
+  await act(async () => { vi.advanceTimersByTime(3000); await flush(); });
+  expect(document.querySelector(".canvas-live")?.textContent).toContain("rev 2");
+  const frame = frames.at(-1);
+  expect(frame, "the live update drew no frame").toBeDefined();
+  expect([alphaAt(frame!, 0), alphaAt(frame!, 1), alphaAt(frame!, 2)]).toEqual([255, 255, 0]);
+  expect([...frame!.slice(4, 7)]).toEqual([255, 255, 255]);
+});
+
+test("a replay frame at rev 0 is empty and covers the page-load png", async () => {
+  const frames = recordFrames();
+  vi.stubGlobal("fetch", vi.fn(() => new Promise(() => {})));
+  document.body.innerHTML = '<div id="root"></div>';
+  await act(async () => { root = createRoot(document.getElementById("root")!); root.render(<CanvasPage snapshot={liveSnapshot} />); });
+  await act(async () => { document.querySelector<HTMLButtonElement>("button.canvas-pill-action")!.click(); await flush(); });
+  expect(document.querySelector(".canvas-position")?.textContent).toContain("rev 0");
+  const frame = frames.at(-1);
+  expect(frame, "replay drew no frame").toBeDefined();
+  expect(alphaAt(frame!, 0)).toBe(0);
+  // empty cells are transparent, so the drawn canvas itself must be opaque over the <img src="/api/canvas.png">
+  expect(document.querySelector(".canvas-frame canvas")?.hasAttribute("data-drawn")).toBe(true);
+  expect(styles).toMatch(/\.canvas-frame canvas\[data-drawn\] \{ background: [^;}]*var\(--bg\); \}/);
+});
+
 function ReplayHarness({ restore }: { restore: () => Promise<boolean> }) {
   const canvas = { current: document.createElement("canvas") };
   const mode = useCanvasMode();
