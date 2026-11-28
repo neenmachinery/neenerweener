@@ -4,13 +4,13 @@ from urllib.parse import quote
 from time_format import compact_timestamp, full_timestamp
 
 
-def _url_tag(tag: str) -> str:
+def url_tag(tag: str) -> str:
     return quote(tag, safe="-_.!~*'()")
 
 
 def _tags(tags: list[str]) -> str:
     return '<span class="tags">' + "".join(
-        f'<a href="/?tag={_url_tag(tag)}">#{escape(tag, quote=False)}</a>' for tag in tags
+        f'<a href="/?tag={url_tag(tag)}">#{escape(tag, quote=False)}</a>' for tag in tags
     ) + "</span>"
 
 
@@ -25,7 +25,7 @@ def _tag_filter(posts: list[dict], selected_tag: str | None) -> str:
     links = [all_link]
     # match JavaScript string comparison, which compares UTF-16 code units
     links.extend(
-        f'<a href="/?tag={_url_tag(tag)}"'
+        f'<a href="/?tag={url_tag(tag)}"'
         f'{" aria-current=\"page\"" if tag == selected_tag else ""}>#{escape(tag, quote=False)}<span class="muted"> {count}</span></a>'
         # The post loader guarantees that tags contain only Unicode scalar values.
         for tag, count in sorted(counts.items(), key=lambda item: item[0].encode("utf-16-be"))

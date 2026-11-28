@@ -714,8 +714,6 @@ def test_successful_exchange_clears_ip_and_fingerprint_failures(machine_app):
 
 def test_client_identity_final_field_hmac_and_no_raw_ip(machine_app):
     _private, _public, store, secret = machine_app
-    from starlette.requests import Request
-
     cases = [
         ([], None),
         ([(b"x-forwarded-for", b"198.51.100.7")], "198.51.100.7"),
@@ -730,8 +728,7 @@ def test_client_identity_final_field_hmac_and_no_raw_ip(machine_app):
         ([(b"x-forwarded-for", b"[2001:db8::1]")], None),
     ]
     for headers, expected in cases:
-        request = Request({"type": "http", "headers": headers})
-        assert railway_client_ip(request) == expected
+        assert railway_client_ip(headers) == expected
     config = MachineAuthConfig.from_env()
     store.issue_challenge(next(iter(config.keys)), "198.51.100.7", config)
     with store.engine.connect() as connection:

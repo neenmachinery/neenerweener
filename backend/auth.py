@@ -39,6 +39,7 @@ from sqlalchemy import (
 )
 from sqlalchemy.engine import Engine
 
+from client_identity import railway_client_ip
 from timeline import database_engine, metadata
 
 SESSION_HOURS = 12
@@ -180,7 +181,7 @@ class RateIdentity:
 
     @classmethod
     def from_headers(cls, secret: bytes, raw_headers: list[tuple[bytes, bytes]]) -> RateIdentity:
-        canonical_ip = _rightmost_forwarded_ip(raw_headers)
+        canonical_ip = railway_client_ip(raw_headers)
         return cls(
             ip=_rate_bucket(secret, b"ip", canonical_ip.encode("ascii")) if canonical_ip else None,
             account=_rate_bucket(secret, b"account", b"admin"),
@@ -192,22 +193,6 @@ class RateIdentity:
         if self.ip is not None:
             buckets.insert(0, ("ip", self.ip, IP_FAILURE_LIMIT))
         return tuple(buckets)
-
-
-def _rightmost_forwarded_ip(raw_headers: list[tuple[bytes, bytes]]) -> str | None:
-    final = None
-    for name, value in raw_headers:
-        if name.lower() == b"x-forwarded-for":
-            final = value.split(b",")[-1]
-    if final is None or any(byte < 32 or byte == 127 for byte in final if byte not in (9,)):
-        return None
-    try:
-        candidate = final.decode("ascii").strip(" \t")
-        if not candidate or "%" in candidate:
-            return None
-        return ipaddress.ip_address(candidate).compressed
-    except (UnicodeDecodeError, ValueError):
-        return None
 
 
 def _rate_bucket(secret: bytes, domain: bytes, value: bytes) -> bytes:
