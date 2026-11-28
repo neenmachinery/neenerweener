@@ -246,7 +246,28 @@ def _validate_response_fields(data, fields):
         raise NetworkError("server returned an invalid response")
 
 
-def _challenge(data):
+def _origin(server):
+    p = urlparse(server)
+    netloc = p.netloc.lower().removesuffix({"https": ":443", "http": ":80"}[p.scheme])
+    return f"{p.scheme}://{netloc}"
+
+
+def _check_message(message, challenge_id, server, fingerprint):
+    # Sign only a challenge bound to this key and this server, so a hostile server cannot relay another site's challenge.
+    lines = message.split("\n")
+    try:
+        values = dict(line.split(":", 1) for line in lines[1:-1])
+    except ValueError:
+        values = {}
+    if (len(lines) != 7 or lines[0] != "ween-cli-auth-v1" or lines[-1]
+            or list(values) != ["challenge_id", "key_fingerprint", "nonce", "audience", "expires_at"]):
+        raise SignerAuthError("server sent an unexpected sign-in challenge; refusing to sign")
+    if (values["challenge_id"] != challenge_id or values["key_fingerprint"] != fingerprint
+            or values["audience"] != _origin(server)):
+        raise SignerAuthError("sign-in challenge is not for this server or key; refusing to sign")
+
+
+def _challenge(data, server, fingerprint):
     _validate_response_fields(data, {"challenge_id", "message", "namespace", "expires_at"})
     challenge_id = _required(data, "challenge_id", str)
     try:
@@ -272,6 +293,7 @@ def _challenge(data):
         datetime.fromisoformat(expires_at)
     except ValueError:
         raise NetworkError("server returned an invalid response")
+    _check_message(message, challenge_id, server, fingerprint)
     return challenge_id, encoded_message
 
 
@@ -405,7 +427,7 @@ def post(server, key, text, attachments=(), alts=()):
     image_data = [_image_file(path) for path in attachments]
     fingerprint = _fingerprint(key)
     challenge = _request(server, "/api/cli/auth/challenge", {"key_fingerprint": fingerprint})
-    challenge_id, message = _challenge(challenge)
+    challenge_id, message = _challenge(challenge, server, fingerprint)
     with tempfile.TemporaryDirectory() as directory:
         message_path = Path(directory) / "message"
         try:
