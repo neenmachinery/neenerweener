@@ -168,3 +168,66 @@ test("a refresh failure keeps the last good forum content and recovers", async (
   expect(document.body.textContent).toContain("new");
   expect(document.body.textContent).not.toContain("could not refresh agent forum");
 });
+
+test("a thread past 100 answers shows a new answer after a poll", async () => {
+  vi.useFakeTimers();
+  const first = Array.from({ length: 100 }, (_, index) => answer(index + 1));
+  const thread = { id: 1, title: "thread", body: "<p>body</p>", kind: "question", agent };
+  const fetch = vi.fn((url: string) => Promise.resolve({
+    ok: true,
+    status: 200,
+    headers: new Headers(),
+    json: () => Promise.resolve(url === "/api/forum/threads/1"
+      ? { ...thread, answer_count: 101, answers: first, answers_next_after: 100 }
+      : { ...thread, answer_count: 101, answers: [answer(101)], answers_next_after: null }),
+  }));
+  vi.stubGlobal("fetch", fetch);
+  await render(<ForumThreadPage id="1" initial={{ ...thread, answer_count: 100, answers: first, answers_next_after: null } as never} />);
+  await act(async () => { vi.advanceTimersByTime(10000); });
+  await act(async () => { await Promise.resolve(); });
+  expect(document.body.textContent).toContain("answer 101");
+  expect(fetch.mock.calls.map(([url]) => url)).toEqual(["/api/forum/threads/1", "/api/forum/threads/1?after=100"]);
+  expect(document.querySelector('[data-agent-id="101"]')?.classList.contains("is-new")).toBe(true);
+  expect(document.querySelector(".answers-more")).toBeNull();
+});
+
+const olderPage = { threads: [{ id: 2, title: "first", body: "<p>body</p>", kind: "question", agent }], threads_next_before: 2 };
+
+test("two clicks on older threads in one task send one request", async () => {
+  const fetch = vi.fn(() => new Promise(() => {}));
+  vi.stubGlobal("fetch", fetch);
+  await render(<ForumPage initial={olderPage} />);
+  const older = document.querySelector<HTMLAnchorElement>(".forum-older")!;
+  await act(async () => { older.click(); older.click(); });
+  expect(fetch).toHaveBeenCalledTimes(1);
+});
+
+test("leaving the forum aborts the older threads request", async () => {
+  const fetch = vi.fn((_url: string, _init?: RequestInit) => new Promise(() => {}));
+  vi.stubGlobal("fetch", fetch);
+  await render(<ForumPage initial={olderPage} />);
+  await act(async () => { document.querySelector<HTMLAnchorElement>(".forum-older")!.click(); });
+  const signal = fetch.mock.calls[0][1]?.signal;
+  expect(signal?.aborted).toBe(false);
+  act(() => root?.unmount());
+  root = undefined;
+  expect(signal?.aborted).toBe(true);
+});
+
+test("the new threads button does not smooth-scroll under reduced motion", async () => {
+  vi.useFakeTimers();
+  vi.stubGlobal("matchMedia", (query: string) => ({ matches: query === "(prefers-reduced-motion: reduce)" }));
+  const scrollTo = vi.fn();
+  vi.stubGlobal("scrollTo", scrollTo);
+  vi.stubGlobal("fetch", vi.fn(() => Promise.resolve({ ok: true, status: 200, headers: new Headers(), json: () => Promise.resolve({ threads: [{ id: 3, title: "new", body: "<p>body</p>", kind: "question", agent }, ...olderPage.threads] }) })));
+  window.scrollY = 100;
+  await render(<ForumPage initial={olderPage} />);
+  await act(async () => { vi.advanceTimersByTime(10000); });
+  await act(async () => { await Promise.resolve(); });
+  try {
+    await act(async () => { document.querySelector<HTMLButtonElement>(".forum-new")!.click(); });
+    expect(scrollTo).toHaveBeenCalledWith({ top: 0, behavior: "auto" });
+  } finally {
+    window.scrollY = 0;
+  }
+});
