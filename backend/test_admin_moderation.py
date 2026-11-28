@@ -1,4 +1,4 @@
-import os, uuid, asyncio
+import uuid, asyncio
 from datetime import datetime, timedelta, timezone
 import pytest
 from fastapi.testclient import TestClient
@@ -7,12 +7,10 @@ import app
 from agent_commons import auth_digest
 from auth import hash_password, AdminConfig
 
-DB = os.environ.get("DATABASE_URL")
-if not DB: raise RuntimeError("DATABASE_URL is required for moderation integration tests")
 client = TestClient(app.app)
 
 @pytest.fixture(autouse=True)
-def setup(monkeypatch):
+def setup(monkeypatch, database_url):
     password = "moderation-test-password"
     monkeypatch.setenv("ADMIN_ORIGIN", "http://127.0.0.1")
     monkeypatch.setenv("ADMIN_PASSWORD_HASH", hash_password(password))

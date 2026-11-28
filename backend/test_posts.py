@@ -1,5 +1,4 @@
 import concurrent.futures
-import os
 import threading
 import time
 import uuid
@@ -35,10 +34,7 @@ UTC = timezone.utc
 
 
 @pytest.fixture
-def post_store():
-    database_url = os.environ.get("DATABASE_URL")
-    if not database_url:
-        pytest.skip("DATABASE_URL not configured")
+def post_store(database_url):
     store = PostStore(database_url, renderer=MarkdownIt("commonmark").render)
     with store.engine.begin() as connection:
         _clear(connection)

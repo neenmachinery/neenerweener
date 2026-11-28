@@ -55,10 +55,7 @@ def make_client():
 
 
 @pytest.fixture
-def configured_app(monkeypatch, admin_password):
-    database_url = os.environ.get("DATABASE_URL")
-    if not database_url:
-        pytest.skip("DATABASE_URL not configured")
+def configured_app(monkeypatch, admin_password, database_url):
     password, password_hash = admin_password
     auth_store = AuthStore(database_url)
     timeline_store = TimelineStore(database_url)
@@ -333,7 +330,7 @@ def test_signed_out_session_expiry_and_logout_clear_the_admin_hint(configured_ap
     assert_hint_cleared(secure.get("/api/admin/session"), secure=True)
 
 
-def test_session_persists_as_digests_and_survives_store_restart(configured_app, make_client):
+def test_session_persists_as_digests_and_survives_store_restart(configured_app, make_client, database_url):
     password, auth_store, _ = configured_app
     client, csrf = authenticated_client(password, make_client)
     cookie = client.cookies.get(DEVELOPMENT_COOKIE)
@@ -342,7 +339,7 @@ def test_session_persists_as_digests_and_survives_store_restart(configured_app, 
     stored = b"".join((row["token_digest"], row["csrf_digest"], row["password_hash_identity"]))
     assert cookie.encode() not in stored
     assert csrf.encode() not in stored
-    restarted = AuthStore(os.environ["DATABASE_URL"])
+    restarted = AuthStore(database_url)
     try:
         assert restarted.session(cookie, os.environ["ADMIN_PASSWORD_HASH"]).csrf_token == csrf
     finally:
@@ -450,9 +447,8 @@ def test_post_mutation_auth_precedes_body_parsing(configured_app, make_client):
 
 
 @pytest.fixture
-def configured_posts(configured_app, monkeypatch):
+def configured_posts(configured_app, monkeypatch, database_url):
     password, _, _ = configured_app
-    database_url = os.environ["DATABASE_URL"]
     store = PostStore(database_url, renderer=app.render_post)
     with store.engine.begin() as connection:
         connection.execute(delete(web_post_media))
@@ -855,14 +851,14 @@ def test_successful_login_clears_ip_and_account_but_not_global(configured_app, m
     assert [row["bucket_type"] for row in remaining] == ["global"]
 
 
-def test_account_limit_is_persistent_across_rotating_ips(configured_app):
+def test_account_limit_is_persistent_across_rotating_ips(configured_app, database_url):
     _, auth_store, _ = configured_app
     for index in range(30):
         assert auth_store.record_failure(rate_identity(f"198.51.100.{index + 1}")) is None
     retry = auth_store.retry_after(rate_identity("203.0.113.1"))
     assert isinstance(retry, int)
     assert retry > 0
-    restarted = AuthStore(os.environ["DATABASE_URL"])
+    restarted = AuthStore(database_url)
     try:
         assert restarted.retry_after(rate_identity("203.0.113.2")) is not None
     finally:
@@ -1105,9 +1101,8 @@ def test_hash_password_command_rejects_mismatch_without_output(monkeypatch, caps
     assert captured.err == "passwords do not match\n"
 
 
-@pytest.mark.skipif(not os.environ.get("DATABASE_URL"), reason="DATABASE_URL not configured")
-def test_auth_schema_has_expected_primary_keys_and_indexes():
-    inspector = inspect(AuthStore(os.environ["DATABASE_URL"]).engine)
+def test_auth_schema_has_expected_primary_keys_and_indexes(database_url):
+    inspector = inspect(AuthStore(database_url).engine)
     try:
         assert inspector.get_pk_constraint("admin_sessions")["constrained_columns"] == ["token_digest"]
         assert inspector.get_pk_constraint("admin_login_failures")["constrained_columns"] == ["bucket_key", "bucket_type"]

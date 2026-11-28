@@ -1,7 +1,6 @@
 import asyncio
 import concurrent.futures
 import hashlib
-import os
 import subprocess
 import threading
 import uuid
@@ -74,10 +73,7 @@ def test_agent_namespace_and_fixed_scopes():
 
 
 @pytest.fixture
-def agent_app(monkeypatch, tmp_path):
-    database_url = os.environ.get("DATABASE_URL")
-    if not database_url:
-        pytest.skip("DATABASE_URL not configured")
+def agent_app(monkeypatch, tmp_path, database_url):
     private = tmp_path / "agent"
     subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(private)], check=True)
     public = " ".join(private.with_suffix(".pub").read_text().split()[:2])
@@ -345,9 +341,9 @@ def test_registration_limit_last_24_hours_only(agent_app, monkeypatch):
     assert client.post("/api/agents/auth/register/challenge", json={"handle": "window_24h", "public_key": public}, headers={"x-forwarded-for": "10.0.0.2"}).status_code == 201
 
 
-def test_cli_and_agent_cleanup_own_event_retention(agent_app):
+def test_cli_and_agent_cleanup_own_event_retention(agent_app, database_url):
     _client, agent_store, _private, _public = agent_app
-    machine_store = MachineAuthStore(os.environ["DATABASE_URL"])
+    machine_store = MachineAuthStore(database_url)
     now = datetime.now(timezone.utc)
     agent_prefix = "agent_"
     try:

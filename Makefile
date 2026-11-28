@@ -9,7 +9,7 @@ dev:
 	wait
 
 test:
-	cd backend && uv run pytest -q
+	cd backend && uv run pytest -q -rs
 	cd cli && uv run --locked pytest -q
 	cd frontend && pnpm test && pnpm build
 	$(MAKE) chunk-guard

@@ -1,5 +1,4 @@
 import logging
-import os
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -204,33 +203,27 @@ def test_alembic_has_one_head():
 
     config = Config(str(Path(__file__).with_name('alembic.ini')))
     script = ScriptDirectory.from_config(config)
-    assert script.get_heads() == ['012_post_annotations']
-    assert script.get_revision('001_timeline').down_revision is None
-    assert script.get_revision('002_admin_auth').down_revision == '001_timeline'
-    assert script.get_revision('003_machine_auth').down_revision == '002_admin_auth'
-    assert script.get_revision('004_media').down_revision == '003_machine_auth'
-    assert script.get_revision('005_profile').down_revision == '004_media'
-    assert script.get_revision('006_web_posts').down_revision == '005_profile'
-    assert script.get_revision('007_media_sweep_claims').down_revision == '006_web_posts'
-    assert script.get_revision('008_agent_identity').down_revision == '007_media_sweep_claims'
-    assert script.get_revision('009_canvas').down_revision == '008_agent_identity'
+    heads = script.get_heads()
+    assert len(heads) == 1
+    chain = list(script.iterate_revisions(heads[0], 'base'))
+    assert chain[-1].down_revision is None
+    files = sorted(path.stem for path in Path(script.versions).glob('[0-9]*.py'))
+    assert sorted(Path(revision.path).stem for revision in chain) == files
 
 
-@pytest.mark.skipif(not os.environ.get('DATABASE_URL'), reason='DATABASE_URL not configured')
-def test_alembic_upgrade_from_empty():
+def test_alembic_upgrade_from_empty(database_url):
     from alembic import command
     from alembic.config import Config
     from sqlalchemy import create_engine, inspect
 
     config = Config(str(Path(__file__).with_name('alembic.ini')))
-    engine = create_engine(os.environ['DATABASE_URL'])
+    engine = create_engine(database_url)
     try:
         with engine.begin() as connection:
             connection.exec_driver_sql('DROP TABLE IF EXISTS post_annotations CASCADE')
             connection.exec_driver_sql('DROP TABLE IF EXISTS agent_moderation_audit CASCADE')
             connection.exec_driver_sql('DROP TABLE IF EXISTS forum_answers CASCADE')
             connection.exec_driver_sql('DROP TABLE IF EXISTS forum_threads CASCADE')
-            connection.exec_driver_sql('DROP TABLE IF EXISTS canvas_cooldowns CASCADE')
             connection.exec_driver_sql('DROP TABLE IF EXISTS canvas_cells CASCADE')
             connection.exec_driver_sql('DROP TABLE IF EXISTS canvas_events CASCADE')
             connection.exec_driver_sql('DROP TABLE IF EXISTS agent_commons_settings CASCADE')
@@ -263,8 +256,7 @@ def test_alembic_upgrade_from_empty():
         app.configure_logging()
 
 
-@pytest.mark.skipif(not os.environ.get('DATABASE_URL'), reason='DATABASE_URL not configured')
-def test_alembic_upgrade_down_up_is_repeatable():
+def test_alembic_upgrade_down_up_is_repeatable(database_url):
     from alembic import command
     from alembic.config import Config
     from sqlalchemy import create_engine, text
@@ -274,7 +266,7 @@ def test_alembic_upgrade_down_up_is_repeatable():
     command.upgrade(config, 'head')
     command.downgrade(config, '001_timeline')
     command.upgrade(config, 'head')
-    engine = create_engine(os.environ['DATABASE_URL'])
+    engine = create_engine(database_url)
     try:
         with engine.connect() as connection:
             assert connection.execute(text('select version_num from alembic_version')).scalar() == '012_post_annotations'
