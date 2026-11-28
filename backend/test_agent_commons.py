@@ -496,3 +496,18 @@ def test_failed_proofs_hit_key_limit_with_retry_after(agent_app):
     responses = [client.post("/api/agents/auth/token", json={"challenge_id": challenge["challenge_id"], "signature": "bad"}) for _ in range(6)]
     assert [response.status_code for response in responses[-2:]] == [401, 429]
     assert int(responses[-1].headers["retry-after"]) > 0
+
+
+def test_global_agent_auth_limits_above_old_ceilings_do_not_block_another_ip(agent_app):
+    client, store, private, public = agent_app
+    identity = register(client, private, public, "global_limit_agent")
+    with store.engine.begin() as connection:
+        connection.execute(insert(machine_auth_events), [{"event": "agent_challenge"}] * 301)
+    for index in range(31):
+        response = client.post(
+            "/api/agents/auth/token",
+            headers={"X-Forwarded-For": f"203.0.113.{index}"},
+            json={"challenge_id": str(uuid.uuid4()), "signature": "bad"},
+        )
+        assert response.status_code == 401
+    assert authenticate(client, store, private, identity["fingerprint"])

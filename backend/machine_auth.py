@@ -52,6 +52,8 @@ def retry_after_seconds(remaining: timedelta | float) -> int:
 CHALLENGE_SECONDS = 300
 TOKEN_SECONDS = 600
 RATE_WINDOW_MINUTES = 15
+# Signatures are unguessable; the global failure cap only bounds event-table growth.
+EXCHANGE_GLOBAL_FAILURE_LIMIT = 1000
 MAX_REQUEST_BYTES = 16_384
 _ARMORED_SIGNATURE = re.compile(
     r"\A-----BEGIN SSH SIGNATURE-----\n"
@@ -434,6 +436,9 @@ class MachineAuthStore:
     ) -> Token:
         if not config.valid or config.rate_secret is None:
             raise RuntimeError("machine authentication unavailable")
+        # A malformed signature can never verify; reject it without spending any failure budget.
+        if not _ARMORED_SIGNATURE.fullmatch(signature):
+            raise InvalidProof
         now = datetime.now(timezone.utc)
         with self.engine.connect() as connection:
             row = (
@@ -462,7 +467,7 @@ class MachineAuthStore:
                 (
                     ("ip_key", ip_key, 5),
                     ("fingerprint_key", fingerprint_key, 5),
-                    (None, None, 30),
+                    (None, None, EXCHANGE_GLOBAL_FAILURE_LIMIT),
                 ),
                 now,
                 15,
@@ -477,7 +482,6 @@ class MachineAuthStore:
             and row["consumed_at"] is None
             and row["audience"] == config.audience
         )
-        valid = valid and bool(_ARMORED_SIGNATURE.fullmatch(signature))
         if valid:
             message = _message(
                 challenge_id,
@@ -530,34 +534,6 @@ class MachineAuthStore:
                 )
             )
         return Token(access_token, tuple(sorted(key.scopes)))
-
-    def reject_exchange(
-        self, client_ip: str | None, config: MachineAuthConfig
-    ) -> int | None:
-        if not config.valid or config.rate_secret is None:
-            raise RuntimeError("machine authentication unavailable")
-        now = datetime.now(timezone.utc)
-        ip_key = (
-            rate_limit_key(config.rate_secret, "ip", client_ip) if client_ip else None
-        )
-        with self.engine.begin() as connection:
-            self._lock(connection)
-            retry = self._retry_after(
-                connection,
-                "exchange_failure",
-                (("ip_key", ip_key, 5), (None, None, 30)),
-                now,
-                15,
-            )
-            if retry is not None:
-                return retry
-            connection.execute(
-                insert(machine_auth_events).values(
-                    event="exchange_failure", ip_key=ip_key
-                )
-            )
-            self._cleanup(connection, now)
-            return None
 
     def authenticate(self, token: str, config: MachineAuthConfig) -> Principal | None:
         if not config.valid:
@@ -618,7 +594,7 @@ class MachineAuthStore:
                 (
                     ("ip_key", ip_key, 5),
                     ("fingerprint_key", fingerprint_key, 5),
-                    (None, None, 30),
+                    (None, None, EXCHANGE_GLOBAL_FAILURE_LIMIT),
                 ),
                 now,
                 15,

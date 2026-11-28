@@ -4,6 +4,7 @@ import concurrent.futures
 import json
 import os
 import subprocess
+import uuid
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -36,6 +37,8 @@ from machine_auth import (
 from timeline import TimelineStore, timeline_entries
 
 SCOPES = ["timeline:create", "timeline:read"]
+# Well-formed armor that never verifies, so it counts as a failed proof.
+WRONG_SIGNATURE = "-----BEGIN SSH SIGNATURE-----\nAAAA\n-----END SSH SIGNATURE-----\n"
 
 
 @pytest.fixture
@@ -337,19 +340,67 @@ def test_malformed_exchange_fields_are_generic(machine_app):
         assert response.json() == {"detail": "invalid key proof"}
 
 
-def test_malformed_exchange_is_persistently_rate_limited(machine_app):
-    _private, _public, _store, _secret = machine_app
+def test_garbage_exchange_bodies_spend_no_failure_budget(machine_app):
+    private, _public, store, _secret = machine_app
     client = TestClient(app.app, base_url="http://127.0.0.1")
+    fingerprint = next(iter(MachineAuthConfig.from_env().keys))
     headers = {"X-Forwarded-For": "198.51.100.7"}
-    body = {"challenge_id": "not-a-uuid", "signature": "bad"}
-    for _ in range(5):
-        assert (
-            client.post("/api/cli/auth/token", headers=headers, json=body).status_code
-            == 401
+    challenge = client.post(
+        "/api/cli/auth/challenge", headers=headers, json={"key_fingerprint": fingerprint}
+    ).json()
+    challenge_id = challenge["challenge_id"]
+    garbage = (
+        {"content": b"not json", "headers": {"Content-Type": "application/json"}},
+        {"json": {"challenge_id": "not-a-uuid", "signature": WRONG_SIGNATURE}},
+        {"json": {"challenge_id": challenge_id}},
+        {"json": {"challenge_id": challenge_id, "signature": ""}},
+        {"json": {"challenge_id": challenge_id, "signature": "bad"}},
+        {"json": {"challenge_id": challenge_id, "signature": "A" * 12_001}},
+    )
+    # Above the old global (30), per-IP (5) and per-fingerprint (5) failure limits.
+    for index in range(31):
+        kwargs = garbage[index % len(garbage)]
+        ip = "198.51.100.7" if index % 2 else f"203.0.113.{index}"
+        response = client.post(
+            "/api/cli/auth/token",
+            **{**kwargs, "headers": {**kwargs.get("headers", {}), "X-Forwarded-For": ip}},
         )
-    limited = client.post("/api/cli/auth/token", headers=headers, json=body)
-    assert limited.status_code == 429
-    assert limited.headers["Retry-After"].isdigit()
+        assert response.status_code == 401, index
+        assert response.json() == {"detail": "invalid key proof"}
+    with store.engine.connect() as connection:
+        assert connection.execute(select(machine_auth_events).where(machine_auth_events.c.event == "exchange_failure")).all() == []
+    valid = client.post(
+        "/api/cli/auth/token",
+        headers=headers,
+        json={"challenge_id": challenge_id, "signature": sign(private, challenge["message"])},
+    )
+    assert valid.status_code == 200
+
+
+def test_global_exchange_failures_above_old_limit_do_not_block_another_ip(machine_app):
+    private, _public, _store, _secret = machine_app
+    client = TestClient(app.app, base_url="http://127.0.0.1")
+    for index in range(31):
+        response = client.post(
+            "/api/cli/auth/token",
+            headers={"X-Forwarded-For": f"203.0.113.{index}"},
+            json={"challenge_id": str(uuid.uuid4()), "signature": WRONG_SIGNATURE},
+        )
+        assert response.status_code == 401
+    _challenge, token = challenge_and_token(client, private)
+    assert token.status_code == 200
+
+
+def test_global_exchange_failure_limit_still_blocks(machine_app):
+    private, _public, store, _secret = machine_app
+    client = TestClient(app.app, base_url="http://127.0.0.1")
+    with store.engine.begin() as connection:
+        connection.execute(
+            insert(machine_auth_events),
+            [{"event": "exchange_failure"}] * machine_auth.EXCHANGE_GLOBAL_FAILURE_LIMIT,
+        )
+    _challenge, token = challenge_and_token(client, private)
+    assert token.status_code == 429
 
 
 def test_wrong_namespace_and_signature_are_generic(machine_app):
@@ -661,7 +712,7 @@ def test_challenge_and_exchange_rates_persist(machine_app):
             client.post(
                 "/api/cli/auth/token",
                 headers=headers,
-                json={"challenge_id": first["challenge_id"], "signature": "bad"},
+                json={"challenge_id": first["challenge_id"], "signature": WRONG_SIGNATURE},
             ).status_code
             == 401
         )
@@ -669,7 +720,7 @@ def test_challenge_and_exchange_rates_persist(machine_app):
         client.post(
             "/api/cli/auth/token",
             headers=headers,
-            json={"challenge_id": first["challenge_id"], "signature": "bad"},
+            json={"challenge_id": first["challenge_id"], "signature": WRONG_SIGNATURE},
         ).status_code
         == 429
     )
@@ -690,7 +741,7 @@ def test_successful_exchange_clears_ip_and_fingerprint_failures(machine_app):
             client.post(
                 "/api/cli/auth/token",
                 headers=headers,
-                json={"challenge_id": challenge["challenge_id"], "signature": "bad"},
+                json={"challenge_id": challenge["challenge_id"], "signature": WRONG_SIGNATURE},
             ).status_code
             == 401
         )
