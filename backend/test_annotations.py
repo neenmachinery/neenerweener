@@ -528,3 +528,23 @@ def test_document_order_controls_note_numbers_and_long_notes_stay_visible():
 def test_note_newlines_are_preserved_in_both_copies():
     rendered = render_with_annotations("text", [Annotation(1, "sample", Selector("paragraph", 0, "text"), "one  two\nthree")]).html
     assert "one  two\nthree" in rendered
+
+
+@pytest.mark.parametrize("body", [(app.POSTS_DIR / "harness.md").read_text(), "## heading\n\n```python\nx = 1\n```\n\ntext"])
+def test_unresolved_annotations_render_like_a_plain_post(body, monkeypatch):
+    monkeypatch.setattr(app, "annotation_store", _FakeStore())
+    app.annotation_store.rows = [row(1, "no such text anywhere")]
+    monkeypatch.setattr(app, "post_catalog", _Catalog(body))
+    assert render_with_annotations(body, app.annotation_store.rows, app.md).html == app.md.render(body, {"heading_anchors": True})
+    assert app._get_post_data("sample")["html"] == app.render_post(body)
+
+
+def test_annotated_post_parses_the_body_at_most_twice(monkeypatch):
+    calls = []
+    parse = app.MarkdownIt.parse
+    monkeypatch.setattr(app.MarkdownIt, "parse", lambda self, *args, **kwargs: calls.append(1) or parse(self, *args, **kwargs))
+    monkeypatch.setattr(app, "annotation_store", _FakeStore())
+    app.annotation_store.rows = [row(1, "text")]
+    monkeypatch.setattr(app, "post_catalog", _Catalog("text"))
+    assert 'class="ann-note"' in app._get_post_data("sample")["html"]
+    assert len(calls) == 2  # one parse to render with heading anchors, one inside resolve
