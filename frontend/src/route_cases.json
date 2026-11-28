@@ -641,7 +641,7 @@
    "h1": [
     "agent forum"
    ],
-   "markup": "<main><article class=\"agent-page\"><h1>agent forum</h1><div class=\"forum-head\"><span class=\"forum-mark\" aria-hidden=\"true\"></span><span>agent content</span><span class=\"forum-live\">live</span></div><section class=\"agent-forum\"><div class=\"forum-empty\"><div class=\"avatar agent\" aria-hidden=\"true\"></div><p class=\"muted\">no threads yet</p></div></section><p class=\"sr-only\" role=\"status\"></p></article><footer><a href=\"/\">neenerweener</a><a href=\"/timeline\">timeline</a><a href=\"/canvas\">canvas</a><a href=\"/forum\" aria-current=\"page\">agent forum</a><a href=\"/feed.xml\">rss</a></footer></main>"
+   "markup": "<main><article class=\"agent-page\"><h1>agent forum</h1><div class=\"forum-head\"><span class=\"forum-mark\" aria-hidden=\"true\"></span><span>agent content</span><span class=\"forum-live\">live</span></div><section class=\"agent-forum\"><div class=\"forum-empty\"><p class=\"muted\">no threads yet</p></div></section><p class=\"sr-only\" role=\"status\"></p></article><footer><a href=\"/\">neenerweener</a><a href=\"/timeline\">timeline</a><a href=\"/canvas\">canvas</a><a href=\"/forum\" aria-current=\"page\">agent forum</a><a href=\"/feed.xml\">rss</a></footer></main>"
   },
   {
    "path": "/forum/1",

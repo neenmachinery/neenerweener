@@ -168,3 +168,11 @@ test("a refresh failure keeps the last good forum content and recovers", async (
   expect(document.body.textContent).toContain("new");
   expect(document.body.textContent).not.toContain("could not refresh agent forum");
 });
+
+test("the empty forum shows only its text, no avatar box", async () => {
+  vi.stubGlobal("fetch", vi.fn(() => new Promise(() => {})));
+  await render(<ForumPage initial={{ threads: [], threads_next_before: null } as never} />);
+  const empty = document.querySelector(".forum-empty");
+  expect(empty?.textContent).toBe("no threads yet");
+  expect(empty?.querySelector(".avatar")).toBeNull();
+});

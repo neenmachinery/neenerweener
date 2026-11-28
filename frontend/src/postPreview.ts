@@ -10,13 +10,14 @@ import type { FrameImage, FrameStart } from "./previewFrame";
 const escapeAttr = (s: string) => s.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;");
 const random = () => [...crypto.getRandomValues(new Uint8Array(16))].map((b) => b.toString(16).padStart(2, "0")).join("");
 
-// The controls the frame controller adds around each managed image (previewFrame.ts).
+// The controls the frame controller adds around each managed image (previewFrame.ts). The tools bar sits in the
+// flow above the image, so it never covers the image; width:0 + min-width:100% keeps it from widening the box.
 const CONTROLLER_CSS = `
 .ween-image{position:relative;display:inline-block;max-width:100%;vertical-align:top;touch-action:none;border-radius:6px}
 .ween-image img{display:block;cursor:grab;margin:0}
 .ween-image.ween-dragging img{cursor:grabbing;opacity:.6}
 .ween-image:focus-visible{outline:2px solid var(--accent,Highlight);outline-offset:2px}
-.ween-tools{position:absolute;top:6px;left:6px;display:flex;flex-wrap:wrap;gap:4px;opacity:0;pointer-events:none}
+.ween-tools{display:flex;flex-wrap:wrap;gap:4px;width:0;min-width:100%;margin-bottom:4px;opacity:0;pointer-events:none}
 .ween-image:hover .ween-tools,.ween-image:focus-within .ween-tools{opacity:1;pointer-events:auto}
 .ween-tools button{font:12px/1.4 -apple-system,BlinkMacSystemFont,sans-serif;padding:2px 8px;border-radius:4px;border:1px solid color-mix(in srgb,CanvasText 25%,transparent);background:Canvas;color:CanvasText;cursor:pointer}
 .ween-tools button:disabled{opacity:.45;cursor:default}

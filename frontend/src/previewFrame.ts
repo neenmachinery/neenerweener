@@ -151,7 +151,8 @@ function draw(s: FrameRender) {
       e.preventDefault();
       loaded(() => resize(shown() + sign * step(), "width"));
     });
-    box.append(tools, handle);
+    box.prepend(tools);
+    box.append(handle);
 
     // Resize: the corner handle follows the pointer; one width is sent on release.
     handle.addEventListener("pointerdown", (e) => {
