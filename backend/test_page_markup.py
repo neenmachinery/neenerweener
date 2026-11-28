@@ -110,3 +110,30 @@ def test_home_tag_filter_and_unknown_tag(tmp_path, monkeypatch):
     assert "no posts with this tag" in missing
     assert '<ul class="posts"></ul>' in missing
     assert 'href="/posts/one"' not in missing and 'href="/posts/two"' not in missing
+
+
+def test_tag_href_encoding_matches_frontend_encodeuricomponent():
+    # Both server rendering sites must produce the same href as the frontend's
+    # encodeURIComponent, which encodes '/' as '%2F'. On base, post_markup used
+    # quote(t) (default safe='/'), which left '/' unencoded and diverged.
+    tag = "a/b c"
+    expected_href = "/?tag=a%2Fb%20c"
+
+    post_html = app.post_markup({"title": "T", "html": "", "tags": [tag]})
+    post_href = re.search(r'<a href="(/\?tag=[^"]+)">', post_html)
+    assert post_href is not None, "no tag href found in post_markup output"
+    assert post_href.group(1) == expected_href, (
+        f"post_markup href {post_href.group(1)!r} != {expected_href!r}"
+    )
+
+    home_html = app.home_markup([{"title": "T", "slug": "t", "excerpt": None, "tags": [tag], "draft": False}], None)
+    home_href = re.search(r'<a href="(/\?tag=[^"]+)">', home_html)
+    assert home_href is not None, "no tag href found in home_markup output"
+    assert home_href.group(1) == expected_href, (
+        f"home_markup href {home_href.group(1)!r} != {expected_href!r}"
+    )
+
+    assert post_href.group(1) == home_href.group(1), (
+        f"post_markup and home_markup produce different hrefs: "
+        f"{post_href.group(1)!r} vs {home_href.group(1)!r}"
+    )

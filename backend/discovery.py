@@ -46,7 +46,7 @@ def feed_html(body: str, post_url: str) -> str:
                     continue
                 item.attrSet(attribute, urljoin(post_url, value))
     html = app.md.renderer.render(tokens, app.md.options, {})
-    return app.CAPTIONED.sub(r"<figure>\1<figcaption>\2</figcaption></figure>", html)
+    return app.caption_figures(html)
 
 
 @router.api_route("/feed.xml", methods=["GET", "HEAD"])
