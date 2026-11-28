@@ -1555,11 +1555,12 @@ def _get_post_data(slug: str) -> dict | PostRedirect | None:
     if is_file_post and annotation_store is not None:
         try:
             rows = annotation_store.list_for_post(slug)
-            if rows:
-                rendered = caption_figures(render_with_annotations(body, rows, md).html)
         except Exception as exc:
             # Annotations only decorate file posts: without them the post still renders.
             logger.warning("annotation storage unavailable: %s", type(exc).__name__)
+            rows = []
+        if rows:
+            rendered = caption_figures(render_with_annotations(body, rows, md).html)
     return {**post, "html": render_post(body) if rendered is None else rendered}
 
 
