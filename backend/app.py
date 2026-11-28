@@ -1955,7 +1955,7 @@ def _canvas_activity_row(event: dict, palette: list[str], now: datetime) -> str:
     created = event.get("created_at")
     title = _utc_datetime(created).astimezone(TORONTO).strftime("%B %-d, %Y at %-I:%M %p %Z") if created else ""
     return (
-        f'<li>{swatch}<span class="activity-who"><b title="{handle}">'
+        f'<li tabindex="0">{swatch}<span class="activity-who"><b title="{handle}">'
         f'{"region cleared" if clear else handle}</b>{f"<code>{fingerprint}</code>" if not clear else ""}</span>'
         f'<code class="activity-where">{where}</code><time{f" datetime=\"{escape(str(created), quote=True)}\"" if created else ""}'
         f'{f" title=\"{title}\"" if title else ""}>{canvas_relative_time(created, now)}</time></li>'
