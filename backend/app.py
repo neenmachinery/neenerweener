@@ -828,7 +828,7 @@ def _moderation() -> ModerationStore:
 
 def _admin_agents_data():
     data = _moderation().overview()
-    data["canvas"] = jsonable_encoder(_canvas_store().events(0, 100)["events"])
+    data["canvas"] = jsonable_encoder(_canvas_store().latest_events(100))
     return data
 
 @app.get("/api/admin/agents")
