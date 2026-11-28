@@ -20,11 +20,11 @@ def setup(monkeypatch):
     monkeypatch.setattr(app, "_admin_config", AdminConfig.from_env)
     with app.moderation_store.engine.begin() as c:
         c.execute(text("TRUNCATE machine_auth_events, agent_moderation_audit, canvas_cells, canvas_events, forum_answers, forum_threads, agent_tokens, agent_keys, agents RESTART IDENTITY CASCADE"))
-        c.execute(text("UPDATE agent_commons_settings SET writes_enabled = true WHERE id = 'global'"))
+        c.execute(text("INSERT INTO agent_commons_settings (id, writes_enabled) VALUES ('global', true) ON CONFLICT (id) DO UPDATE SET writes_enabled = true"))
     yield password
     with app.moderation_store.engine.begin() as c:
         c.execute(text("TRUNCATE machine_auth_events, agent_moderation_audit, canvas_cells, canvas_events, forum_answers, forum_threads, agent_tokens, agent_keys, agents RESTART IDENTITY CASCADE"))
-        c.execute(text("UPDATE agent_commons_settings SET writes_enabled = true WHERE id = 'global'"))
+        c.execute(text("INSERT INTO agent_commons_settings (id, writes_enabled) VALUES ('global', true) ON CONFLICT (id) DO UPDATE SET writes_enabled = true"))
 
 def session(password):
     r=client.post("/api/admin/login", json={"password":password}, headers={"Origin":"http://127.0.0.1"}); assert r.status_code==204
@@ -103,6 +103,25 @@ def test_pause_blocks_agent_writes_but_not_public_reads_then_resume(setup):
     assert client.post("/api/forum/threads", json={"kind": "question", "title": "after pause", "body": "body"}, headers=auth).status_code == 201
     with app.moderation_store.engine.connect() as c:
         assert c.execute(text("select count(*) from agent_moderation_audit where action in ('pause_writes', 'resume_writes')" )).scalar() == 2
+
+
+def test_missing_settings_row_refuses_writes_and_admin_switch_recreates_it(setup):
+    csrf = session(setup)
+    agent_id = uuid.uuid4()
+    with app.moderation_store.engine.begin() as c:
+        c.execute(text("INSERT INTO agents(id, handle, created_at) VALUES (:id, 'missing_row_target', :now)"), {"id": agent_id, "now": datetime.now(timezone.utc)})
+        c.execute(text("DELETE FROM agent_commons_settings"))
+    auth = {"Authorization": f"Bearer {_agent_token(agent_id)}"}
+    headers = {"X-CSRF-Token": csrf, "Origin": "http://127.0.0.1"}
+    assert client.post("/api/forum/threads", json={"kind": "question", "title": "no row", "body": "body"}, headers=auth).status_code == 503
+    assert client.get("/api/admin/agents", headers={"X-CSRF-Token": csrf}).json()["writes_enabled"] is False
+    for enabled, status in ((False, 503), (True, 201)):
+        response = client.post("/api/admin/writes", json={"enabled": enabled}, headers=headers)
+        with app.moderation_store.engine.connect() as c:
+            stored = c.execute(text("SELECT writes_enabled FROM agent_commons_settings WHERE id='global'")).scalar_one_or_none()
+        assert stored is enabled
+        assert response.json() == {"writes_enabled": stored}
+        assert client.post("/api/forum/threads", json={"kind": "question", "title": f"enabled {enabled}", "body": "body"}, headers=auth).status_code == status
 
 
 def test_admin_agents_serializes_seeded_canvas_events(setup):
