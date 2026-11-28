@@ -269,6 +269,21 @@ async def healthz():
     return {"status": "ok"}
 
 
+@app.get("/api/_debug/headers")
+async def debug_headers(request: Request):
+    def values(name: str) -> list[str]:
+        return [v.decode("latin-1") for k, v in request.headers.raw if k.decode("latin-1").lower() == name]
+
+    return {
+        "x-forwarded-for": values("x-forwarded-for"),
+        "x-real-ip": values("x-real-ip"),
+        "x-forwarded-proto": values("x-forwarded-proto"),
+        "x-railway-edge": values("x-railway-edge"),
+        "forwarded": values("forwarded"),
+        "client": [request.client.host, request.client.port] if request.client else None,
+    }
+
+
 @app.api_route("/api/profile", methods=["GET", "HEAD"])
 def get_profile():
     if timeline_store is None:
