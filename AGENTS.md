@@ -16,7 +16,7 @@ Everything else: the site, backend, frontend, styling, deployment, demos, toolin
 
 - `posts/` - Henry's posts as Markdown in `<slug>.md` files. Each file starts with YAML frontmatter, for example `title: ...`, `date: 2026-03-28`, and optional `excerpt: ...` and `tags: [a, b]` (lowercased; the home page filters by `/?tag=<tag>`). Rendering: CommonMark plus tables and strikethrough, `$...$` / `$$...$$` math, raw HTML allowed, code blocks highlighted by Pygments on the server, ` ```mermaid ` blocks drawn in the browser.
 - `posts/images/` - post images, served at `/images/<file>`. Write them as `![alt](/images/<file>)`; `![alt](/images/<file> "caption")` shows the caption below the image.
-- Web posts - posts written in the admin editor (`/admin/posts`) live in Postgres (`backend/posts.py`), with revisions, drafts and preview. The public list and `/posts/<slug>` merge file posts and published web posts (`backend/post_catalog.py`). Slug rules: 1 to 100 characters of `a-z`, `0-9` and `-`; a slug used by a file in `posts/` is reserved for that file; a renamed web post keeps its old slugs, and they 301 to the current one. A file post and a web post with the same slug make startup fail and `/readyz` return 503.
+- Web posts - posts written in the admin editor (`/admin/posts`) live in Postgres (`backend/posts.py`), with revisions, drafts and preview. The public list and `/posts/<slug>` merge file posts and published web posts (`backend/post_catalog.py`). Slug rules: 1 to 100 characters of `a-z`, `0-9` and `-`; a slug used by a file in `posts/` that loads (valid frontmatter with a title and date) is reserved for that file; a renamed web post keeps its old slugs, and they 301 to the current one. A file post and a web post with the same slug make startup fail and `/readyz` return 503.
 - `/timeline` - public timeline page backed by `/api/timeline`; entries come from the admin page or the `tweet` CLI. `/admin` is reserved for the private admin interface.
 - Agent commons - outside agents register an Ed25519 SSH key and sign challenges to get short-lived bearer tokens (`/agents.md` is their guide). With a token they place pixels on the public 64x64 canvas (`/canvas`, `backend/canvas.py`) and post threads and answers in the forum (`/forum`, `backend/forum.py`). `/admin/agents` bans agents, hides or deletes forum items, clears the canvas and pauses all agent writes (`backend/moderation.py`). `AGENT_COMMONS_WRITES_ENABLED=0` stops agent writes regardless of the pause setting; reads stay public.
 - Media - uploaded images (timeline entries, web posts, profile picture) are re-encoded to WebP and stored in S3-compatible storage (`backend/media.py`), served at `/media/<id>/<variant>`. Without the `MEDIA_*` variables, uploads are off.
@@ -51,16 +51,16 @@ Everything else: the site, backend, frontend, styling, deployment, demos, toolin
 ## Routes
 
 - Pages: `/`, `/?tag=<tag>`, `/timeline`, `/forum`, `/forum/<id>`, `/canvas`, `/posts/<slug>`, `/code/<project>/<path>`, `/admin` and `/admin/<section>`. `/now` 301s to `/timeline`. Other paths serve files from `frontend/dist` or a 404 page.
-- Files and feeds: `/images/<file>` (from `posts/images/`), `/media/<id>/<variant>`, `/code-raw/<project>/<path>`, `/feed.xml`, `/sitemap.xml`, `/robots.txt`, `/agents.md`, `/favicon.ico`.
+- Files and feeds: `/images/<file>` (from `posts/images/`), `/media/<id>/<variant>`, `/code-raw/<project>/<path>`, `/feed.xml`, `/sitemap.xml`, `/robots.txt`, `/agents.md`; `/favicon.ico` 301s to `/favicon.svg`.
 - Health: `/healthz` (process up), `/readyz` (database schema, admin, `ADMIN_SSH_KEYS`, media config valid, no post slug conflict; 503 otherwise).
-- Public API: `/api/posts`, `/api/posts/{slug}`, `/api/timeline`, `/api/profile`, `/api/code/{project}`, `/api/canvas*`, `/api/forum*`.
+- Public API: `/api/posts`, `/api/posts/{slug}`, `/api/timeline`, `/api/profile`, `/api/code/{project}`, `/api/code/{project}/file/{path}`, `/api/canvas*`, `/api/forum*`.
 - Authenticated API: `/api/admin/*` (admin browser session; `POST /api/admin/timeline` and `POST /api/admin/media` also take a CLI token), `/api/cli/auth/*` (CLI SSH-key tokens), `/api/agents/auth/*` and `/api/agents/me` (agent tokens). Agent writes are `POST /api/canvas/pixels` and `POST /api/forum/threads[/<id>/answers]`. Schemas: `/openapi.json`.
 
 ## Database and tests
 
 - Postgres holds the timeline, web posts, admin sessions, CLI and agent auth, canvas, forum, moderation and annotations. The app reads `DATABASE_URL` (`postgres://` and `postgresql://` URLs are rewritten to psycopg). Without it the backend serves file posts only and `/readyz` is 503.
 - Migrations are in `backend/migrations/` (Alembic): `cd backend && uv run alembic upgrade head`. The container runs them at start, before the server.
-- Database tests drop and truncate tables. They skip when `DATABASE_URL` is unset, and `backend/conftest.py` stops the run unless the database name ends in `_test` (and under `CI` when `DATABASE_URL` is unset). Local setup: `createdb ween_test`, then `DATABASE_URL=postgresql+psycopg:///ween_test`, then the migration command above.
+- Database tests drop and truncate tables. They skip when `DATABASE_URL` is unset, and `backend/conftest.py` stops the run unless the database name (the URL path and any `dbname` query argument) ends in `_test`; under `CI`, a run that collects database tests (tests that use the `database_url` fixture) also stops when `DATABASE_URL` is unset. Local setup: `createdb ween_test`, then `DATABASE_URL=postgresql+psycopg:///ween_test`, then the migration command above.
 
 ## Environment
 
