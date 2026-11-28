@@ -1226,8 +1226,8 @@ def test_oversized_login_body_is_refused_before_rate_limit_or_argon2(configured_
     assert reached == []
 
 
-def _send_endless_body(method: str, path: str, origin: bytes) -> tuple[int, int]:
-    """Send `method path` with a chunked body that never ends; return the status and the receive() count."""
+def _send_large_body(method: str, path: str, origin: bytes) -> tuple[int, int]:
+    """Send `method path` with an 8 MiB chunked body; return the status and the receive() count."""
     reads = []
     scope = {
         "type": "http",
@@ -1252,7 +1252,7 @@ def _send_endless_body(method: str, path: str, origin: bytes) -> tuple[int, int]
 
     async def receive():
         reads.append(1)
-        return {"type": "http.request", "body": b"x" * 1024 * 1024, "more_body": True}
+        return {"type": "http.request", "body": b"x" * 1024 * 1024, "more_body": len(reads) < 8}
 
     async def send(message):
         messages.append(message)
@@ -1270,11 +1270,11 @@ def admin_env(monkeypatch, admin_password):
 
 @pytest.mark.parametrize("path", ["/api/admin/profile", "/api/admin/timeline/1"])
 def test_unauthenticated_patch_is_refused_without_reading_the_body(admin_env, path):
-    assert _send_endless_body("PATCH", path, b"http://127.0.0.1") == (401, 0)
+    assert _send_large_body("PATCH", path, b"http://127.0.0.1") == (401, 0)
 
 
 def test_login_with_wrong_origin_is_refused_without_reading_the_body(admin_env):
-    assert _send_endless_body("POST", "/api/admin/login", b"https://evil.example") == (403, 0)
+    assert _send_large_body("POST", "/api/admin/login", b"https://evil.example") == (403, 0)
 
 
 @pytest.mark.parametrize("headers", [{}, {"Content-Type": "text/plain"}, {"Content-Type": "application/x-www-form-urlencoded"}])
