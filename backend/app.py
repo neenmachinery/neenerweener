@@ -62,6 +62,7 @@ from auth import (
     verify_password,
 )
 from client_identity import railway_client_ip
+import csp_report
 from cache import cache_control, etag_response
 from machine_auth import (
     MAX_REQUEST_BYTES,
@@ -255,18 +256,23 @@ async def security_middleware(request: Request, call_next):
     response.headers["Permissions-Policy"] = "camera=(), geolocation=(), microphone=(), payment=(), usb=()"
     response.headers["X-Frame-Options"] = "DENY"
     response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
-    response.headers["Content-Security-Policy-Report-Only"] = (
-        # blob: for the local previews of images being attached in the admin compose form
-        "default-src 'self'; script-src 'self' 'sha256-qOhFsq0QMV2REqNwk5hGH5bZE9SkX6gt6yeyKdYPv+U='; "
-        "img-src 'self' blob:; connect-src 'self'; object-src 'none'; "
-        "base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
-    )
+    response.headers.setdefault("Content-Security-Policy", csp_report.POLICY)  # /code-raw sets its own sandbox policy
+    response.headers["Reporting-Endpoints"] = csp_report.REPORTING_ENDPOINTS
     return response
 
 
 @app.api_route("/healthz", methods=["GET", "HEAD"])
 async def healthz():
     return {"status": "ok"}
+
+
+# Browsers POST violation reports without cookies, CSRF token or a guaranteed Origin, so this route has no guard.
+@app.post(csp_report.REPORT_PATH, include_in_schema=False)
+async def receive_csp_report(request: Request):
+    content_type = request.headers.get("content-type", "").split(";")[0].strip().lower()
+    if content_type not in csp_report.CONTENT_TYPES:
+        return Response(status_code=415)
+    return Response(status_code=csp_report.log_reports(content_type, await _bounded_body(request, csp_report.MAX_BODY)))
 
 
 @app.api_route("/api/profile", methods=["GET", "HEAD"])

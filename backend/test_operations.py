@@ -1,5 +1,9 @@
+import base64
+import hashlib
 import json
+import logging
 import os
+import re
 import socket
 import subprocess
 import sys
@@ -341,6 +345,16 @@ def test_exception_log_has_safe_structured_stack(caplog):
     assert event["request_id"] == "safe-request-id"
 
 
+# The whole enforced policy, pinned: any change to it is a deliberate edit here too. script-src has no
+# 'unsafe-inline' or 'unsafe-eval': only this origin and index.html's one inline script, by hash.
+ENFORCED_CSP = (
+    "default-src 'self'; script-src 'self' 'sha256-qOhFsq0QMV2REqNwk5hGH5bZE9SkX6gt6yeyKdYPv+U='; "
+    "style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; font-src 'self' data:; connect-src 'self'; "
+    "object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'; "
+    "report-uri /api/csp-report; report-to csp"
+)
+
+
 def test_security_headers():
     response = client.get("/healthz")
     assert response.headers["X-Content-Type-Options"] == "nosniff"
@@ -348,7 +362,9 @@ def test_security_headers():
     assert response.headers["Permissions-Policy"] == "camera=(), geolocation=(), microphone=(), payment=(), usb=()"
     assert response.headers["X-Frame-Options"] == "DENY"
     assert response.headers["Strict-Transport-Security"] == "max-age=31536000; includeSubDomains"
-    assert "unsafe-inline" not in response.headers["Content-Security-Policy-Report-Only"]
+    assert response.headers["Content-Security-Policy"] == ENFORCED_CSP
+    assert response.headers["Reporting-Endpoints"] == 'csp="/api/csp-report"'
+    assert "Content-Security-Policy-Report-Only" not in response.headers
 
 
 def test_security_headers_cover_page_and_error_responses():
@@ -365,9 +381,97 @@ def test_csp_blocks_inline_script_without_breaking_preload(monkeypatch, tmp_path
     )
     response = client.get("/")
     assert response.status_code == 200
-    assert response.headers["Content-Security-Policy-Report-Only"].startswith("default-src 'self'")
+    assert response.headers["Content-Security-Policy"] == ENFORCED_CSP
+    assert "Content-Security-Policy-Report-Only" not in response.headers
     assert '<script id="preload" type="application/json">' in response.text
-    assert "script-src 'self'" in response.headers["Content-Security-Policy-Report-Only"]
+
+
+def test_csp_script_hash_matches_index_html_inline_script():
+    # The policy is enforced: if index.html's inline script changes without its hash, the script stops running.
+    html = (Path(__file__).parents[1] / "frontend" / "index.html").read_text()
+    inline = re.findall(r"<script>(.*?)</script>", html, re.S)
+    assert len(inline) == 1
+    digest = base64.b64encode(hashlib.sha256(inline[0].encode()).digest()).decode()
+    script_src = next(d for d in client.get("/healthz").headers["Content-Security-Policy"].split("; ") if d.startswith("script-src "))
+    assert script_src == f"script-src 'self' 'sha256-{digest}'"
+
+
+@pytest.fixture
+def csp_reports(monkeypatch, caplog):
+    """The report sink with a fresh rate window; returns the logged violation lines."""
+    if (sink := sys.modules.get("csp_report")) is not None:  # absent before the sink existed: tests fail on status
+        monkeypatch.setattr(sink, "_window_start", 0.0)
+        monkeypatch.setattr(sink, "_window_count", 0)
+    caplog.set_level(logging.WARNING, logger="csp_report")
+    return lambda: [r.getMessage() for r in caplog.records if r.name == "csp_report"]
+
+
+REPORT_URI_BODY = {
+    "csp-report": {
+        "document-uri": "https://example.test/posts/x",
+        "effective-directive": "img-src",
+        "blocked-uri": "https://evil.test/" + "a" * 500,
+        "disposition": "enforce",
+    }
+}
+REPORTING_API_BODY = [
+    {
+        "type": "csp-violation",
+        "url": "https://example.test/",
+        "body": {"documentURL": "https://example.test/", "effectiveDirective": "script-src-elem", "blockedURL": "inline", "lineNumber": 3},
+    },
+    {"type": "deprecation", "body": {"id": "x"}},
+]
+
+
+def test_csp_report_endpoint_logs_both_report_formats(csp_reports):
+    # No cookie, CSRF token or Origin: the way a browser sends reports.
+    first = client.post("/api/csp-report", content=json.dumps(REPORT_URI_BODY), headers={"Content-Type": "application/csp-report"})
+    second = client.post("/api/csp-report", content=json.dumps(REPORTING_API_BODY), headers={"Content-Type": "application/reports+json"})
+    assert (first.status_code, second.status_code) == (204, 204)
+    assert first.headers["Cache-Control"] == "no-cache"
+    lines = csp_reports()
+    assert len(lines) == 2
+    assert lines[0].startswith("csp violation ")
+    logged = json.loads(lines[0].removeprefix("csp violation "))
+    assert logged == {
+        "blocked": ("https://evil.test/" + "a" * 500)[:200],
+        "directive": "img-src",
+        "disposition": "enforce",
+        "document": "https://example.test/posts/x",
+    }
+    assert json.loads(lines[1].removeprefix("csp violation ")) == {
+        "blocked": "inline",
+        "directive": "script-src-elem",
+        "document": "https://example.test/",
+        "line": "3",
+    }
+
+
+@pytest.mark.parametrize(
+    ("content_type", "body", "status"),
+    [
+        ("application/csp-report", b"{" + b" " * (8 * 1024 + 1) + b"}", 413),
+        ("application/json", json.dumps(REPORT_URI_BODY).encode(), 415),
+        ("text/plain", json.dumps(REPORT_URI_BODY).encode(), 415),
+        ("application/csp-report", b"{not json", 400),
+        ("application/reports+json", b"\xff\xfe", 400),
+    ],
+    ids=["oversize", "json-type", "text-type", "bad-json", "bad-utf8"],
+)
+def test_csp_report_endpoint_rejects_bad_requests(csp_reports, content_type, body, status):
+    response = client.post("/api/csp-report", content=body, headers={"Content-Type": content_type})
+    assert response.status_code == status
+    assert csp_reports() == []
+
+
+def test_csp_report_endpoint_rate_limit_caps_log_lines(csp_reports):
+    statuses = {
+        client.post("/api/csp-report", content=json.dumps(REPORT_URI_BODY), headers={"Content-Type": "application/csp-report"}).status_code
+        for _ in range(70)
+    }
+    assert statuses == {204}
+    assert len(csp_reports()) == sys.modules["csp_report"].REPORTS_PER_WINDOW == 60
 
 
 @pytest.mark.parametrize(
