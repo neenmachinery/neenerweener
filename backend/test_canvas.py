@@ -1,5 +1,4 @@
 import concurrent.futures
-import os
 import threading
 import uuid
 from datetime import datetime, timezone
@@ -38,10 +37,7 @@ def test_png_is_512_square_fixed_palette_and_empty_is_transparent():
 
 
 @pytest.fixture
-def configured_app(monkeypatch):
-    database_url = os.environ.get("DATABASE_URL")
-    if not database_url:
-        pytest.skip("DATABASE_URL not configured")
+def configured_app(monkeypatch, database_url):
     password = uuid.uuid4().hex
     store = AuthStore(database_url)
     with store.engine.begin() as c:
@@ -56,10 +52,7 @@ def configured_app(monkeypatch):
 
 
 @pytest.fixture
-def canvas_db():
-    database_url = os.environ.get("DATABASE_URL")
-    if not database_url:
-        pytest.skip("DATABASE_URL not configured")
+def canvas_db(database_url):
     store = CanvasStore(database_url)
     ids = [uuid.uuid4(), uuid.uuid4()]
     with store.engine.begin() as c:
