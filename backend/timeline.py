@@ -29,6 +29,7 @@ from sqlalchemy import (
     create_engine,
     delete,
     desc,
+    event,
     exists,
     func,
     insert,
@@ -118,12 +119,21 @@ POOL_TIMEOUT_SECONDS = 1
 STATEMENT_TIMEOUT_MS = 2000
 
 
+def _pin_utc(connection, _record) -> None:
+    connection.execute("SET TIME ZONE 'UTC'")
+    connection.commit()  # a rollback would undo the SET
+
+
 def database_engine(database_url: str, **kwargs) -> Engine:
     if database_url.startswith("postgres://"):
         database_url = "postgresql+psycopg://" + database_url.removeprefix("postgres://")
     elif database_url.startswith("postgresql://"):
         database_url = "postgresql+psycopg://" + database_url.removeprefix("postgresql://")
-    return create_engine(database_url, **kwargs)
+    engine = create_engine(database_url, **kwargs)
+    if engine.dialect.name == "postgresql":
+        # psycopg returns timestamptz in the session zone; pin UTC so every serializer emits +00:00.
+        event.listen(engine, "connect", _pin_utc)
+    return engine
 
 
 def store_engine(database_url: str) -> Engine:

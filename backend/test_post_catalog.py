@@ -260,3 +260,41 @@ def test_deploy_preflight_reports_first_collision_and_database_failure(monkeypat
     monkeypatch.setattr(app, "post_catalog", PostCatalog(lambda: [], FailingStore()))
     with pytest.raises(RuntimeError, match="database unavailable"):
         app.require_post_catalog_ready()
+
+
+def test_post_database_outage_serves_home_html_with_file_posts(tmp_path, monkeypatch):
+    client, _store = _site(tmp_path, monkeypatch, _records())
+    monkeypatch.setattr(app, "post_catalog", PostCatalog(lambda: app.all_posts(), FailingStore()))
+
+    home = client.get("/")
+    assert (home.status_code, home.headers["content-type"]) == (503, "text/html; charset=utf-8")
+    assert [post["slug"] for post in _preload(home.text)["/api/posts"]] == ["file-post"]
+    assert "file fixture" in home.text
+
+
+def test_post_database_outage_serves_html_for_unknown_and_file_posts(tmp_path, monkeypatch):
+    client, _store = _site(tmp_path, monkeypatch, _records())
+    monkeypatch.setattr(app, "post_catalog", PostCatalog(lambda: app.all_posts(), FailingStore()))
+
+    unknown = client.get("/posts/web-live")
+    assert (unknown.status_code, unknown.headers["content-type"]) == (503, "text/html; charset=utf-8")
+    assert _preload(unknown.text)["page"] == {"kind": "not-found", "label": "posts unavailable", "back": True}
+    assert "<title>posts unavailable</title>" in unknown.text
+
+    file_post = client.get("/posts/file-post")
+    assert file_post.status_code == 200
+    assert '<img src="/images/fixture.png"' in file_post.text
+
+
+def test_annotation_store_outage_serves_plain_file_post(tmp_path, monkeypatch):
+    class BrokenAnnotations:
+        def list_for_post(self, _slug):
+            raise RuntimeError("database down")
+
+    client, _store = _site(tmp_path, monkeypatch, _records())
+    monkeypatch.setattr(app, "annotation_store", BrokenAnnotations())
+
+    page = client.get("/posts/file-post")
+    assert (page.status_code, page.headers["content-type"]) == (200, "text/html; charset=utf-8")
+    assert _preload(page.text)["/api/posts/file-post"]["html"] == app.render_post(app.load(app.POSTS_DIR / "file-post.md")["body"])
+    assert client.get("/api/posts/file-post").status_code == 200

@@ -437,7 +437,7 @@ def render_with_annotations(body_markdown: str, rows: Sequence[Annotation], pars
     tokens, blocks = _blocks(body_markdown, heading_anchors=True, parser=parser)
     resolutions = resolve(body_markdown, rows)
     if not any(result.status == "resolved" for result in resolutions):
-        return RenderedPost(_markdown().render(body_markdown, {"heading_anchors": True}), resolutions)
+        return RenderedPost(parser.renderer.render(tokens, parser.options, {}), resolutions)
     return RenderedPost(_render_resolved(tokens, blocks, resolutions, rows, parser), resolutions)
 
 
