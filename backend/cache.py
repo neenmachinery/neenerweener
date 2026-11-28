@@ -21,7 +21,12 @@ def etag_response(
         value.strip().removeprefix("W/").strip()
         for value in request.headers.get("if-none-match", "").split(",")
     }
-    if etag in candidates or "*" in candidates:
+    # RFC 9110 13.2.1: preconditions apply only to a would-be 2xx, so a 404 or 503 page never becomes a 304.
+    if 200 <= status_code < 300 and (etag in candidates or "*" in candidates):
+        # A 304 has no content type, so give it the policy the 200 would get (RFC 9110 15.4.5).
+        policy = cache_control(request.url.path, status_code, {"content-type": media_type, **{k.lower(): v for k, v in response_headers.items()}}, request.method)
+        if policy is not None:
+            response_headers["Cache-Control"] = policy
         return Response(status_code=304, headers=response_headers)
     return Response(content=content, media_type=media_type, headers=response_headers, status_code=status_code)
 
