@@ -90,4 +90,4 @@ Railway builds the root `Dockerfile` on push to `main`. The container runs `alem
 
 `RATE_LIMIT_KEY` must be exactly 32 ASCII characters; generate it with `openssl rand -hex 16`.
 
-The client IP for rate limits comes from `X-Real-IP`; Railway's edge overwrites this header with the real client IP (ignoring any client-sent value) and replaces any client `X-Forwarded-For` with `<client ip>, <CDN edge ip>`, so `X-Forwarded-For` is not used for IP identity. When `X-Real-IP` is absent, repeated or malformed, only the per-IP bucket is skipped; the account, fingerprint and global limits still apply (`backend/client_identity.py`).
+The client IP for rate limits comes from `X-Real-IP`; Railway's edge overwrites this header with the real client IP (ignoring any client-sent value) and replaces any client `X-Forwarded-For` with `<client ip>, <CDN edge ip>`, so `X-Forwarded-For` is not used for IP identity. When `X-Real-IP` is absent, repeated or malformed, only the per-IP bucket is skipped; non-IP limits (account, fingerprint, or global, depending on the endpoint) still apply (`backend/client_identity.py`).
