@@ -256,7 +256,13 @@ async def security_middleware(request: Request, call_next):
     response.headers["Permissions-Policy"] = "camera=(), geolocation=(), microphone=(), payment=(), usb=()"
     response.headers["X-Frame-Options"] = "DENY"
     response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
-    response.headers.setdefault("Content-Security-Policy", csp_report.POLICY)  # /code-raw sets its own sandbox policy
+    path = request.url.path
+    if path == "/admin" or path.startswith("/admin/"):  # the post preview frame lives only on admin pages
+        config = _admin_config()
+        policy = csp_report.admin_policy(config.origin if config.origin_valid else None)
+    else:
+        policy = csp_report.POLICY
+    response.headers.setdefault("Content-Security-Policy", policy)  # /code-raw sets its own sandbox policy
     response.headers["Reporting-Endpoints"] = csp_report.REPORTING_ENDPOINTS
     return response
 
@@ -272,7 +278,7 @@ async def receive_csp_report(request: Request):
     content_type = request.headers.get("content-type", "").split(";")[0].strip().lower()
     if content_type not in csp_report.CONTENT_TYPES:
         return Response(status_code=415)
-    return Response(status_code=csp_report.log_reports(content_type, await _bounded_body(request, csp_report.MAX_BODY)))
+    return Response(status_code=csp_report.log_reports(await _bounded_body(request, csp_report.MAX_BODY)))
 
 
 @app.api_route("/api/profile", methods=["GET", "HEAD"])

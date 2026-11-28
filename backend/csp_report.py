@@ -1,7 +1,9 @@
 """The Content-Security-Policy and its violation-report sink: each report becomes one truncated log line."""
 
+import functools
 import json
 import logging
+import re
 import time
 
 logger = logging.getLogger(__name__)
@@ -15,12 +17,25 @@ REPORT_PATH = "/api/csp-report"
 #   of images being attached in the admin compose and profile forms.
 # - base-uri 'self': the preview frame's <base href="<origin>/">.
 # - the script hash: index.html's inline theme script.
-POLICY = (
+# {site}: 'self', plus the admin origin on admin pages. WebKit binds the inherited 'self' to the sandboxed preview
+# frame's opaque origin once the frame has its own meta policy, so there site styles, images, fonts and <base> need
+# the explicit origin. script-src keeps plain 'self': the frame's scripts load by nonce.
+_TEMPLATE = (
     "default-src 'self'; script-src 'self' 'sha256-qOhFsq0QMV2REqNwk5hGH5bZE9SkX6gt6yeyKdYPv+U='; "
-    "style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; font-src 'self' data:; connect-src 'self'; "
-    "object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'; "
+    "style-src {site} 'unsafe-inline'; img-src {site} blob: data:; font-src {site} data:; connect-src 'self'; "
+    "object-src 'none'; base-uri {site}; frame-ancestors 'none'; form-action 'self'; "
     f"report-uri {REPORT_PATH}; report-to csp"
 )
+POLICY = _TEMPLATE.format(site="'self'")
+_ORIGIN = re.compile(r"https?://[A-Za-z0-9.-]+(:[0-9]+)?")
+
+
+@functools.cache
+def admin_policy(origin: str | None) -> str:
+    """The policy for admin pages; origin is the validated ADMIN_ORIGIN, or None when it is unset or invalid."""
+    if origin is None or not _ORIGIN.fullmatch(origin):  # never let a config value add other sources or directives
+        return POLICY
+    return _TEMPLATE.format(site=f"'self' {origin}")
 REPORTING_ENDPOINTS = f'csp="{REPORT_PATH}"'
 CONTENT_TYPES = ("application/csp-report", "application/reports+json")
 
@@ -32,8 +47,8 @@ FIELD_LIMIT = 200
 _window_start = 0.0
 _window_count = 0
 
-# report-uri bodies (application/csp-report) use kebab-case keys; Reporting API bodies (application/reports+json)
-# use camelCase. Each pair names one logged field.
+# report-uri bodies use kebab-case keys; Reporting API bodies use camelCase, whatever the content type (WebKit sends
+# a Reporting API body as application/csp-report). Each pair names one logged field.
 _FIELDS = {
     "document": ("document-uri", "documentURL"),
     "directive": ("effective-directive", "effectiveDirective"),
@@ -49,32 +64,31 @@ def _allow() -> bool:
     global _window_start, _window_count
     now = time.monotonic()
     if now - _window_start >= WINDOW_SECONDS:
+        if _window_count > REPORTS_PER_WINDOW:
+            logger.warning("csp reports dropped %d", _window_count - REPORTS_PER_WINDOW)
         _window_start, _window_count = now, 0
     _window_count += 1
     return _window_count <= REPORTS_PER_WINDOW
 
 
-def _bodies(content_type: str, data) -> list:
-    if content_type == "application/csp-report":
-        return [data.get("csp-report")] if isinstance(data, dict) else []
-    if isinstance(data, list):  # application/reports+json: a batch of {type, body}
-        return [r.get("body") for r in data if isinstance(r, dict) and r.get("type") == "csp-violation"]
-    return []
+def _bodies(data) -> list:
+    if isinstance(data, dict) and "csp-report" in data:  # report-uri
+        return [data["csp-report"]]
+    # Reporting API: a batch of {type, body} (application/reports+json), or one such object (WebKit, as csp-report)
+    reports = data if isinstance(data, list) else [data]
+    return [r.get("body") for r in reports if isinstance(r, dict) and r.get("type") == "csp-violation"]
 
 
-def log_reports(content_type: str, raw: bytes) -> int:
+def log_reports(raw: bytes) -> int:
     """Log each violation in one request body (already bounded by MAX_BODY) and return the response status."""
     try:
         data = json.loads(raw)
     except ValueError:
         return 400
-    kebab = content_type == "application/csp-report"
-    for body in _bodies(content_type, data):
+    for body in _bodies(data):
         if isinstance(body, dict) and _allow():
-            summary = {
-                name: str(body[key])[:FIELD_LIMIT]
-                for name, keys in _FIELDS.items()
-                if (key := keys[0 if kebab else 1]) in body and body[key] is not None
-            }
+            index = 0 if "document-uri" in body or "blocked-uri" in body else 1
+            fields = {name: keys[index] for name, keys in _FIELDS.items()}
+            summary = {name: str(body[key])[:FIELD_LIMIT] for name, key in fields.items() if body.get(key) is not None}
             logger.warning("csp violation %s", json.dumps(summary, sort_keys=True))
     return 204

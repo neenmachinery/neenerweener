@@ -354,6 +354,38 @@ ENFORCED_CSP = (
     "report-uri /api/csp-report; report-to csp"
 )
 
+# Admin pages add the configured origin next to 'self' where the WebKit preview frame needs it (style, img, font, base).
+ADMIN_CSP = (
+    "default-src 'self'; script-src 'self' 'sha256-qOhFsq0QMV2REqNwk5hGH5bZE9SkX6gt6yeyKdYPv+U='; "
+    "style-src 'self' https://www.example.test 'unsafe-inline'; img-src 'self' https://www.example.test blob: data:; "
+    "font-src 'self' https://www.example.test data:; connect-src 'self'; "
+    "object-src 'none'; base-uri 'self' https://www.example.test; frame-ancestors 'none'; form-action 'self'; "
+    "report-uri /api/csp-report; report-to csp"
+)
+
+
+def test_admin_pages_add_the_configured_origin_to_the_policy(monkeypatch):
+    monkeypatch.setenv("ADMIN_ORIGIN", "https://www.example.test")
+    for path in ("/admin", "/admin/posts/new"):
+        assert client.get(path).headers["Content-Security-Policy"] == ADMIN_CSP
+    with_origin = {d.split(" ")[0] for d in ADMIN_CSP.split("; ") if "https://www.example.test" in d}
+    assert with_origin == {"style-src", "img-src", "font-src", "base-uri"}
+    for path in ("/", "/healthz", "/api/admin/session", "/administrator"):
+        assert client.get(path).headers["Content-Security-Policy"] == ENFORCED_CSP
+
+
+@pytest.mark.parametrize(
+    "origin",
+    [None, "not a url", "http://www.example.test", "https://www.example.test; script-src *", "https://a.test/path"],
+    ids=["unset", "not-url", "http-non-loopback", "injection", "path"],
+)
+def test_admin_policy_is_plain_without_a_valid_origin(monkeypatch, origin):
+    if origin is None:
+        monkeypatch.delenv("ADMIN_ORIGIN", raising=False)
+    else:
+        monkeypatch.setenv("ADMIN_ORIGIN", origin)
+    assert client.get("/admin").headers["Content-Security-Policy"] == ENFORCED_CSP
+
 
 def test_security_headers():
     response = client.get("/healthz")
@@ -465,13 +497,50 @@ def test_csp_report_endpoint_rejects_bad_requests(csp_reports, content_type, bod
     assert csp_reports() == []
 
 
-def test_csp_report_endpoint_rate_limit_caps_log_lines(csp_reports):
+def test_csp_report_endpoint_logs_webkit_report_shape(csp_reports):
+    # WebKit sends one Reporting API object (camelCase body) with the report-uri content type.
+    body = {
+        "type": "csp-violation",
+        "url": "http://127.0.0.1:8765/",
+        "body": {
+            "documentURL": "http://127.0.0.1:8765/",
+            "disposition": "enforce",
+            "effectiveDirective": "img-src",
+            "blockedURL": "https://example.invalid:443/csp-report-test.png",
+            "originalPolicy": "default-src 'self'",
+            "statusCode": 200,
+            "sample": "",
+            "sourceFile": "http://127.0.0.1:8765/",
+            "lineNumber": 1,
+            "columnNumber": 33,
+        },
+    }
+    response = client.post("/api/csp-report", content=json.dumps(body), headers={"Content-Type": "application/csp-report"})
+    assert response.status_code == 204
+    lines = csp_reports()
+    assert len(lines) == 1
+    assert json.loads(lines[0].removeprefix("csp violation ")) == {
+        "blocked": "https://example.invalid:443/csp-report-test.png",
+        "directive": "img-src",
+        "disposition": "enforce",
+        "document": "http://127.0.0.1:8765/",
+        "line": "1",
+        "sample": "",
+        "source": "http://127.0.0.1:8765/",
+    }
+
+
+def test_csp_report_endpoint_rate_limit_caps_log_lines(csp_reports, monkeypatch):
     statuses = {
         client.post("/api/csp-report", content=json.dumps(REPORT_URI_BODY), headers={"Content-Type": "application/csp-report"}).status_code
         for _ in range(70)
     }
     assert statuses == {204}
-    assert len(csp_reports()) == sys.modules["csp_report"].REPORTS_PER_WINDOW == 60
+    assert len(csp_reports()) == 60
+    # The next window logs how many reports the full one dropped, then the new report.
+    monkeypatch.setattr(sys.modules["csp_report"], "_window_start", time.monotonic() - 61)
+    client.post("/api/csp-report", content=json.dumps(REPORT_URI_BODY), headers={"Content-Type": "application/csp-report"})
+    assert csp_reports()[60:62] == ["csp reports dropped 10", csp_reports()[0]]
 
 
 @pytest.mark.parametrize(
