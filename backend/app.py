@@ -1534,9 +1534,9 @@ def _catalog_unavailable(exc: CatalogUnavailable) -> HTTPException:
     return HTTPException(503, "posts unavailable")
 
 
-def _list_posts_data(tag: str | None = None) -> list[dict]:
+def _list_posts_data(tag: str | None = None, catalog: PostCatalog | None = None) -> list[dict]:
     try:
-        posts = post_catalog.list_public(tag)
+        posts = (catalog or post_catalog).list_public(tag)
     except CatalogUnavailable as exc:
         raise _catalog_unavailable(exc) from exc
     return [{k: post[k] for k in ("slug", "date", "title", "excerpt", "tags", "draft")} for post in posts]
@@ -1551,16 +1551,16 @@ def _get_post_data(slug: str) -> dict | PostRedirect | None:
         return post
     body = post.pop("body")
     is_file_post = bool(post.pop("_annotation_source", False))
-    rendered = render_post(body)
+    rendered = None
     if is_file_post and annotation_store is not None:
         try:
             rows = annotation_store.list_for_post(slug)
-            if any(result.status == "resolved" for result in resolve(body, rows)):
+            if rows:
                 rendered = caption_figures(render_with_annotations(body, rows, md).html)
         except Exception as exc:
+            # Annotations only decorate file posts: without them the post still renders.
             logger.warning("annotation storage unavailable: %s", type(exc).__name__)
-            raise HTTPException(503, "posts unavailable") from exc
-    return {**post, "html": rendered}
+    return {**post, "html": render_post(body) if rendered is None else rendered}
 
 
 class AnnotationSelectorRequest(BaseModel):
@@ -1898,7 +1898,11 @@ def frontend(path: str, request: Request):
         return FileResponse(file, headers=headers)
     match = routes.match(target)
     if match and match[0] == "post":
-        request.state.resolved_post = _get_post_data(match[1]["slug"])
+        try:
+            request.state.resolved_post = _get_post_data(match[1]["slug"])
+        except HTTPException as exc:
+            # The post DB is down and the slug is not a file post: post_page_data shows the error page.
+            request.state.resolved_post = exc
         if isinstance(request.state.resolved_post, PostRedirect):
             return RedirectResponse(f"/posts/{request.state.resolved_post.slug}", status_code=301)
     preload, head, markup, status_code = render_page(match, request)
@@ -1921,8 +1925,12 @@ def render_page(match: tuple[str, dict[str, str], bool] | None, request: Request
 
 
 def home_page(request: Request) -> tuple[dict, dict, str, int]:
-    posts = _list_posts_data()
-    return {"/api/posts": posts}, {"title": "neenerweener"}, home_markup(posts, request.query_params.get("tag")), 200
+    try:
+        posts, status_code = _list_posts_data(), 200
+    except HTTPException:
+        # The post DB is down: list the file posts only, with a 503 so crawlers know it is temporary.
+        posts, status_code = _list_posts_data(catalog=PostCatalog(post_catalog.file_loader)), 503
+    return {"/api/posts": posts}, {"title": "neenerweener"}, home_markup(posts, request.query_params.get("tag")), status_code
 
 
 def timeline_page_data(request: Request) -> tuple[dict, dict, str, int]:
@@ -2039,6 +2047,8 @@ def post_page_data(request: Request, slug: str) -> tuple[dict, dict, str, int]:
     post = getattr(request.state, "resolved_post", None)
     if post is None:
         return not_found_page("post not found", back=True)
+    if isinstance(post, HTTPException):
+        return not_found_page(post.detail, back=True, status_code=post.status_code)
     return {f"/api/posts/{slug}": post}, {"title": post["title"], "description": post["excerpt"] or summary(post["html"]), "published": post["date"]}, post_markup(post), 200
 
 
@@ -2097,13 +2107,13 @@ def forum_thread_page_data(request: Request, thread_id: str) -> tuple[dict, dict
 RENDERERS = {"home": home_page, "timeline": timeline_page_data, "forum": forum_page_data, "forum-thread": forum_thread_page_data, "canvas": canvas_page_data, "admin": admin_page, "post": post_page_data, "code": code_page_data}
 
 
-def not_found_page(label: str, back: bool = False) -> tuple[dict, dict, str, int]:
+def not_found_page(label: str, back: bool = False, status_code: int = 404) -> tuple[dict, dict, str, int]:
     """The one not-found view; the React app reads it from the preload and renders the same markup."""
     heading = f'<h1 class="muted">{escape(label)}</h1>'
     heading = f'<div class="has-back"><a class="back" href="/" aria-label="back">←</a>{heading}</div>' if back else f'{heading}<a href="/">neenerweener</a>'
     markup = f'<main>{heading}{site_footer(None)}</main>'
     page = {"kind": "not-found", "label": label, "back": back}
-    return {"page": page}, {"title": "not found", "robots": "noindex"}, markup, 404
+    return {"page": page}, {"title": "not found" if status_code == 404 else label, "robots": "noindex"}, markup, status_code
 
 
 def timeline_page(before: int | None, profile: dict) -> tuple[dict | None, str, int]:
