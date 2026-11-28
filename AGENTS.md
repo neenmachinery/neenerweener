@@ -89,3 +89,5 @@ Nothing loads a `.env` file; set variables in the shell or on Railway. `.env.exa
 Railway builds the root `Dockerfile` on push to `main`. The container runs `alembic upgrade head`, then a post slug conflict check, then uvicorn. Production has no drafts; `drafts/` is excluded from the image and `SHOW_DRAFTS` is not set.
 
 `RATE_LIMIT_KEY` must be exactly 32 ASCII characters; generate it with `openssl rand -hex 16`.
+
+The client IP for rate limits comes from `X-Real-IP`; Railway's edge overwrites this header with the real client IP (ignoring any client-sent value) and appends a CDN node to `X-Forwarded-For`, making `X-Forwarded-For` unreliable for IP identity. When `X-Real-IP` is absent or malformed, per-IP rate limiting is skipped for that request (`backend/client_identity.py`).
