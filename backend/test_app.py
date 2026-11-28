@@ -928,3 +928,28 @@ def test_ssr_route_heading_table(tmp_path, monkeypatch, url, expected_h1s):
     monkeypatch.setattr(app, "timeline_store", Store())
     page = TestClient(app.app).get(url).text
     assert len(h1s(page)) == expected_h1s
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "/x%00y",
+        "/" + "a" * 5000,
+        "/code/demo/a%00b",
+        "/code/demo/" + "a" * 5000,
+        "/api/code/demo/file/a%00",
+        "/api/code/demo/file/" + "a" * 5000,
+        "/code-raw/demo/a%00",
+        "/code-raw/demo/" + "a" * 5000,
+        "/images/a%00b",
+        "/images/" + "a" * 5000,
+    ],
+    ids=lambda url: url[:30],
+)
+def test_malformed_paths_are_404(url, code_dir, tmp_path, monkeypatch):
+    dist = tmp_path / "dist"
+    dist.mkdir()
+    (dist / "index.html").write_text('<html><head><title>t</title></head><body><div id="root"></div></body></html>')
+    monkeypatch.setattr(app, "FRONTEND_DIST", dist)
+    response = TestClient(app.app, raise_server_exceptions=False).get(url)
+    assert response.status_code == 404
