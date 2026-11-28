@@ -838,7 +838,7 @@ def test_forwarded_ip_is_canonical(value, canonical):
 def test_missing_or_malformed_forwarded_ip_skips_only_ip(value):
     identity = rate_identity(value)
     assert identity.ip is None
-    assert identity.global_ is not None
+    assert [bucket_type for bucket_type, _key, _limit in identity.buckets()] == ["account", "global"]
 
 
 def test_successful_login_clears_ip_but_not_global(configured_app, make_client):
@@ -900,13 +900,39 @@ def test_global_limit_is_persistent_across_rotating_ips(configured_app):
         restarted.close()
 
 
-def test_global_limit_applies_without_ip(configured_app):
+def test_no_ip_login_keeps_the_old_account_limit(configured_app, make_client):
+    password, auth_store, _ = configured_app
+    client = make_client(base_url="http://127.0.0.1")
+    for _ in range(30):
+        response = client.post("/api/admin/login", headers={"Origin": "http://127.0.0.1"}, json={"password": password + "x"})
+        assert response.status_code == 401
+    limited = client.post("/api/admin/login", headers={"Origin": "http://127.0.0.1"}, json={"password": password + "x"})
+    assert limited.status_code == 429, "a request without an IP must keep the account limit of 30"
+    assert auth_store.retry_after(rate_identity("203.0.113.1")) is None
+    with auth_store.engine.begin() as connection:
+        connection.execute(
+            admin_login_failures.update()
+            .where(admin_login_failures.c.bucket_type == "account")
+            .values(failure_count=29)
+        )
+    response = client.post("/api/admin/login", headers={"Origin": "http://127.0.0.1"}, json={"password": password})
+    assert response.status_code == 204
+    with auth_store.engine.connect() as connection:
+        remaining = connection.execute(select(admin_login_failures)).mappings().all()
+    assert [(row["bucket_type"], row["failure_count"]) for row in remaining] == [("global", 30)]
+
+
+def test_no_ip_login_keeps_the_old_global_limit(configured_app):
     _, auth_store, _ = configured_app
-    identity = rate_identity()
-    for _ in range(IP_FAILURE_LIMIT + 1):
-        assert auth_store.record_failure(identity) is None
-    _fill_global_bucket(auth_store, rate_identity("198.51.100.1"))
-    assert auth_store.retry_after(identity) is not None
+    for index in range(60):
+        for _ in range(IP_FAILURE_LIMIT):
+            assert auth_store.record_failure(rate_identity(f"198.51.{index}.1")) is None
+    assert auth_store.retry_after(rate_identity()) is not None, "a request without an IP must keep the global limit of 300"
+    assert auth_store.record_failure(rate_identity()) is not None
+    assert auth_store.retry_after(rate_identity("203.0.113.1")) is None
+    with auth_store.engine.connect() as connection:
+        types = connection.execute(select(admin_login_failures.c.bucket_type).distinct()).scalars().all()
+    assert "account" not in types
 
 
 def test_retry_after_uses_latest_expiry_from_all_hit_buckets(configured_app):

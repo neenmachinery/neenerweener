@@ -54,6 +54,8 @@ TOKEN_SECONDS = 600
 RATE_WINDOW_MINUTES = 15
 # Signatures are unguessable; the global failure cap only bounds event-table growth.
 EXCHANGE_GLOBAL_FAILURE_LIMIT = 1000
+# A request with no usable client IP has no per-IP bucket, so it keeps the old global cap.
+NO_IP_EXCHANGE_GLOBAL_FAILURE_LIMIT = 30
 MAX_REQUEST_BYTES = 16_384
 _ARMORED_SIGNATURE = re.compile(
     r"\A-----BEGIN SSH SIGNATURE-----\n"
@@ -367,6 +369,19 @@ def _message(
     )
 
 
+def _exchange_limits(
+    ip_key: bytes | None, fingerprint_key: bytes | None
+) -> tuple[tuple[str | None, bytes | None, int], ...]:
+    global_limit = (
+        EXCHANGE_GLOBAL_FAILURE_LIMIT if ip_key else NO_IP_EXCHANGE_GLOBAL_FAILURE_LIMIT
+    )
+    return (
+        ("ip_key", ip_key, 5),
+        ("fingerprint_key", fingerprint_key, 5),
+        (None, None, global_limit),
+    )
+
+
 class MachineAuthStore:
     """Own challenge, token, and persistent throttle state behind three operations."""
 
@@ -464,11 +479,7 @@ class MachineAuthStore:
             retry = self._retry_after(
                 connection,
                 "exchange_failure",
-                (
-                    ("ip_key", ip_key, 5),
-                    ("fingerprint_key", fingerprint_key, 5),
-                    (None, None, EXCHANGE_GLOBAL_FAILURE_LIMIT),
-                ),
+                _exchange_limits(ip_key, fingerprint_key),
                 now,
                 15,
             )
@@ -591,11 +602,7 @@ class MachineAuthStore:
             retry = self._retry_after(
                 connection,
                 "exchange_failure",
-                (
-                    ("ip_key", ip_key, 5),
-                    ("fingerprint_key", fingerprint_key, 5),
-                    (None, None, EXCHANGE_GLOBAL_FAILURE_LIMIT),
-                ),
+                _exchange_limits(ip_key, fingerprint_key),
                 now,
                 15,
             )

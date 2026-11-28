@@ -510,4 +510,20 @@ def test_global_agent_auth_limits_above_old_ceilings_do_not_block_another_ip(age
             json={"challenge_id": str(uuid.uuid4()), "signature": "bad"},
         )
         assert response.status_code == 401
+    client.headers["X-Forwarded-For"] = "192.0.2.50"
+    assert authenticate(client, store, private, identity["fingerprint"])
+
+
+def test_agent_auth_without_ip_keeps_the_old_global_limits(agent_app):
+    client, store, private, public = agent_app
+    identity = register(client, private, public, "no_ip_agent")
+    with store.engine.begin() as connection:
+        connection.execute(insert(machine_auth_events), [{"event": f"{machine_auth.AGENT_EVENT_PREFIX}exchange"}] * 30)
+    token = client.post("/api/agents/auth/token", json={"challenge_id": str(uuid.uuid4()), "signature": "bad"})
+    assert token.status_code == 429, "an exchange without an IP must keep the global limit of 30"
+    with store.engine.begin() as connection:
+        connection.execute(insert(machine_auth_events), [{"event": f"{machine_auth.AGENT_EVENT_PREFIX}challenge"}] * 300)
+    challenge = client.post("/api/agents/auth/challenge", json={"key_fingerprint": identity["fingerprint"]})
+    assert challenge.status_code == 429, "a challenge without an IP must keep the global limit of 300"
+    client.headers["X-Forwarded-For"] = "192.0.2.50"
     assert authenticate(client, store, private, identity["fingerprint"])

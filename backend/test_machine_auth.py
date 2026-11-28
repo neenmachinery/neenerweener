@@ -379,7 +379,7 @@ def test_garbage_exchange_bodies_spend_no_failure_budget(machine_app):
 
 def test_global_exchange_failures_above_old_limit_do_not_block_another_ip(machine_app):
     private, _public, _store, _secret = machine_app
-    client = TestClient(app.app, base_url="http://127.0.0.1")
+    client = TestClient(app.app, base_url="http://127.0.0.1", headers={"X-Forwarded-For": "192.0.2.50"})
     for index in range(31):
         response = client.post(
             "/api/cli/auth/token",
@@ -387,6 +387,26 @@ def test_global_exchange_failures_above_old_limit_do_not_block_another_ip(machin
             json={"challenge_id": str(uuid.uuid4()), "signature": WRONG_SIGNATURE},
         )
         assert response.status_code == 401
+    _challenge, token = challenge_and_token(client, private)
+    assert token.status_code == 200
+
+
+def test_exchange_without_ip_keeps_the_old_global_limit(machine_app):
+    private, _public, _store, _secret = machine_app
+    client = TestClient(app.app, base_url="http://127.0.0.1")
+    for index in range(30):
+        response = client.post(
+            "/api/cli/auth/token",
+            headers={"X-Forwarded-For": f"203.0.113.{index}"},
+            json={"challenge_id": str(uuid.uuid4()), "signature": WRONG_SIGNATURE},
+        )
+        assert response.status_code == 401
+    limited = client.post(
+        "/api/cli/auth/token",
+        json={"challenge_id": str(uuid.uuid4()), "signature": WRONG_SIGNATURE},
+    )
+    assert limited.status_code == 429, "an exchange without an IP must keep the global limit of 30"
+    client.headers["X-Forwarded-For"] = "192.0.2.50"
     _challenge, token = challenge_and_token(client, private)
     assert token.status_code == 200
 

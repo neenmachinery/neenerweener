@@ -45,9 +45,14 @@ from timeline import database_engine, metadata
 SESSION_HOURS = 12
 RATE_WINDOW_MINUTES = 15
 IP_FAILURE_LIMIT = 5
-# No account-wide lock: it let a few IPs lock Henry out. The global ceiling only caps
-# distributed guessing; argon2 verifies run at most LOGIN_VERIFY_CONCURRENCY at once (app.py).
+# No account-wide lock for requests with an IP: it let a few IPs lock Henry out. The global
+# ceiling only caps distributed guessing; argon2 verifies run at most LOGIN_VERIFY_CONCURRENCY
+# at once (app.py).
 GLOBAL_FAILURE_LIMIT = 1000
+# A request with no usable client IP has no per-IP bucket, so it keeps the stricter limits:
+# an account bucket counted only by such requests, and a lower cap on the shared global counter.
+NO_IP_ACCOUNT_FAILURE_LIMIT = 30
+NO_IP_GLOBAL_FAILURE_LIMIT = 300
 PRODUCTION_COOKIE = "__Host-ween_session"
 DEVELOPMENT_COOKIE = "ween_session_dev"
 CSRF_HEADER = "X-CSRF-Token"
@@ -177,6 +182,7 @@ def _decode_rate_limit_key(value: str | None) -> bytes | None:
 @dataclass(frozen=True)
 class RateIdentity:
     ip: bytes | None
+    account: bytes
     global_: bytes
 
     @classmethod
@@ -184,14 +190,14 @@ class RateIdentity:
         canonical_ip = railway_client_ip(raw_headers)
         return cls(
             ip=_rate_bucket(secret, b"ip", canonical_ip.encode("ascii")) if canonical_ip else None,
+            account=_rate_bucket(secret, b"account", b"admin"),
             global_=_rate_bucket(secret, b"global", b"all"),
         )
 
     def buckets(self) -> tuple[tuple[str, bytes, int], ...]:
-        buckets = (("global", self.global_, GLOBAL_FAILURE_LIMIT),)
         if self.ip is not None:
-            return (("ip", self.ip, IP_FAILURE_LIMIT), *buckets)
-        return buckets
+            return (("ip", self.ip, IP_FAILURE_LIMIT), ("global", self.global_, GLOBAL_FAILURE_LIMIT))
+        return (("account", self.account, NO_IP_ACCOUNT_FAILURE_LIMIT), ("global", self.global_, NO_IP_GLOBAL_FAILURE_LIMIT))
 
 
 def _rate_bucket(secret: bytes, domain: bytes, value: bytes) -> bytes:
@@ -291,8 +297,10 @@ class AuthStore:
         expires_at = datetime.now(timezone.utc) + timedelta(hours=SESSION_HOURS)
         with self.engine.begin() as connection:
             self._lock_failures(connection)
+            cleared = [identity.account]
             if identity.ip is not None:
-                connection.execute(delete(admin_login_failures).where(admin_login_failures.c.bucket_key == identity.ip))
+                cleared.append(identity.ip)
+            connection.execute(delete(admin_login_failures).where(admin_login_failures.c.bucket_key.in_(cleared)))
             # Login reserves one global failure before verify; a success gives it back.
             is_global = (admin_login_failures.c.bucket_key == identity.global_) & (admin_login_failures.c.bucket_type == "global")
             connection.execute(delete(admin_login_failures).where(is_global, admin_login_failures.c.failure_count == 1))
