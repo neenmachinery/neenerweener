@@ -414,7 +414,7 @@ def _public_profile(profile: dict) -> dict:
 
 
 def trusted_client_ip(request: Request) -> str | None:
-    return railway_client_ip(request)
+    return railway_client_ip(request.headers.raw)
 
 
 def _admin_config() -> AdminConfig:
