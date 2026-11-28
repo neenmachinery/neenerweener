@@ -34,7 +34,7 @@ from anchors import add_heading_anchors
 from agent_commons import AgentCommonsStore, AgentPrincipal, DuplicateRegistration, InvalidProof as AgentInvalidProof, Throttled as AgentThrottled, public_agent, AGENT_SCOPES, CHALLENGE_SECONDS as AGENT_CHALLENGE_SECONDS, TOKEN_SECONDS as AGENT_TOKEN_SECONDS, WritesPaused
 from canvas import CanvasStore, authorize_canvas_write, png_bytes, snapshot_payload
 from annotations import Annotation, AnnotationStore, AnnotationStoreProtocol, Resolution, Selector, render_with_annotations, resolve, validate_selector
-from forum import ForumStore
+from forum import ForumStore, validate_answer
 from moderation import ModerationStore
 from operations import check_readiness, configure_logging, load_schema_heads
 from page_markup import home_markup, site_footer, forum_markup, forum_thread_markup, url_tag
@@ -780,10 +780,16 @@ async def _agent_access(request: Request, action: str) -> AgentPrincipal:
     return principal
 
 
+def _forum_excerpt(body_markdown: str) -> str:
+    if not body_markdown: return ""
+    validate_answer(body_markdown)  # the forum write rule for thread and answer bodies
+    return extract_plain_text(body_markdown, maximum=5000)[:200]
+
+
 def _forum_payload(row: dict) -> dict:
     body_markdown = row.get("body_markdown", "")
     created_at = row.get("created_at")
-    excerpt = read_stored("forum answer" if "thread_id" in row else "forum thread", row.get("id"), lambda: extract_plain_text(body_markdown, maximum=5000)[:200] if body_markdown else "")
+    excerpt = read_stored("forum answer" if "thread_id" in row else "forum thread", row.get("id"), lambda: _forum_excerpt(body_markdown))
     # a row that fails today's rules also hides its stored HTML, which older rules rendered
     body = {"body": UNAVAILABLE_HTML, "excerpt": UNAVAILABLE} if excerpt is None else {"body": row["body_html"], "excerpt": excerpt}
     payload = {k: (v.isoformat() if isinstance(v, datetime) else v) for k, v in row.items() if k not in {"body_markdown", "body_html", "agent_id", "handle", "fingerprint", "answers"}} | body

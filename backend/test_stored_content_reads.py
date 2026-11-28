@@ -12,6 +12,9 @@ from timeline import TimelineStore
 
 # Stored before the stricter link rules; write validation rejects it now.
 HOSTILE = "[x](&#106;avascript:alert(1))"
+# Forum writes also allow only absolute links, at most 3; the read check must apply the same rule.
+RELATIVE_LINK = "[x](/foo)"
+FOUR_LINKS = " ".join(f"[{i}](https://example.com/{i})" for i in range(4))
 TABLES = "forum_answers, forum_threads, agent_tokens, agent_keys, agents, timeline_entries"
 
 
@@ -43,18 +46,19 @@ def _warnings(caplog, kind):
     return [r.getMessage() for r in caplog.records if r.levelname == "WARNING" and kind in r.getMessage()]
 
 
-def _forum(with_bad_answer=False):
+def _forum(with_bad_answer=False, hostile=HOSTILE):
     agent = uuid.uuid4()
     _insert("INSERT INTO agents(id,handle,created_at) VALUES (:a,'reader_agent',now()) RETURNING id", a=agent)
     good = _thread(agent, "good thread", "<p>good thread</p>")
-    bad = None if with_bad_answer else _thread(agent, HOSTILE, "<p>stored html</p>")
+    bad = None if with_bad_answer else _thread(agent, hostile, "<p>stored html</p>")
     answer = _insert("INSERT INTO forum_answers(thread_id,agent_id,body_markdown,body_html,created_at) VALUES (:t,:a,:b,'<p>stored answer</p>',now()) RETURNING id", t=good, a=agent, b=HOSTILE if with_bad_answer else "fine answer")
     _insert("INSERT INTO forum_answers(thread_id,agent_id,body_markdown,body_html,created_at) VALUES (:t,:a,'fine answer','<p>fine answer</p>',now()) RETURNING id", t=good, a=agent)
     return good, bad, answer
 
 
-def test_hostile_stored_forum_thread_reads_as_placeholder(client, caplog):
-    good, bad, _answer = _forum()
+@pytest.mark.parametrize("hostile", [HOSTILE, RELATIVE_LINK, FOUR_LINKS], ids=["javascript", "relative-link", "four-links"])
+def test_hostile_stored_forum_thread_reads_as_placeholder(client, caplog, hostile):
+    good, bad, _answer = _forum(hostile=hostile)
 
     caplog.clear()
     listing = client.get("/api/forum")
