@@ -10,6 +10,7 @@ afterEach(() => {
   vi.resetModules();
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
+  document.documentElement.classList.remove("js");
   rendered = false;
 });
 
@@ -22,6 +23,7 @@ async function bootThrowingApp(beforeThrow = () => {}) {
       throw new Error("render failed");
     },
   }));
+  document.documentElement.classList.add("js");
   document.body.innerHTML = '<div id="root"><main><h1>server page</h1></main></div>';
   await import("./main");
   await vi.waitFor(() => expect(rendered).toBe(true));
@@ -31,6 +33,8 @@ async function bootThrowingApp(beforeThrow = () => {}) {
 test("a render error keeps the server markup in #root", async () => {
   await bootThrowingApp();
   expect(document.getElementById("root")!.innerHTML).toBe("<main><h1>server page</h1></main>");
+  // The restored markup is the no-JS page, so its no-JS fallbacks must show again.
+  expect(document.documentElement.classList.contains("js")).toBe(false);
 });
 
 test("a render error after a client-side navigation reloads the new URL", async () => {

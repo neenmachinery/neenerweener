@@ -12,8 +12,13 @@ const serverUrl = location.pathname + location.search;
 createRoot(root, {
   onUncaughtError(error) {
     console.error(error);
-    if (location.pathname + location.search === serverUrl) root.innerHTML = serverMarkup;
-    else location.reload();
+    if (location.pathname + location.search === serverUrl) {
+      root.innerHTML = serverMarkup;
+      // The restored markup is the no-JS page; drop the "js" class from index.html so its no-JS fallbacks show.
+      document.documentElement.classList.remove("js");
+    } else {
+      location.reload();
+    }
   },
 }).render(
   <StrictMode>
