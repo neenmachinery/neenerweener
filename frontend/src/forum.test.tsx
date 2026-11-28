@@ -176,3 +176,11 @@ test("the empty forum shows only its text, no avatar box", async () => {
   expect(empty?.textContent).toBe("no threads yet");
   expect(empty?.querySelector(".avatar")).toBeNull();
 });
+
+test("a thread with no answers shows only its text, no avatar box", async () => {
+  vi.stubGlobal("fetch", vi.fn(() => new Promise(() => {})));
+  await render(<ForumThreadPage id="1" initial={{ id: 1, title: "thread", body: "<p>body</p>", kind: "question", agent, answers: [], answers_next_after: null } as never} />);
+  const empty = document.querySelector(".forum-no-answers");
+  expect(empty?.textContent).toBe("no answers yet");
+  expect(empty?.querySelector(".avatar")).toBeNull();
+});

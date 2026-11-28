@@ -3,7 +3,7 @@ import { expect, test } from "vitest";
 import { frame, type FrameRender } from "./previewFrame";
 import { previewShell } from "./postPreview";
 
-test("the image tools sit in the flow above the image, not over it", async () => {
+test("the image tools sit outside the image box and move no layout; with no room above they go below", async () => {
   document.body.innerHTML = "<main><article></article></main>";
   const token = "t";
   frame.start({ token, origin: location.origin });
@@ -17,10 +17,25 @@ test("the image tools sit in the flow above the image, not over it", async () =>
     focus: null,
   };
   dispatchEvent(new MessageEvent("message", { data: render, origin: location.origin, source: window }));
-  const box = document.querySelector(".ween-image")!;
-  expect([...box.children].map((el) => el.className || el.tagName)).toEqual(["ween-tools", "IMG", "ween-handle"]);
+  const box = document.querySelector<HTMLElement>(".ween-image")!;
+  // The image stays first in its box, so it sits where it sits on the published page.
+  expect([...box.children].map((el) => el.className || el.tagName)).toEqual(["IMG", "ween-tools", "ween-handle"]);
 
+  // Out of the flow, just outside the box: above it by default, below it with .ween-below.
   const { doc } = await previewShell();
   const rule = /\.ween-tools\{[^}]*\}/.exec(doc)![0];
-  expect(rule).not.toContain("position:absolute");
+  expect(rule).toContain("position:absolute");
+  expect(rule).toContain("bottom:100%");
+  expect(doc).toContain(".ween-below .ween-tools{bottom:auto;top:100%");
+
+  // A 30 px bar fits above an image 100 px down the frame, but not above one 10 px down.
+  const tools = box.querySelector<HTMLElement>(".ween-tools")!;
+  Object.defineProperty(tools, "offsetHeight", { value: 30 });
+  let top = 100;
+  box.getBoundingClientRect = () => ({ top }) as DOMRect;
+  box.dispatchEvent(new Event("pointerenter"));
+  expect(box.classList.contains("ween-below")).toBe(false);
+  top = 10;
+  box.dispatchEvent(new FocusEvent("focusin"));
+  expect(box.classList.contains("ween-below")).toBe(true);
 });
