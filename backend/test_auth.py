@@ -4,6 +4,8 @@ import os
 import secrets
 import subprocess
 import sys
+import threading
+import time
 import uuid
 from datetime import datetime, timedelta, timezone
 
@@ -974,6 +976,79 @@ def test_concurrent_failures_cannot_exceed_ip_allowance(configured_app):
         results = list(executor.map(lambda _: auth_store.record_failure(identity), range(10)))
     assert sum(result is None for result in results) == 5
     assert sum(isinstance(result, int) for result in results) == 5
+
+
+def _wrong_login(make_client, ip):
+    client = make_client(base_url="http://127.0.0.1")
+    return client.post(
+        "/api/admin/login",
+        headers={"Origin": "http://127.0.0.1", "X-Forwarded-For": ip},
+        json={"password": "wrong"},
+    )
+
+
+def test_parallel_wrong_logins_reach_verify_at_most_ip_limit(configured_app, make_client, monkeypatch):
+    calls = []
+
+    def slow_verify(_password, _hash):
+        calls.append(1)
+        time.sleep(0.3)
+        return False
+
+    monkeypatch.setattr(app, "verify_password", slow_verify)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=10) as executor:
+        responses = list(executor.map(lambda _: _wrong_login(make_client, "198.51.100.50"), range(10)))
+    assert len(calls) <= 5, f"{len(calls)} parallel guesses reached argon2 verify"
+    assert sorted(response.status_code for response in responses) == [401] * 5 + [429] * 5
+
+
+def test_login_verify_concurrency_is_bounded(configured_app, make_client, monkeypatch):
+    lock = threading.Lock()
+    active = []
+    peak = []
+
+    def slow_verify(_password, _hash):
+        with lock:
+            active.append(1)
+            peak.append(len(active))
+        time.sleep(0.2)
+        with lock:
+            active.pop()
+        return False
+
+    monkeypatch.setattr(app, "verify_password", slow_verify)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=6) as executor:
+        responses = list(executor.map(lambda index: _wrong_login(make_client, f"198.51.100.{60 + index}"), range(6)))
+    assert max(peak) <= 2, f"{max(peak)} argon2 verifies ran at once"
+    assert [response.status_code for response in responses] == [401] * 6
+    assert app.LOGIN_VERIFY_CONCURRENCY == 2
+
+
+def test_login_fails_closed_when_verify_slots_are_busy(configured_app, make_client, monkeypatch):
+    slots = threading.BoundedSemaphore(1)
+    slots.acquire()
+    # raising=False so the unchanged base still reaches the status assertion
+    monkeypatch.setattr(app, "_LOGIN_VERIFY_SLOTS", slots, raising=False)
+    monkeypatch.setattr(app, "LOGIN_VERIFY_WAIT_SECONDS", 0.05, raising=False)
+    response = _wrong_login(make_client, "198.51.100.70")
+    assert response.status_code == 429
+    assert response.headers["retry-after"] == "1"
+
+
+def test_correct_login_after_wrong_ones_clears_reservations(configured_app, make_client):
+    password, auth_store, _ = configured_app
+    for _ in range(4):
+        assert _wrong_login(make_client, "198.51.100.80").status_code == 401
+    client = make_client(base_url="http://127.0.0.1")
+    response = client.post(
+        "/api/admin/login",
+        headers={"Origin": "http://127.0.0.1", "X-Forwarded-For": "198.51.100.80"},
+        json={"password": password},
+    )
+    assert response.status_code == 204
+    with auth_store.engine.connect() as connection:
+        remaining = connection.execute(select(admin_login_failures)).mappings().all()
+    assert [(row["bucket_type"], row["failure_count"]) for row in remaining] == [("global", 4)]
 
 
 def test_overview_counts_every_entry_and_needs_a_session(configured_app, make_client):
