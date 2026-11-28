@@ -75,6 +75,8 @@ export function drawCanvas(canvas: HTMLCanvasElement, snapshot: CanvasSnapshot, 
   context.imageSmoothingEnabled = false;
   context.clearRect(0, 0, canvas.width, canvas.height);
   context.drawImage(source, 0, 0, canvas.width, canvas.height);
+  // makes the canvas opaque (see .canvas-frame canvas[data-drawn]) so the page-load png under it stops showing through empty cells
+  canvas.dataset.drawn = "";
 }
 
 function delay(milliseconds: number) {
