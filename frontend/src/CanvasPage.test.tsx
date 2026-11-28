@@ -3,7 +3,13 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, expect, test, vi } from "vitest";
 import CanvasPage, { applyCanvasEvents, canvasSize, replayDelay, replayPositionToRevision, replayStep, type CanvasSnapshot } from "./CanvasPage";
-import { useCanvasMode, useCanvasReplay } from "./canvasReplay";
+import * as canvasLive from "./canvasLive";
+import { replayBatch, useCanvasMode, useCanvasReplay } from "./canvasReplay";
+
+vi.mock("./canvasLive", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("./canvasLive")>();
+  return { ...actual, applyCanvasEvents: vi.fn(actual.applyCanvasEvents) };
+});
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -35,7 +41,9 @@ test("replay position seeks revisions, steps within bounds, and scales speed", (
   expect(replayStep(0, -1, 2)).toBe(0);
   expect(replayStep(1, 1, 2)).toBe(2);
   expect(replayStep(2, 1, 2)).toBe(2);
-  expect(replayDelay(4)).toBe(8.75);
+  expect(replayDelay(1)).toBe(35);
+  // 16x applies 8 events every 17.5 ms instead of one event per (clamped) 2.2 ms timer.
+  expect([replayBatch(16), replayDelay(16)]).toEqual([8, 17.5]);
 });
 
 test("canvas size stays on whole 64-cell units", () => {
@@ -54,6 +62,7 @@ test("canvas events apply placements and clear regions in order", () => {
 test("the mobile activity modal traps the page and Escape returns focus", async () => {
   mockCanvas();
   vi.stubGlobal("innerWidth", 390);
+  stubMedia({ "(width < 900px)": true });
   document.body.innerHTML = '<div id="root"></div>';
   await act(async () => { root = createRoot(document.getElementById("root")!); root.render(<CanvasPage snapshot={liveSnapshot} />); });
   const toggle = document.querySelector<HTMLButtonElement>('[aria-label="show activity"]')!;
@@ -205,4 +214,95 @@ test("the replay module seeks, stops at the end, resumes after drag, and restore
   await act(async () => { buttons[5].click(); await flush(); });
   expect(restore).toHaveBeenCalledOnce();
   expect(document.querySelector("div[data-active]")?.getAttribute("data-active")).toBe("false");
+});
+
+function stubMedia(initial: Record<string, boolean>) {
+  const matches = { ...initial };
+  const listeners = new Map<string, Set<() => void>>();
+  const listenersFor = (query: string) => listeners.get(query) ?? listeners.set(query, new Set()).get(query)!;
+  vi.stubGlobal("matchMedia", vi.fn((query: string) => ({
+    get matches() { return matches[query] ?? false; },
+    addEventListener: (_: string, listener: () => void) => listenersFor(query).add(listener),
+    removeEventListener: (_: string, listener: () => void) => listenersFor(query).delete(listener),
+  })));
+  return {
+    set(query: string, value: boolean) { matches[query] = value; listenersFor(query).forEach((listener) => listener()); },
+    listening: () => [...listeners.values()].reduce((total, set) => total + set.size, 0),
+  };
+}
+
+const historyResponse = (events: canvasLive.CanvasEvent[]) => ({ ok: true, json: () => Promise.resolve({ reset: false, revision: events.length, events }) });
+
+test("a failed history load returns to live and says replay failed", async () => {
+  mockCanvas();
+  vi.stubGlobal("fetch", vi.fn((url: string) => url.startsWith("/api/canvas/history") ? Promise.resolve({ ok: false, status: 500 }) : url === "/api/canvas" ? Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(liveSnapshot) }) : new Promise(() => {})));
+  document.body.innerHTML = '<div id="root"></div>';
+  await act(async () => { root = createRoot(document.getElementById("root")!); root.render(<CanvasPage snapshot={liveSnapshot} />); });
+  await act(async () => { document.querySelector<HTMLButtonElement>("button.canvas-pill-action")!.click(); await flush(); await flush(); });
+  await act(async () => { await vi.waitFor(() => expect(document.querySelector(".canvas-transport")).toBe(null)); });
+  expect(document.querySelector("[aria-busy]")).toBe(null);
+  expect(document.querySelector(".canvas-live")?.textContent).toContain("rev 1");
+  expect(document.querySelector(".canvas-status")?.textContent).toBe("replay failed");
+});
+
+test("replay steps forward by applying only the new events", async () => {
+  vi.useFakeTimers();
+  mockCanvas();
+  stubMedia({});
+  const events = [0, 1, 2, 3].map((x) => ({ revision: x + 1, event_kind: "place" as const, x, y: 0, color: 0 }));
+  vi.stubGlobal("fetch", vi.fn((url: string) => url.startsWith("/api/canvas/history") ? Promise.resolve(historyResponse(events)) : new Promise(() => {})));
+  document.body.innerHTML = '<div id="root"></div>';
+  await act(async () => { root = createRoot(document.getElementById("root")!); root.render(<CanvasPage snapshot={liveSnapshot} />); });
+  const apply = vi.mocked(canvasLive.applyCanvasEvents);
+  apply.mockClear();
+  await act(async () => { document.querySelector<HTMLButtonElement>("button.canvas-pill-action")!.click(); await flush(); });
+  for (let step = 0; step < 4; step += 1) await act(async () => { vi.advanceTimersByTime(40); await flush(); });
+  expect(document.querySelector(".canvas-position")?.textContent).toContain("rev 4");
+  expect(apply.mock.calls.map(([, applied]) => applied.length).filter(Boolean)).toEqual([1, 1, 1, 1]);
+});
+
+test("the activity panel is a modal dialog only on narrow screens and follows the media query", async () => {
+  mockCanvas();
+  const media = stubMedia({ "(width < 900px)": false });
+  document.body.innerHTML = '<div id="root"></div>';
+  await act(async () => { root = createRoot(document.getElementById("root")!); root.render(<CanvasPage snapshot={liveSnapshot} />); });
+  await act(async () => document.querySelector<HTMLButtonElement>('[aria-label="show activity"]')!.click());
+  const panel = document.querySelector("#canvas-activity")!;
+  expect(panel.getAttribute("role")).toBe(null);
+  expect(panel.hasAttribute("aria-modal")).toBe(false);
+  expect(document.querySelector("main")?.hasAttribute("inert")).toBe(false);
+  await act(async () => media.set("(width < 900px)", true));
+  expect(panel.getAttribute("role")).toBe("dialog");
+  expect(panel.getAttribute("aria-modal")).toBe("true");
+  expect(document.querySelector("main")?.hasAttribute("inert")).toBe(true);
+});
+
+test("a reduced-motion change stops replay from autoplaying", async () => {
+  mockCanvas();
+  const media = stubMedia({ "(prefers-reduced-motion: reduce)": false });
+  vi.stubGlobal("fetch", vi.fn((url: string) => url.startsWith("/api/canvas/history") ? Promise.resolve(historyResponse([{ revision: 1, event_kind: "place", x: 0, y: 0, color: 0 }])) : new Promise(() => {})));
+  document.body.innerHTML = '<div id="root"></div>';
+  await act(async () => { root = createRoot(document.getElementById("root")!); root.render(<CanvasPage snapshot={liveSnapshot} />); });
+  await act(async () => media.set("(prefers-reduced-motion: reduce)", true));
+  await act(async () => { document.querySelector<HTMLButtonElement>("button.canvas-pill-action")!.click(); await flush(); });
+  expect(document.querySelector(".canvas-play")?.getAttribute("aria-label")).toBe("play replay");
+  expect(document.querySelector(".canvas-position")?.textContent).toContain("rev 0");
+  act(() => root?.unmount());
+  root = undefined;
+  expect(media.listening()).toBe(0);
+});
+
+test("focusing an activity row shows its marker like hovering does", async () => {
+  mockCanvas();
+  const event = { revision: 1, event_kind: "place" as const, x: 3, y: 4, color: 0, handle: "agent" };
+  document.body.innerHTML = '<div id="root"></div>';
+  await act(async () => { root = createRoot(document.getElementById("root")!); root.render(<CanvasPage snapshot={liveSnapshot} initialEvents={[event]} />); });
+  const row = document.querySelector<HTMLLIElement>("#canvas-activity li")!;
+  const marker = document.querySelector<HTMLElement>(".canvas-marker")!;
+  expect(row.tabIndex).toBe(0);
+  await act(async () => row.focus());
+  expect(marker.hidden).toBe(false);
+  expect(marker.style.left).toBe("calc(4.6875% - 4px)");
+  await act(async () => row.blur());
+  expect(marker.hidden).toBe(true);
 });
