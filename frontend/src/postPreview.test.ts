@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { expect, test } from "vitest";
-import { previewShell } from "./postPreview";
+import { previewHtml, previewShell } from "./postPreview";
 import { frameUrl } from "./previewFrame";
 
 // The srcdoc frame inherits the site's enforced policy (script-src 'self' plus one hash, no nonce), so an inline
@@ -46,4 +46,18 @@ test("the preview frame lays out the post as the published page does", async () 
   expect(css).toContain(`@media (max-width: ${shell}px) {\n  main.admin-shell:has(> .admin-content > .admin-page:not([hidden]) .post-editor) {\n    display: flex;\n    flex-direction: column;\n    align-items: stretch;`);
   // Its top bar spans the window, as under 760px (the wide shell's align-items: start would shrink it to its content).
   expect(css).toContain("main.admin-shell {\n    display: flex;\n    flex-direction: column;\n    align-items: stretch;");
+});
+
+// The server lists only images that appear once (the ones it can edit); a repeated pasted image still needs its
+// data: URL, and an image pasted but no longer in the text is not sent.
+test("the preview sends the data: url of every pasted image in the post, repeated ones too", async () => {
+  const html = '<p><img src="/media/m1/lg.webp" alt=""></p><p><img src="/media/m2/lg.webp" alt=""> <img src="/media/m2/lg.webp" alt=""></p>';
+  const images = [{ id: "m1", block: 0, standalone: true, width: null }];
+  const local = new Map([
+    ["m1", "data:image/png;base64,AA=="],
+    ["m2", "data:image/png;base64,BB=="],
+    ["m3", "data:image/png;base64,CC=="],
+  ]);
+  const shown = await previewHtml({ html, blocks: 2, images }, local);
+  expect(shown.local).toEqual({ m1: "data:image/png;base64,AA==", m2: "data:image/png;base64,BB==" });
 });
