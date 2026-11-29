@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { AdminPageProps } from "./adminPages";
 import { Button } from "./EntryEditor";
 import { compact } from "./time";
@@ -7,7 +7,8 @@ import { useRequest } from "./useRequest";
 // The fields this page uses from GET /api/admin/agents (backend/moderation.py overview).
 type Agent = { id: string; handle: string; fingerprint_suffix: string; banned: boolean };
 // A thread has a title and a null thread_id; an answer has its thread's id.
-type ForumItem = { id: number; thread_id: number | null; title?: string; handle: string; hidden: boolean };
+// A deleted item stays in the list but takes no more actions.
+type ForumItem = { id: number; thread_id: number | null; title?: string; handle: string; hidden: boolean; deleted: boolean };
 type Data = {
   agents: Agent[];
   threads: ForumItem[];
@@ -27,6 +28,8 @@ export default function AdminAgents({ send, expire, active }: AdminPageProps) {
   // Only the newest load may write, and none after unmount; one action at a time.
   const loads = useRequest("load");
   const actions = useRequest("submit");
+  // The row of the last successful action, to place focus after the reload.
+  const actedRow = useRef<Element | null>(null);
 
   // quiet: a reload keeps the shown data until the new data arrives.
   const load = async (quiet = false) => {
@@ -50,6 +53,7 @@ export default function AdminAgents({ send, expire, active }: AdminPageProps) {
   }, [active]);
 
   const action = async (key: string, url: string, body: object) => {
+    const row = document.activeElement?.closest(".admin-row") ?? null;
     // Set inside run, so an action dropped while another runs does not mark its button busy.
     const r = await actions.run((signal) => {
       setBusyKey(key);
@@ -57,8 +61,22 @@ export default function AdminAgents({ send, expire, active }: AdminPageProps) {
     });
     if (!r.ok) return r.status === 401 ? expire() : setError(r.message);
     setConfirm("");
+    actedRow.current = row;
     load(true);
   };
+
+  // A delete removes its row's buttons, and focus falls to the page body.
+  // Move it to the next row with an action, else the previous one, else the section heading.
+  useEffect(() => {
+    const row = actedRow.current;
+    actedRow.current = null;
+    if (!row || document.activeElement !== document.body) return;
+    const rows = [...(row.parentElement?.querySelectorAll(".admin-row") ?? [])];
+    const at = rows.indexOf(row);
+    const next = [...rows.slice(at + 1), ...rows.slice(0, at).reverse()].find((r) => r.querySelector("button"));
+    const target = next?.querySelector("button") ?? row.parentElement?.querySelector("h2");
+    if (target instanceof HTMLElement) target.focus();
+  }, [data]);
 
   // A button that asks for a second click to confirm.
   const dangerous = (key: string, url: string, body: object, actionName: string, target: string, busyLabel: string) => (
@@ -115,7 +133,7 @@ export default function AdminAgents({ send, expire, active }: AdminPageProps) {
             })}
           </section>
           <section className="admin-section">
-            <h2>forum</h2>
+            <h2 tabIndex={-1}>forum</h2>
             {[...data.threads, ...data.answers].map((x) => {
               const kind = x.thread_id ? "answer" : "thread";
               const verb = x.hidden ? "unhide" : "hide";
@@ -124,15 +142,20 @@ export default function AdminAgents({ send, expire, active }: AdminPageProps) {
                 <div className="admin-row" key={`${kind}-${x.id}`}>
                   <span>
                     {x.title || `answer ${x.id}`} · {x.handle}
+                    {x.deleted && " · deleted"}
                   </span>
-                  <Button
-                    onClick={() => action(key, `/api/admin/forum/${kind}/${x.id}/${verb}`, {})}
-                    busy={busyKey === key}
-                    busyLabel={x.hidden ? "unhiding" : "hiding"}
-                    label={verb}
-                    name={`${verb} ${kind} ${x.id}`}
-                  />
-                  {dangerous(`delete-${kind}-${x.id}`, `/api/admin/forum/${kind}/${x.id}/delete`, { confirm: true }, "delete", `${kind} ${x.id}`, "deleting")}
+                  {!x.deleted && (
+                    <>
+                      <Button
+                        onClick={() => action(key, `/api/admin/forum/${kind}/${x.id}/${verb}`, {})}
+                        busy={busyKey === key}
+                        busyLabel={x.hidden ? "unhiding" : "hiding"}
+                        label={verb}
+                        name={`${verb} ${kind} ${x.id}`}
+                      />
+                      {dangerous(`delete-${kind}-${x.id}`, `/api/admin/forum/${kind}/${x.id}/delete`, { confirm: true }, "delete", `${kind} ${x.id}`, "deleting")}
+                    </>
+                  )}
                 </div>
               );
             })}

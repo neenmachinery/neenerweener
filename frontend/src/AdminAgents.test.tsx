@@ -119,3 +119,33 @@ test("a second action while one runs does not mark its button busy", async () =>
   expect(hide.getAttribute("aria-busy")).toBe("false");
   expect(send.mock.calls.filter(([, url]) => url !== "/api/admin/agents")).toHaveLength(1);
 });
+
+test("a deleted thread and answer show deleted and offer no actions", async () => {
+  const deleted = { ...data, threads: [{ ...data.threads[0], deleted: true }], answers: [{ ...data.answers[0], deleted: true }] };
+  await render(vi.fn().mockResolvedValue(ok(deleted)));
+  const rows = [...document.querySelectorAll(".admin-section:nth-of-type(3) .admin-row")];
+  expect(rows.map((row) => row.textContent)).toEqual(["thread · a · deleted", "answer 1 · b · deleted"]);
+  expect(rows.flatMap((row) => [...row.querySelectorAll("button")])).toHaveLength(0);
+});
+
+test("deleting a forum item moves focus to the next row's action, else the previous, else the heading", async () => {
+  const deleteBy = async (send: any, name: string) => {
+    const button = () => document.querySelector<HTMLButtonElement>(`[aria-label="${name}"], [aria-label="confirm ${name}"]`)!;
+    button().focus();
+    act(() => button().click());
+    await act(async () => { button().click(); await Promise.resolve(); await Promise.resolve(); });
+    expect(send).toHaveBeenCalledWith("POST", expect.stringContaining("/delete"), { confirm: true }, expect.anything());
+  };
+  const thread = { ...data.threads[0], deleted: true };
+  const answer = { ...data.answers[0], deleted: true };
+  let after = data;
+  const send = vi.fn(async (method: string) => method === "POST" ? ok({}) : ok(after));
+  await render(send);
+  after = { ...data, threads: [thread] };
+  await deleteBy(send, "delete thread 1");
+  expect(document.activeElement?.getAttribute("aria-label")).toBe("hide answer 1");
+
+  after = { ...data, threads: [thread], answers: [answer] };
+  await deleteBy(send, "delete answer 1");
+  expect(document.activeElement?.textContent).toBe("forum");
+});

@@ -7,6 +7,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 import app
+import code_browser
 import routes
 from page_markup import forum_markup, forum_thread_markup
 
@@ -20,7 +21,7 @@ def client(tmp_path, monkeypatch):
     code = tmp_path / "code" / "demo"
     (code / "src").mkdir(parents=True)
     (code / "src" / "main.py").write_text("print(1)\n")
-    monkeypatch.setattr(app, "CODE_DIR", tmp_path / "code")
+    monkeypatch.setattr(code_browser, "CODE_DIR", tmp_path / "code")
     class EmptyStore:
         def list(self, before, limit):
             return []
@@ -128,8 +129,9 @@ def site(tmp_path, monkeypatch):
     (posts / "hello.md").write_text('---\ntitle: hello\ndate: 2026-01-01\ntags: [z, "ä", \'a&<"\', "\\ue000", "\\U00010000"]\n---\nbody\n')
     (tmp_path / "code" / "demo").mkdir(parents=True)
     (tmp_path / "code" / "demo" / "hello.py").write_text("print(1)\n")
-    for name, value in (("FRONTEND_DIST", dist), ("POSTS_DIR", posts), ("DRAFTS_DIR", tmp_path / "drafts"), ("CODE_DIR", tmp_path / "code")):
+    for name, value in (("FRONTEND_DIST", dist), ("POSTS_DIR", posts), ("DRAFTS_DIR", tmp_path / "drafts")):
         monkeypatch.setattr(app, name, value)
+    monkeypatch.setattr(code_browser, "CODE_DIR", tmp_path / "code")
     monkeypatch.delenv("SHOW_DRAFTS", raising=False)
 
     class Store:
@@ -233,6 +235,13 @@ def test_server_admin_pages_equal_the_shared_admin_page_rows():
         assert routes.match(row["path"])[0] == "admin"
     for path in ("/admin/settings", "/admin/timelines", "/admin/timeline/1", "/admin/x/profile", "/admin/overview"):
         assert routes.match(path) is None
+
+
+@pytest.mark.parametrize("row", ADMIN_PAGES, ids=[row["path"] for row in ADMIN_PAGES])
+def test_admin_shell_has_a_reload_note_for_a_failed_chunk(site, row):
+    # main.tsx puts this markup back when an admin chunk fails; index.css shows the note only then.
+    markup = re.search(r'<div id="root">(.*)</div></body>', site.get(row["path"]).text, re.S)[1]
+    assert '<p class="muted admin-failed">admin did not load. <a href="">reload</a></p>' in markup
 
 
 @pytest.mark.parametrize("row", ADMIN_PAGES, ids=[row["path"] for row in ADMIN_PAGES])
