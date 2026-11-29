@@ -15,10 +15,11 @@ const random = () => [...crypto.getRandomValues(new Uint8Array(16))].map((b) => 
 // (.ween-below) or inside its top (.ween-inside); a bar wider than its image hangs past the image's left edge with
 // .ween-end, else past its right edge. Where each of these would cover another image, .ween-fit keeps it inside its
 // own image box: as wide and at most as tall as the image, scrolling what does not fit. place() in previewFrame.ts
-// picks these classes. Out of the flow, it moves no layout. It fades in (and its buttons take only presses that begin
-// once it is fully shown, so the second tap of a double tap does not press the bar the first tap showed). Box and bar make one rectangle, so every straight pointer path from the image to a button keeps the box's
-// :hover. One bar shows: the hovered image's, else the focused one's (a tap focuses the image). Its solid background
-// keeps the text it may sit over from showing between the buttons. The box keeps the baseline alignment of an inline
+// picks these classes. Out of the flow, it moves no layout. It fades in, and its buttons take only presses that begin
+// once it is fully shown, so the second tap of a double tap does not press the bar the first tap showed. Box and bar
+// make one rectangle, so every straight pointer path from the image to a button keeps the box's :hover. One bar
+// shows: the hovered image's, else the focused one's (a tap focuses the image). Its solid background keeps the text
+// it may sit over from showing between the buttons. The box keeps the baseline alignment of an inline
 // img (an inline-block whose only child is a block sits on its bottom edge), so rows line up as on the published page;
 // in a captioned figure the published img is a block, so there the box is top-aligned and leaves no descender gap.
 const CONTROLLER_CSS = `
