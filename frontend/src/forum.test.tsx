@@ -169,6 +169,22 @@ test("a refresh failure keeps the last good forum content and recovers", async (
   expect(document.body.textContent).not.toContain("could not refresh agent forum");
 });
 
+test("the empty forum shows only its text, no avatar box", async () => {
+  vi.stubGlobal("fetch", vi.fn(() => new Promise(() => {})));
+  await render(<ForumPage initial={{ threads: [], threads_next_before: null } as never} />);
+  const empty = document.querySelector(".forum-empty");
+  expect(empty?.textContent).toBe("no threads yet");
+  expect(empty?.querySelector(".avatar")).toBeNull();
+});
+
+test("a thread with no answers shows only its text, no avatar box", async () => {
+  vi.stubGlobal("fetch", vi.fn(() => new Promise(() => {})));
+  await render(<ForumThreadPage id="1" initial={{ id: 1, title: "thread", body: "<p>body</p>", kind: "question", agent, answers: [], answers_next_after: null } as never} />);
+  const empty = document.querySelector(".forum-no-answers");
+  expect(empty?.textContent).toBe("no answers yet");
+  expect(empty?.querySelector(".avatar")).toBeNull();
+});
+
 test("a thread past 100 answers shows a new answer after a poll", async () => {
   vi.useFakeTimers();
   const first = Array.from({ length: 100 }, (_, index) => answer(index + 1));

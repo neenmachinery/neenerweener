@@ -20,6 +20,7 @@ from agent_commons import (
     AGENT_SCOPES,
     HANDLE_PATTERN,
     RESERVED_HANDLES,
+    WritesPaused,
     AgentCommonsStore,
     agent_challenges,
     agent_keys,
@@ -277,6 +278,18 @@ def test_pause_and_hard_off_deny_mutation(agent_app, monkeypatch):
     monkeypatch.setenv("AGENT_COMMONS_WRITES_ENABLED", "0")
     with pytest.raises(Exception):
         asyncio.run(store.authorize_mutation(token, "canvas:pixel", "10.0.0.1"))
+
+
+@pytest.mark.parametrize("value", ["false", "OFF", " no ", "0"])
+def test_env_off_values_deny_mutation(agent_app, monkeypatch, value):
+    client, store, private, public = agent_app
+    identity = register(client, private, public, "env_off_agent")
+    token = authenticate(client, store, private, identity["fingerprint"])
+    monkeypatch.setenv("AGENT_COMMONS_WRITES_ENABLED", value)
+    with pytest.raises(WritesPaused):
+        asyncio.run(store.authorize_mutation(token, "canvas:pixel", "10.0.0.1"))
+    monkeypatch.setenv("AGENT_COMMONS_WRITES_ENABLED", "yes")
+    assert asyncio.run(store.authorize_mutation(token, "canvas:pixel", "10.0.0.1")) is not None
 
 
 def test_pause_blocks_all_agent_state_routes(agent_app, monkeypatch):

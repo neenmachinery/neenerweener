@@ -1,4 +1,6 @@
+import asyncio
 import concurrent.futures
+import json
 import logging
 import os
 import secrets
@@ -750,7 +752,11 @@ def test_admin_schema_errors_are_generic_and_no_store(configured_app, make_clien
     password, _, _ = configured_app
     client, csrf = authenticated_client(password, make_client)
     cases = [
-        client.post("/api/admin/login", headers={"Origin": "http://127.0.0.1"}, content=b"{"),
+        client.post(
+            "/api/admin/login",
+            headers={"Origin": "http://127.0.0.1", "Content-Type": "application/json"},
+            content=b"{",
+        ),
         client.post(
             "/api/admin/timeline",
             headers=mutation_headers(csrf),
@@ -1238,3 +1244,81 @@ def test_auth_schema_has_expected_primary_keys_and_indexes(database_url):
         assert "admin_sessions_pkey" in session_plan
     finally:
         inspector.bind.dispose()
+
+
+def test_oversized_login_body_is_refused_before_rate_limit_or_argon2(configured_app, make_client, monkeypatch):
+    _, auth_store, _ = configured_app
+    reached = []
+    monkeypatch.setattr(auth_store, "record_failure", lambda *_args: reached.append("record_failure"))
+    monkeypatch.setattr(app, "verify_password", lambda *_args: reached.append("verify_password"))
+    response = make_client(base_url="http://127.0.0.1").post(
+        "/api/admin/login", headers={"Origin": "http://127.0.0.1"}, json={"password": "x" * 5000}
+    )
+    assert (response.status_code, response.json()) == (413, {"detail": "request too large"})
+    assert reached == []
+
+
+def _send_large_body(method: str, path: str, origin: bytes) -> tuple[int, int]:
+    """Send `method path` with an 8 MiB chunked body; return the status and the receive() count."""
+    reads = []
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": method,
+        "scheme": "http",
+        "path": path,
+        "raw_path": path.encode(),
+        "query_string": b"",
+        "root_path": "",
+        "headers": [
+            (b"host", b"127.0.0.1"),
+            (b"origin", origin),
+            (b"content-type", b"application/json"),
+            (b"transfer-encoding", b"chunked"),
+        ],
+        "client": ("127.0.0.1", 50000),
+        "server": ("127.0.0.1", 80),
+    }
+    messages = []
+
+    async def receive():
+        reads.append(1)
+        return {"type": "http.request", "body": b"x" * 1024 * 1024, "more_body": len(reads) < 8}
+
+    async def send(message):
+        messages.append(message)
+
+    asyncio.run(app.app(scope, receive, send))
+    return messages[0]["status"], len(reads)
+
+
+@pytest.fixture
+def admin_env(monkeypatch, admin_password):
+    monkeypatch.setenv("ADMIN_ORIGIN", "http://127.0.0.1")
+    monkeypatch.setenv("ADMIN_PASSWORD_HASH", admin_password[1])
+    monkeypatch.setenv("RATE_LIMIT_KEY", "r" * 32)
+
+
+@pytest.mark.parametrize("path", ["/api/admin/profile", "/api/admin/timeline/1"])
+def test_unauthenticated_patch_is_refused_without_reading_the_body(admin_env, path):
+    assert _send_large_body("PATCH", path, b"http://127.0.0.1") == (401, 0)
+
+
+def test_login_with_wrong_origin_is_refused_without_reading_the_body(admin_env):
+    assert _send_large_body("POST", "/api/admin/login", b"https://evil.example") == (403, 0)
+
+
+@pytest.mark.parametrize("headers", [{}, {"Content-Type": "text/plain"}, {"Content-Type": "application/x-www-form-urlencoded"}])
+def test_login_requires_json_content_type(configured_app, make_client, monkeypatch, headers):
+    password, auth_store, _ = configured_app
+    reached = []
+    monkeypatch.setattr(auth_store, "record_failure", lambda *_args: reached.append("record_failure"))
+    response = make_client(base_url="http://127.0.0.1").post(
+        "/api/admin/login",
+        headers={"Origin": "http://127.0.0.1", **headers},
+        content=json.dumps({"password": password}).encode(),
+    )
+    assert response.status_code == 415, "a non-JSON login must not log in"
+    assert response.json() == {"detail": "application/json required"}
+    assert reached == []

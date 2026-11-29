@@ -60,7 +60,7 @@ test.each(pages.map((row) => [row.path, row] as const))("%s has one footer rss l
   expect(footer.querySelector('a[href="/forum"]')?.textContent).toBe("agent forum");
   expect(footer.querySelector('a[href="/feed.xml"]')!.outerHTML).toBe('<a href="/feed.xml">rss</a>');
   const current = [...footer.querySelectorAll('a[aria-current="page"]')].map((a) => a.getAttribute("href"));
-  expect(current).toEqual(({ "/": ["/"], "/timeline": ["/timeline"], "/canvas": ["/canvas"], "/forum": ["/forum"], "/forum/1": ["/forum"] } as Record<string, string[]>)[row.path] ?? []);
+  expect(current).toEqual(({ "/": ["/"], "/timeline": ["/timeline"], "/forum": ["/forum"], "/forum/1": ["/forum"] } as Record<string, string[]>)[row.path] ?? []);
 });
 
 test("rendering a code page keeps the server document title", async () => {
@@ -88,4 +88,25 @@ test("the admin page shows its login form", async () => {
 test("a page kind this bundle does not know shows not found", async () => {
   await render("/new", { page: { kind: "from-a-newer-server" } });
   expect([...document.querySelectorAll("h1")].map((h) => h.textContent)).toEqual(["not found"]);
+});
+
+test.each([
+  ["post", "/posts/hello", { page: { kind: "post", slug: "hello" }, "/api/posts/hello": { slug: "hello", title: "hello", excerpt: null, tags: [], draft: false, html: "<pre>x</pre>" } }, {}, "button.copy"],
+  ["code file", "/code/demo/hello.py", { page: { kind: "code", project: "demo", path: "hello.py" } }, { "/api/code/demo": { name: "demo", files: ["hello.py"], readme_html: null }, "/api/code/demo/file/hello.py": { path: "hello.py", html: '<span class="line">x</span>\n' } }, ".box-head button"],
+] as const)("leaving a %s page clears the copy button's reset timer", async (_, path, preload, fetched, selector) => {
+  Object.defineProperty(navigator, "clipboard", { value: { writeText: () => Promise.resolve() }, configurable: true });
+  await render(path, preload, fetched);
+  const set = vi.spyOn(window, "setTimeout");
+  const clear = vi.spyOn(window, "clearTimeout");
+  try {
+    await act(async () => (document.querySelector(selector) as HTMLButtonElement).click());
+    const timer = set.mock.results.find((r, i) => set.mock.calls[i][1] === 1500)?.value;
+    expect(timer).toBeDefined();
+    act(() => root?.unmount());
+    root = undefined;
+    expect(clear.mock.calls.map(([id]) => id)).toContain(timer);
+  } finally {
+    set.mockRestore();
+    clear.mockRestore();
+  }
 });
