@@ -7,6 +7,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 import app
+import file_posts
 from post_catalog import PostCatalog
 
 
@@ -296,7 +297,7 @@ def test_annotation_store_outage_serves_plain_file_post(tmp_path, monkeypatch):
 
     page = client.get("/posts/file-post")
     assert (page.status_code, page.headers["content-type"]) == (200, "text/html; charset=utf-8")
-    assert _preload(page.text)["/api/posts/file-post"]["html"] == app.render_post(app.load(app.POSTS_DIR / "file-post.md")["body"])
+    assert _preload(page.text)["/api/posts/file-post"]["html"] == app.render_post(file_posts.load(app.POSTS_DIR / "file-post.md")["body"])
     assert client.get("/api/posts/file-post").status_code == 200
 
 

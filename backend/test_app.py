@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import app
+import file_posts
 from timeline import serialize_entry
 import pytest
 from fastapi.testclient import TestClient
@@ -480,7 +481,7 @@ def test_file_posts_parsed_and_rendered_once_until_the_file_changes(tmp_path, mo
     post = posts / "memo.md"
     post.write_text("---\ntitle: First\ndate: 2026-01-01\n---\nmemo body one")
     monkeypatch.setattr(app, "POSTS_DIR", posts)
-    parses = _counting(monkeypatch, app, "split_frontmatter")
+    parses = _counting(monkeypatch, file_posts, "split_frontmatter")
     renders = _counting(monkeypatch, app.md, "render")
     c = TestClient(app.app)
     for _ in range(3):
