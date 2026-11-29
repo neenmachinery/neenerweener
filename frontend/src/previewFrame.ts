@@ -152,6 +152,10 @@ function draw(s: FrameRender) {
       loaded(() => resize(shown() + sign * step(), "width"));
     });
     box.append(tools, handle);
+    // The tools bar sits just above the image; with no room above it in the frame, it goes just below instead.
+    const place = () => box.classList.toggle("ween-below", box.getBoundingClientRect().top + scrollY < tools.offsetHeight);
+    box.addEventListener("pointerenter", place);
+    box.addEventListener("focusin", place);
 
     // Resize: the corner handle follows the pointer; one width is sent on release.
     handle.addEventListener("pointerdown", (e) => {
