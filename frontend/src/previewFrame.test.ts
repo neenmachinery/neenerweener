@@ -1,11 +1,13 @@
 // @vitest-environment jsdom
 import { expect, test } from "vitest";
-import { frame, type FrameRender } from "./previewFrame";
+import type { FrameRender } from "./previewFrame";
 import { previewShell } from "./postPreview";
 
 const token = "t";
-document.body.innerHTML = "<main><article></article></main>";
-frame.start({ token, origin: location.origin });
+// Start the controller the way the frame does: an opaque origin and a start data block, then the module loads.
+document.body.innerHTML = `<script type="application/json" id="ween-frame-start">${JSON.stringify({ token, origin: location.origin })}</script><main><article></article></main>`;
+Object.defineProperty(window, "origin", { value: "null", configurable: true });
+await import("./previewFrame");
 const draw = (render: Omit<FrameRender, "token" | "seq" | "focus">) =>
   dispatchEvent(new MessageEvent("message", { data: { ...render, token, seq: 1, focus: null }, origin: location.origin, source: window }));
 const rect = (left: number, top: number, width: number, height: number) =>

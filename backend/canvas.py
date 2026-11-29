@@ -12,7 +12,7 @@ from sqlalchemy.engine import Engine
 
 from agent_commons import AgentPrincipal, AgentCommonsStore, public_agent
 from agent_commons import agent_keys, agents
-from timeline import database_engine, metadata
+from timeline import metadata, store_engine
 
 WIDTH = HEIGHT = 64
 EMPTY = 255
@@ -31,7 +31,9 @@ async def authorize_canvas_write(store: AgentCommonsStore, token: str, client_ip
 
 class CanvasStore:
     def __init__(self, database_url: str, engine: Engine | None = None):
-        self.engine = engine or database_engine(database_url, pool_pre_ping=True, pool_timeout=1, connect_args={"connect_timeout": 2, "options": "-c statement_timeout=2000"})
+        self.engine = engine or store_engine(database_url)
+        # Public reads use one MVCC snapshot instead of the write lock, so readers never queue behind or block writers.
+        self._reader = self.engine.execution_options(isolation_level="REPEATABLE READ", postgresql_readonly=True)
 
     @staticmethod
     def _lock(c) -> None:
@@ -46,8 +48,7 @@ class CanvasStore:
         return {"revision": revision, "x": x, "y": y, "color": color, **public_agent(principal.handle, principal.fingerprint)}
 
     def snapshot(self) -> tuple[int, bytes]:
-        with self.engine.begin() as c:
-            self._lock(c)
+        with self._reader.begin() as c:
             revision = c.execute(select(canvas_events.c.revision).order_by(canvas_events.c.revision.desc()).limit(1)).scalar_one_or_none() or 0
             cells = c.execute(select(canvas_cells.c.x, canvas_cells.c.y, canvas_cells.c.color)).all()
         data = bytearray([EMPTY] * (WIDTH * HEIGHT))
@@ -55,22 +56,26 @@ class CanvasStore:
             data[y * WIDTH + x] = color
         return revision, bytes(data)
 
+    @staticmethod
+    def _event_rows(c, query) -> list[dict]:
+        rows = c.execute(
+            query.add_columns(canvas_events.c.revision, canvas_events.c.x, canvas_events.c.y, canvas_events.c.color, canvas_events.c.event_kind, canvas_events.c.created_at, canvas_events.c.clear_bounds, agents.c.handle, agent_keys.c.fingerprint)
+            .select_from(canvas_events.outerjoin(agents, canvas_events.c.agent_id == agents.c.id).outerjoin(agent_keys, agent_keys.c.agent_id == agents.c.id))
+        ).mappings().all()
+        return [{"revision": row["revision"], "x": row["x"], "y": row["y"], "color": row["color"], "event_kind": row["event_kind"], "created_at": row["created_at"], "clear_bounds": row["clear_bounds"], **(public_agent(row["handle"], row["fingerprint"]) if row["handle"] and row["fingerprint"] else {"handle": row["handle"], "fingerprint_suffix": None})} for row in rows]
+
     def events(self, after: int, limit: int = 500) -> dict:
-        with self.engine.begin() as c:
-            self._lock(c)
+        with self._reader.begin() as c:
             latest = c.execute(select(canvas_events.c.revision).order_by(canvas_events.c.revision.desc()).limit(1)).scalar_one_or_none() or 0
             if latest - after > 10000:
                 return {"reset": True, "revision": latest, "events": []}
-            rows = c.execute(
-                select(canvas_events.c.revision, canvas_events.c.x, canvas_events.c.y, canvas_events.c.color, canvas_events.c.event_kind, canvas_events.c.created_at, canvas_events.c.clear_bounds, agents.c.handle, agent_keys.c.fingerprint)
-                .select_from(canvas_events.outerjoin(agents, canvas_events.c.agent_id == agents.c.id).outerjoin(agent_keys, agent_keys.c.agent_id == agents.c.id))
-                .where(canvas_events.c.revision > after).order_by(canvas_events.c.revision).limit(limit)
-            ).mappings().all()
-        events = []
-        for row in rows:
-            event = {"revision": row["revision"], "x": row["x"], "y": row["y"], "color": row["color"], "event_kind": row["event_kind"], "created_at": row["created_at"], "clear_bounds": row["clear_bounds"], **(public_agent(row["handle"], row["fingerprint"]) if row["handle"] and row["fingerprint"] else {"handle": row["handle"], "fingerprint_suffix": None})}
-            events.append(event)
+            events = self._event_rows(c, select().where(canvas_events.c.revision > after).order_by(canvas_events.c.revision).limit(limit))
         return {"reset": False, "revision": latest, "events": events}
+
+    def latest_events(self, limit: int) -> list[dict]:
+        """the newest events, oldest first; no reset cutoff (admin log)."""
+        with self._reader.begin() as c:
+            return self._event_rows(c, select().order_by(canvas_events.c.revision.desc()).limit(limit))[::-1]
 
     def clear_in_transaction(self, c, x: int, y: int, width: int, height: int) -> int:
         now = datetime.now(timezone.utc)

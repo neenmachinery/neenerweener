@@ -1,4 +1,5 @@
 import asyncio
+import functools
 import json
 import logging
 import os
@@ -41,7 +42,7 @@ from page_markup import home_markup, site_footer, forum_markup, forum_thread_mar
 import post_images
 from post_catalog import CatalogUnavailable, PostCatalog, PostRedirect
 from untrusted_markdown import extract_plain_text
-from time_format import compact_timestamp, full_timestamp, _utc_datetime
+from time_format import compact_timestamp, full_timestamp, utc_datetime
 import posts
 import routes
 
@@ -62,6 +63,7 @@ from auth import (
     verify_password,
 )
 from client_identity import railway_client_ip
+import csp_report
 from cache import cache_control, etag_response
 from machine_auth import (
     MAX_REQUEST_BYTES,
@@ -255,18 +257,29 @@ async def security_middleware(request: Request, call_next):
     response.headers["Permissions-Policy"] = "camera=(), geolocation=(), microphone=(), payment=(), usb=()"
     response.headers["X-Frame-Options"] = "DENY"
     response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
-    response.headers["Content-Security-Policy-Report-Only"] = (
-        # blob: for the local previews of images being attached in the admin compose form
-        "default-src 'self'; script-src 'self' 'sha256-qOhFsq0QMV2REqNwk5hGH5bZE9SkX6gt6yeyKdYPv+U='; "
-        "img-src 'self' blob:; connect-src 'self'; object-src 'none'; "
-        "base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
-    )
+    path = request.url.path
+    if path == "/admin" or path.startswith("/admin/"):  # the post preview frame lives only on admin pages
+        config = _admin_config()
+        policy = csp_report.admin_policy(config.origin if config.origin_valid else None)
+    else:
+        policy = csp_report.POLICY
+    response.headers.setdefault("Content-Security-Policy", policy)  # /code-raw sets its own sandbox policy
+    response.headers["Reporting-Endpoints"] = csp_report.REPORTING_ENDPOINTS
     return response
 
 
 @app.api_route("/healthz", methods=["GET", "HEAD"])
 async def healthz():
     return {"status": "ok"}
+
+
+# Browsers POST violation reports without cookies, CSRF token or a guaranteed Origin, so this route has no guard.
+@app.post(csp_report.REPORT_PATH, include_in_schema=False)
+async def receive_csp_report(request: Request):
+    content_type = request.headers.get("content-type", "").split(";")[0].strip().lower()
+    if content_type not in csp_report.CONTENT_TYPES:
+        return Response(status_code=415)
+    return Response(status_code=csp_report.log_reports(await _bounded_body(request, csp_report.MAX_BODY)))
 
 
 @app.api_route("/api/profile", methods=["GET", "HEAD"])
@@ -829,7 +842,7 @@ def _moderation() -> ModerationStore:
 
 def _admin_agents_data():
     data = _moderation().overview()
-    data["canvas"] = jsonable_encoder(_canvas_store().events(0, 100)["events"])
+    data["canvas"] = jsonable_encoder(_canvas_store().latest_events(100))
     return data
 
 @app.get("/api/admin/agents")
@@ -1501,18 +1514,33 @@ def load(path: Path, draft: bool = False) -> dict | None:
     }
 
 
+_loaded: dict[tuple[Path, bool], tuple[bytes, dict | None]] = {}
+
+
+def load_cached(path: Path, draft: bool = False) -> dict | None:
+    """load(), parsed again only when the file's bytes change, so a dev edit shows on the next request."""
+    try:
+        data = path.read_bytes()
+    except OSError:
+        return load(path, draft)
+    cached = _loaded.get((path, draft))
+    if cached is None or cached[0] != data:
+        cached = _loaded[(path, draft)] = data, load(path, draft)
+    return cached[1]
+
+
 def _published_file_slugs() -> set[str]:
-    return {post["slug"] for path in POSTS_DIR.glob("*.md") if (post := load(path))}
+    return {post["slug"] for path in POSTS_DIR.glob("*.md") if (post := load_cached(path))}
 
 
 def all_posts() -> list[dict]:
-    posts = [p for f in POSTS_DIR.glob("*.md") if (p := load(f))]
+    posts = [p for f in POSTS_DIR.glob("*.md") if (p := load_cached(f))]
     if os.environ.get("SHOW_DRAFTS") == "1":
         published_slugs = {p["slug"] for p in posts}
         # Published posts win when a draft uses the same slug.
         posts += [
             p for f in DRAFTS_DIR.glob("*.md")
-            if (p := load(f, draft=True)) and p["slug"] not in published_slugs
+            if (p := load_cached(f, draft=True)) and p["slug"] not in published_slugs
         ]
     return sorted(posts, key=lambda p: (p["date"] is None, p["date"] or ""), reverse=True)
 
@@ -1525,6 +1553,7 @@ def caption_figures(html: str) -> str:
     return CAPTIONED.sub(r"<figure>\1<figcaption>\2</figcaption></figure>", html)
 
 
+@functools.lru_cache(maxsize=256)  # pure in body; most requests render the same few posts
 def render_post(body: str) -> str:
     return caption_figures(md.render(body, {"heading_anchors": True}))
 
@@ -1765,11 +1794,6 @@ def project_files(root: Path) -> list[str]:
     )
 
 
-def code_path_exists(project: str, path: str) -> bool:
-    files = project_files(project_root(project))
-    return not path or path in files or any(file.startswith(path + "/") for file in files)
-
-
 def rewrite_readme_link(project: str, url: str, prefix: str) -> str | None:
     target = posixpath.normpath(posixpath.join(".", url))
     if posixpath.isabs(target) or target == ".." or target.startswith("../"):
@@ -1809,11 +1833,17 @@ def readme_html(project: str, root: Path) -> str | None:
     return md.renderer.render(tokens, md.options, {})
 
 
+@functools.lru_cache(maxsize=64)
+def _project_payload(project: str, root: Path, version: tuple[int, int]) -> dict:
+    return {"name": project, "files": project_files(root), "readme_html": readme_html(project, root)}
+
+
 @app.api_route("/api/code/{project}", methods=["GET", "HEAD"])
-def get_project(project: str):
+def get_project(project: str) -> dict:
     root = project_root(project)
-    files = project_files(root)
-    return {"name": project, "files": files, "readme_html": readme_html(project, root)}
+    # make code-sync renames a fresh directory into place, so the root's inode changes; snapshots are never edited by hand.
+    stat = root.stat()
+    return _project_payload(project, root, (stat.st_ino, stat.st_mtime_ns))
 
 
 @app.api_route("/api/code/{project}/file/{path:path}", methods=["GET", "HEAD"])
@@ -1912,15 +1942,14 @@ def frontend(path: str, request: Request):
     return etag_response(request, content, "text/html", headers, status_code)
 
 
-def render_page(match: tuple[str, dict[str, str], bool] | None, request: Request) -> tuple[dict, dict, str, int]:
+def render_page(match: tuple[str, dict[str, str]] | None, request: Request) -> tuple[dict, dict, str, int]:
     """Preload data (with the page the React app renders), head tags, no-JS markup and status for a matched path."""
     if match is None:
         return not_found_page("not found")
-    kind, params, chrome = match
-    renderer_params = params | ({"chrome": chrome} if kind == "canvas" else {})
-    preload, head, markup, status_code = RENDERERS[kind](request, **renderer_params)
+    kind, params = match
+    preload, head, markup, status_code = RENDERERS[kind](request, **params)
     # A renderer that answers not-found sets its own page.
-    page = {"kind": kind, **params} | ({"chrome": False} if not chrome else {})
+    page = {"kind": kind, **params}
     return {"page": page} | preload, head, markup, status_code
 
 
@@ -1946,7 +1975,7 @@ def timeline_page_data(request: Request) -> tuple[dict, dict, str, int]:
 def canvas_relative_time(value: str | None, now: datetime) -> str:
     if not value:
         return "now"
-    moment = _utc_datetime(value)
+    moment = utc_datetime(value)
     seconds = max(0, (now - moment).total_seconds())
     if seconds < 5:
         return "now"
@@ -1970,9 +1999,9 @@ def _canvas_activity_row(event: dict, palette: list[str], now: datetime) -> str:
     rect = f'<rect width="12" height="12" fill="{color}"></rect>' if color else ""
     swatch = f'<svg class="activity-swatch" width="12" height="12" aria-hidden="true">{rect}</svg>'
     created = event.get("created_at")
-    title = _utc_datetime(created).astimezone(TORONTO).strftime("%B %-d, %Y at %-I:%M %p %Z") if created else ""
+    title = utc_datetime(created).astimezone(TORONTO).strftime("%B %-d, %Y at %-I:%M %p %Z") if created else ""
     return (
-        f'<li>{swatch}<span class="activity-who"><b title="{handle}">'
+        f'<li tabindex="0">{swatch}<span class="activity-who"><b title="{handle}">'
         f'{"region cleared" if clear else handle}</b>{f"<code>{fingerprint}</code>" if not clear else ""}</span>'
         f'<code class="activity-where">{where}</code><time{f" datetime=\"{escape(str(created), quote=True)}\"" if created else ""}'
         f'{f" title=\"{title}\"" if title else ""}>{canvas_relative_time(created, now)}</time></li>'
@@ -1985,7 +2014,7 @@ def _canvas_activity_markup(events: list[dict], palette: list[str], now: datetim
     return "".join(_canvas_activity_row(event, palette, now) for event in reversed(events[-20:]))
 
 
-def canvas_markup(events: list[dict], snapshot: dict, empty: bool, now: datetime, chrome: bool) -> str:
+def canvas_markup(events: list[dict], snapshot: dict, empty: bool, now: datetime) -> str:
     activity = _canvas_activity_markup(events, snapshot["palette"], now)
     disabled = ' aria-disabled="true"' if empty else ""
     png_href = "" if empty else ' href="/api/canvas.png"'
@@ -1999,10 +2028,10 @@ def canvas_markup(events: list[dict], snapshot: dict, empty: bool, now: datetime
     )
     panel = '<aside id="canvas-activity" class="canvas-panel" aria-labelledby="canvas-activity-title" hidden=""><header><h2 id="canvas-activity-title">recent activity</h2><button type="button" aria-label="close activity">×</button></header><ol class="canvas-activity">' + activity + '</ol></aside>'
     fallback = '<details class="canvas-nojs-activity"><summary>recent activity</summary><ol class="canvas-activity">' + activity + '</ol></details>'
-    return f'<main class="canvas-instrument" data-activity="closed">{instrument}</main>{panel}{fallback}' if not chrome else f'<main>{instrument}{panel}{fallback}{site_footer("canvas")}</main>'
+    return f'<main class="canvas-instrument" data-activity="closed">{instrument}</main>{panel}{fallback}'
 
 
-def canvas_page_data(request: Request, chrome: bool = True) -> tuple[dict, dict, str, int]:
+def canvas_page_data(request: Request) -> tuple[dict, dict, str, int]:
     try:
         revision, pixels = awaitable_canvas_snapshot()
         events = [_canvas_event_json(event) for event in _canvas_store().events(max(0, revision - 20), 20)["events"]]
@@ -2010,7 +2039,7 @@ def canvas_page_data(request: Request, chrome: bool = True) -> tuple[dict, dict,
         revision, pixels, events = 0, bytes([255] * (64 * 64)), []
     snapshot = snapshot_payload(revision, pixels)
     now = utc_now()
-    return {"/api/canvas": snapshot, "/api/canvas/events": {"reset": False, "revision": revision, "events": events}, "canvas_now": now.isoformat()}, {"title": "canvas", "description": "canvas"}, canvas_markup(events, snapshot, all(pixel == 255 for pixel in pixels), now, chrome), 200
+    return {"/api/canvas": snapshot, "/api/canvas/events": {"reset": False, "revision": revision, "events": events}, "canvas_now": now.isoformat()}, {"title": "canvas", "description": "canvas"}, canvas_markup(events, snapshot, all(pixel == 255 for pixel in pixels), now), 200
 
 def _canvas_event_json(event: dict) -> dict:
     return {key: value.isoformat() if isinstance(value, datetime) else str(value) if key == "agent_id" and value is not None else value for key, value in event.items()}
@@ -2054,18 +2083,19 @@ def post_page_data(request: Request, slug: str) -> tuple[dict, dict, str, int]:
 
 def code_page_data(request: Request, project: str, path: str = "") -> tuple[dict, dict, str, int]:
     try:
-        if not code_path_exists(project, path):
-            return not_found_page("file not found")
+        payload = get_project(project)
     except HTTPException as exc:
         return not_found_page(str(exc.detail))
-    root = project_root(project)
+    files = payload["files"]
+    if path and path not in files and not any(file.startswith(path + "/") for file in files):
+        return not_found_page("file not found")
     title = f"{project}" if not path else f"{path} · {project}"
-    readme = readme_html(project, root)
+    readme = payload["readme_html"]
     description = summary(readme) if readme else None
     head = {"title": title}
     if description:
         head["description"] = description
-    return {}, head, "", 200
+    return {f"/api/code/{project}": payload}, head, "", 200
 
 
 def forum_page_data(request: Request) -> tuple[dict, dict, str, int]:
@@ -2157,7 +2187,7 @@ def timeline_markup(page: dict | None, profile: dict) -> str:
                     f'edited<span class="sr-only"> {edited_full}</span></span>'
                 )
             created = entry["created_at"]
-            created_utc = _utc_datetime(created).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+            created_utc = utc_datetime(created).isoformat(timespec="milliseconds").replace("+00:00", "Z")
             created_full = escape(full_timestamp(created, entry["created_zone"]))
             items.append(
                 f'<article class="timeline-entry" id="entry-{entry["id"]}">{avatar}<div class="entry-main">'

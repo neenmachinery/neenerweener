@@ -1,9 +1,9 @@
 // The one script of the admin post preview. It runs only inside the sandboxed preview frame (opaque origin, see
-// postPreview.ts), loaded by the frame's one nonce script; nothing else there may run. The frame loads once per
+// postPreview.ts), the frame's one nonce script; nothing else there may run. The frame loads once per
 // editor; each rendering then arrives by postMessage and replaces the article. It draws mermaid diagrams and gives
 // each managed web-post image move and resize controls. It never edits the post itself: it tells the parent "move
 // image X before block N" or "make image X N px wide"; the server rewrites only that image's source.
-// The parent imports this module only for its URL; importing it does nothing.
+// The parent imports this module only for its URL; importing it there does nothing.
 
 export type FrameImage = { id: string; block: number; standalone: boolean; width: number | null };
 export type FrameStart = {
@@ -269,5 +269,9 @@ function edgeOf(marker: Node): () => number {
   };
 }
 
-// One object, so the bundler keeps start in this chunk although only the frame calls it.
-export const frame = { url: import.meta.url, start };
+// The shell loads this module as the frame's one nonce script (an external 'self' script, so the site policy
+// that the srcdoc frame inherits allows it too), with its start data in a JSON block. Only the opaque-origin frame
+// starts: in the admin page, which imports this module for its URL, nothing runs.
+const startData = self.origin === "null" ? document.getElementById("ween-frame-start") : null;
+if (startData) start(JSON.parse(startData.textContent!) as FrameStart);
+export const frameUrl = import.meta.url;
