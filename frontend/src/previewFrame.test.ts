@@ -131,6 +131,19 @@ const drawLayout = (images: Layout["images"], at: 1440 | 390) => {
   return { boxes, rects };
 };
 
+// Where the classes put a box's bar (r: the box's rect), and the area two rects share.
+const placed = (box: HTMLElement, r: DOMRect) => {
+  const [w, h] = barSize(r.width);
+  const side = box.classList.contains("ween-below") ? "below" : box.classList.contains("ween-inside") ? "inside" : "above";
+  const end = box.classList.contains("ween-end");
+  const fit = box.classList.contains("ween-fit");
+  const top = side === "above" ? r.top - h : side === "below" ? r.bottom : r.top;
+  const chosen = fit ? rect(r.left, r.top, r.width, Math.min(h, r.height)) : rect(end ? r.right - w : r.left, top, w, h);
+  return { side, end, fit, chosen, h };
+};
+const overlap = (a: DOMRect, b: DOMRect) =>
+  Math.max(0, Math.min(a.right, b.right) - Math.max(a.left, b.left)) * Math.max(0, Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top));
+
 test.each(ROWS)("tools bar: $name at $at, $input", ({ images, at, active, expect: expected, input }) => {
   const { frame } = FRAMES[at];
   const { boxes, rects } = drawLayout(images, at);
@@ -151,16 +164,8 @@ test.each(ROWS)("tools bar: $name at $at, $input", ({ images, at, active, expect
 
   // The bar where the classes put it, and what it covers of the other images.
   const r = rects[active];
-  const [w, h] = barSize(r.width);
-  const bar = (side: string, end: boolean) => rect(end ? r.right - w : r.left, side === "above" ? r.top - h : side === "below" ? r.bottom : r.top, w, h);
-  const covered = (b: DOMRect) =>
-    rects
-      .filter((_, i) => i !== active)
-      .reduce((area, o) => area + Math.max(0, Math.min(b.right, o.right) - Math.max(b.left, o.left)) * Math.max(0, Math.min(b.bottom, o.bottom) - Math.max(b.top, o.top)), 0);
-  const side = box.classList.contains("ween-below") ? "below" : box.classList.contains("ween-inside") ? "inside" : "above";
-  const end = box.classList.contains("ween-end");
-  const fit = box.classList.contains("ween-fit");
-  const chosen = fit ? rect(r.left, r.top, r.width, Math.min(h, r.height)) : bar(side, end);
+  const { side, end, fit, chosen, h } = placed(box, r);
+  const covered = (b: DOMRect) => rects.filter((_, i) => i !== active).reduce((area, o) => area + overlap(b, o), 0);
 
   expect(chosen.left >= 0 && chosen.right <= frame && chosen.top >= -scrollY, "bar inside the frame").toBe(true);
   expect(fit || side !== "inside" || h <= r.height, "an inside bar fits its image").toBe(true);
@@ -237,6 +242,63 @@ test.each(TAPS)("tools bar presses: $name -> $posts edit(s)", ({ steps, posts })
   } finally {
     posted.mockRestore();
   }
+});
+
+// A pointer that crosses from an image to its neighbour: the neighbour's bar shows over no part of the image the
+// pointer left, and a press that lands on that bar while it fades in presses nothing.
+const CROSSINGS = [
+  { layout: "stacked over a row, the row's shorter first image", at: 1440, from: 1, to: 2 },
+  { layout: "stacked over a row, the row's shorter first image", at: 390, from: 3, to: 2 },
+  { layout: "middle of 3 stacked", at: 390, from: 0, to: 1 },
+  { layout: "row of 3, narrow middle", at: 1440, from: 0, to: 1 },
+  { layout: "row of 2 narrow ones, second", at: 390, from: 0, to: 1 },
+] as const;
+test.each(CROSSINGS)("tools bar: the pointer crosses into $layout at $at, image $from -> $to", ({ layout, at, from, to }) => {
+  const { boxes, rects } = drawLayout(LAYOUTS.find((l) => l.name === layout)!.images, at);
+  boxes[from].dispatchEvent(new PointerEvent("pointerenter", { pointerType: "mouse" }));
+  boxes[from].querySelector<HTMLElement>(".ween-tools")!.style.opacity = "1";
+  boxes[to].dispatchEvent(new PointerEvent("pointerenter", { pointerType: "mouse" }));
+  expect(overlap(placed(boxes[to], rects[to]).chosen, rects[from]), "px² of the image the pointer left under the new bar").toBe(0);
+
+  const img = boxes[to].querySelector("img")!;
+  Object.defineProperties(img, { complete: { value: true }, naturalWidth: { value: rects[to].width } });
+  const tools = boxes[to].querySelector<HTMLElement>(".ween-tools")!;
+  const button = [...tools.querySelectorAll("button")].find((b) => !b.disabled && b.dataset.control !== "larger")!;
+  const posted = vi.spyOn(parent, "postMessage").mockImplementation(() => {});
+  const press = (opacity: string) => {
+    tools.style.opacity = opacity;
+    button.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0, pointerType: "mouse" }));
+    button.dispatchEvent(new MouseEvent("click", { bubbles: true, detail: 1 }));
+    return posted.mock.calls.length;
+  };
+  try {
+    expect(press(fade(50)), "a press on the new bar 50 ms after the crossing").toBe(0);
+    expect(press(fade(SHOW_MS)), "a press on the new bar once fully shown").toBe(1);
+  } finally {
+    posted.mockRestore();
+  }
+});
+
+// A mouse path from a narrow image's bottom left corner straight to its bar's far corner (where the last button
+// sits) stays on the image or its bar, so the image keeps :hover and its bar stays shown the whole way.
+test.each([
+  { layout: "narrow", at: 1440 },
+  { layout: "narrow", at: 390 },
+  { layout: "row of 2 narrow ones, second", at: 1440 },
+  { layout: "row of 3, narrow middle", at: 1440 },
+] as const)("tools bar: a diagonal path to the farthest button of $layout at $at keeps the bar", ({ layout, at }) => {
+  const l = LAYOUTS.find((x) => x.name === layout)!;
+  const { boxes, rects } = drawLayout(l.images, at);
+  const r = rects[l.active];
+  boxes[l.active].dispatchEvent(new PointerEvent("pointerenter", { pointerType: "mouse" }));
+  const bar = placed(boxes[l.active], r).chosen;
+  const [x0, y0] = [r.left + 1, r.bottom - 1];
+  const [x1, y1] = [bar.right - 1, bar.top === r.bottom ? bar.bottom - 1 : bar.top + 1];
+  const inside = (b: DOMRect, x: number, y: number) => x >= b.left && x <= b.right && y >= b.top && y <= b.bottom;
+  const off = Array.from({ length: 101 }, (_, i) => [x0 + ((x1 - x0) * i) / 100, y0 + ((y1 - y0) * i) / 100]).filter(
+    ([x, y]) => !inside(r, x, y) && !inside(bar, x, y),
+  );
+  expect(off.length, "points of the path off the image and its bar").toBe(0);
 });
 
 test("the tools bar has a solid background, so text under it does not show between the buttons", async () => {
