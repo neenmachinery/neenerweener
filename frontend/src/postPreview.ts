@@ -1,8 +1,8 @@
 // The admin post preview document: a page that may only show the server's rendered html. It is shown only as the
 // srcDoc of <iframe sandbox="allow-scripts"> (no allow-same-origin): an opaque origin, so nothing in the html can
 // reach the admin document, its cookies or its API. The meta CSP is enforced: the one script that may run is the
-// frame controller (previewFrame.ts), started by a script carrying this frame's random nonce, and the modules it
-// imports. Authored scripts and event handlers in the post have no nonce, so they never run. Only this site's
+// frame controller (previewFrame.ts), loaded by a script element carrying this frame's random nonce, and the modules
+// it imports. Authored scripts and event handlers in the post have no nonce, so they never run. Only this site's
 // styles, fonts and images load.
 
 import type { FrameImage, FrameStart } from "./previewFrame";
@@ -33,7 +33,7 @@ export async function previewShell(): Promise<{ doc: string; token: string }> {
   const token = random();
   const nonce = random();
   const origin = location.origin;
-  const [{ frame }, { default: katexCss }] = await Promise.all([import("./previewFrame"), import("katex/dist/katex.min.css?url")]);
+  const [{ frameUrl }, { default: katexCss }] = await Promise.all([import("./previewFrame"), import("katex/dist/katex.min.css?url")]);
   const styles = [...document.querySelectorAll<HTMLLinkElement>('link[rel="stylesheet"]')].map((l) => l.href);
   styles.push(new URL(katexCss, origin).href);
   // JSON in a script: < escaped, so no text in it can close the script element.
@@ -41,7 +41,7 @@ export async function previewShell(): Promise<{ doc: string; token: string }> {
   const start: FrameStart = { token, origin };
   const csp = `default-src 'none'; script-src 'nonce-${nonce}' 'strict-dynamic'; img-src ${origin} data: blob:; style-src ${origin} 'unsafe-inline'; font-src ${origin} data:; base-uri ${origin}; form-action 'none'`;
   // target=_blank without allow-popups: a link click does nothing, so the preview never navigates away.
-  const doc = `<!doctype html><html lang="en"><head><meta http-equiv="Content-Security-Policy" content="${csp}"><meta charset="utf-8"><meta property="csp-nonce" nonce="${nonce}"><meta name="color-scheme" content="light dark"><base href="${origin}/" target="_blank">${styles.map((h) => `<link rel="stylesheet" href="${escapeAttr(h)}">`).join("")}<style>main{padding:1.25rem}${CONTROLLER_CSS}</style><script type="module" nonce="${nonce}">import(${data(frame.url)}).then((m) => m.frame.start(${data(start)}))</script></head><body><main><article></article></main></body></html>`;
+  const doc = `<!doctype html><html lang="en"><head><meta http-equiv="Content-Security-Policy" content="${csp}"><meta charset="utf-8"><meta property="csp-nonce" nonce="${nonce}"><meta name="color-scheme" content="light dark"><base href="${origin}/" target="_blank">${styles.map((h) => `<link rel="stylesheet" href="${escapeAttr(h)}">`).join("")}<style>main{padding:1.25rem}${CONTROLLER_CSS}</style><script type="application/json" id="ween-frame-start">${data(start)}</script><script type="module" nonce="${nonce}" src="${escapeAttr(frameUrl)}"></script></head><body><main><article></article></main></body></html>`;
   return { doc, token };
 }
 

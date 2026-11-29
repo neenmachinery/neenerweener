@@ -2,7 +2,6 @@ import asyncio
 import base64
 import concurrent.futures
 import json
-import os
 import subprocess
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -52,10 +51,7 @@ def key_pair(tmp_path):
 
 
 @pytest.fixture
-def machine_app(monkeypatch, key_pair):
-    database_url = os.environ.get("DATABASE_URL")
-    if not database_url:
-        pytest.skip("DATABASE_URL not configured")
+def machine_app(monkeypatch, key_pair, database_url):
     private, public = key_pair
     rate_secret = b"r" * 32
     monkeypatch.setenv("ADMIN_ORIGIN", "http://127.0.0.1")
@@ -444,7 +440,7 @@ def test_wrong_namespace_and_signature_are_generic(machine_app):
         assert response.json() == {"detail": "invalid key proof"}
 
 
-def test_challenge_is_one_use_concurrently_and_survives_restart(machine_app):
+def test_challenge_is_one_use_concurrently_and_survives_restart(machine_app, database_url):
     private, _public, store, _secret = machine_app
     client = TestClient(app.app, base_url="http://127.0.0.1")
     fingerprint = next(iter(MachineAuthConfig.from_env().keys))
@@ -452,7 +448,7 @@ def test_challenge_is_one_use_concurrently_and_survives_restart(machine_app):
         "/api/cli/auth/challenge", json={"key_fingerprint": fingerprint}
     ).json()
     signature = sign(private, challenge["message"])
-    restarted = MachineAuthStore(os.environ["DATABASE_URL"])
+    restarted = MachineAuthStore(database_url)
     try:
 
         def exchange(_):
