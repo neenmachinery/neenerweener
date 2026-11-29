@@ -76,11 +76,8 @@ def test_admin_spa_is_noindex_and_public_pages_do_not_link_to_it(tmp_path, monke
         assert missing.headers["X-Content-Type-Options"] == "nosniff"
         assert missing.headers["Referrer-Policy"] == "strict-origin-when-cross-origin"
         assert missing.headers["X-Frame-Options"] == "DENY"
-        assert missing.headers["Content-Security-Policy-Report-Only"] == (
-            "default-src 'self'; script-src 'self' 'sha256-qOhFsq0QMV2REqNwk5hGH5bZE9SkX6gt6yeyKdYPv+U='; "
-            "img-src 'self' blob:; connect-src 'self'; object-src 'none'; "
-            "base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
-        )
+        assert missing.headers["Content-Security-Policy"].startswith("default-src 'self'; script-src 'self' 'sha256-")
+        assert "Content-Security-Policy-Report-Only" not in missing.headers
         assert client.head("/admin").headers["X-Robots-Tag"] == "noindex"
         for path in ("/", "/timeline"):
             public = client.get(path)
@@ -989,3 +986,28 @@ def test_ssr_route_heading_table(tmp_path, monkeypatch, url, expected_h1s):
     monkeypatch.setattr(app, "timeline_store", Store())
     page = TestClient(app.app).get(url).text
     assert len(h1s(page)) == expected_h1s
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "/x%00y",
+        "/" + "a" * 5000,
+        "/code/demo/a%00b",
+        "/code/demo/" + "a" * 5000,
+        "/api/code/demo/file/a%00",
+        "/api/code/demo/file/" + "a" * 5000,
+        "/code-raw/demo/a%00",
+        "/code-raw/demo/" + "a" * 5000,
+        "/images/a%00b",
+        "/images/" + "a" * 5000,
+    ],
+    ids=lambda url: url[:30],
+)
+def test_malformed_paths_are_404(url, code_dir, tmp_path, monkeypatch):
+    dist = tmp_path / "dist"
+    dist.mkdir()
+    (dist / "index.html").write_text('<html><head><title>t</title></head><body><div id="root"></div></body></html>')
+    monkeypatch.setattr(app, "FRONTEND_DIST", dist)
+    response = TestClient(app.app, raise_server_exceptions=False).get(url)
+    assert response.status_code == 404

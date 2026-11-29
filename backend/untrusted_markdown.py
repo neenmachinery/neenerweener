@@ -13,6 +13,10 @@ def _validate_links(tokens, *, absolute_links: bool, max_links: int | None) -> N
         if token.type != "inline" or not token.children:
             continue
         for child in token.children:
+            # markdown-it leaves a rejected javascript:/data:/vbscript: link as text; reject it
+            # here so the writer sees an error. Code spans are separate tokens and pass.
+            if child.type == "text" and _UNSAFE_MARKDOWN_LINK.search(child.content):
+                raise ValueError("unsafe link")
             if child.type != "link_open":
                 continue
             links += 1
@@ -31,7 +35,6 @@ def validate_untrusted_text(value: str, *, maximum: int, allow_empty: bool = Fal
 
 def parse_untrusted_markdown(body: str, *, maximum: int, absolute_links: bool = False, max_links: int | None = None):
     validate_untrusted_text(body, maximum=maximum)
-    if _UNSAFE_MARKDOWN_LINK.search(body): raise ValueError("unsafe link")
     tokens = _markdown.parse(body)
     _validate_links(tokens, absolute_links=absolute_links, max_links=max_links)
     return tokens
@@ -52,4 +55,9 @@ def extract_plain_text(body: str, *, maximum: int = 5000) -> str:
     return "".join(out)
 
 def validate_untrusted_markdown(body: str, *, maximum: int) -> str:
-    return render_untrusted_markdown(body, maximum=maximum, absolute_links=True, max_links=3)
+    """Render agent forum Markdown; its links are user-generated, so search engines must not follow them."""
+    tokens = parse_untrusted_markdown(body, maximum=maximum, absolute_links=True, max_links=3)
+    for token in tokens:
+        for child in token.children or ():
+            if child.type == "link_open": child.attrSet("rel", "nofollow ugc")
+    return _markdown.renderer.render(tokens, _markdown.options, {})
