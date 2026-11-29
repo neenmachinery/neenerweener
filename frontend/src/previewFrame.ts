@@ -112,9 +112,10 @@ function draw(s: FrameRender) {
     const step = () => Math.max(1, Math.round(widest() / 10));
     // A size step waits for the image: until it loads there is no width to start from.
     const loaded = (then: () => void) => (img.complete && img.naturalWidth ? then() : img.addEventListener("load", then, { once: true }));
-    const resize = (width: number, control: Control) => {
+    // `from` is the width before the change; a drag passes its start width, as shown() already follows the pointer.
+    const resize = (width: number, control: Control, from = meta.width ?? shown()) => {
       const next = Math.round(Math.min(widest(), Math.max(MIN_WIDTH, width)));
-      if (next !== (meta.width ?? shown())) post({ id: meta.id, width: next, control });
+      if (next !== from) post({ id: meta.id, width: next, control });
     };
 
     const tools = document.createElement("span");
@@ -174,7 +175,7 @@ function draw(s: FrameRender) {
         handle.removeEventListener("pointerup", up);
         handle.removeEventListener("pointercancel", lost);
         cancel = null;
-        if (commit && Math.round(width) !== from) resize(width, "width");
+        if (commit && Math.round(width) !== from) resize(width, "width", from);
         else img.style.width = "";
       };
       const up = () => end(true);
