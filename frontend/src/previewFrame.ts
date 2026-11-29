@@ -37,12 +37,14 @@ const MIN_WIDTH = 16;
 let channel: FrameStart;
 // Escape cancels whatever drag or resize is running; a new rendering cancels it too.
 let cancel: (() => void) | null = null;
-// Where the last press began; a tools button takes a pointer click only if it began on that button.
-let pressed: EventTarget | null = null;
+// The last press; a tools button takes a pointer click only if its press began on that button.
+let pressed: PointerEvent | null = null;
+// A touch press this soon after its bar showed is the second tap of a double tap on the image, not a choice.
+const REVEAL_MS = 350;
 
 function start(s: FrameStart) {
   channel = s;
-  addEventListener("pointerdown", (e) => (pressed = e.target), true);
+  addEventListener("pointerdown", (e) => (pressed = e), true);
   addEventListener("keydown", (e) => {
     if (e.key === "Escape" && cancel) {
       e.preventDefault();
@@ -139,8 +141,11 @@ function draw(s: FrameRender) {
       button.disabled = (control === "earlier" && !canLand(earlier)) || (control === "later" && !canLand(later));
       button.addEventListener("click", (e) => {
         // On a touch screen the tap that shows the bar gets its click on the bar it just drew (inside the image,
-        // under the finger), so a pointer click whose press began elsewhere is not this button's. Keys: detail 0.
-        if (e.detail && !(pressed instanceof Node && button.contains(pressed))) return;
+        // under the finger), so a pointer click whose press began elsewhere is not this button's; nor is a touch
+        // press that came right after the bar showed (a double tap). Keys: detail 0.
+        const target = pressed?.target;
+        const chosen = target instanceof Node && button.contains(target) && (pressed!.pointerType !== "touch" || pressed!.timeStamp - shownAt >= REVEAL_MS);
+        if (e.detail && !chosen) return;
         if (control === "earlier" || control === "later") post({ id: meta.id, move_to: control === "earlier" ? earlier : later, control });
         else loaded(() => resize(shown() + (control === "larger" ? step() : -step()), control));
       });
@@ -172,7 +177,9 @@ function draw(s: FrameRender) {
     // button) also tries the same three hung past the image's left edge (.ween-end). The first that stays in the frame
     // and covers no other image wins, else the least cover. That fails only for an image narrower than the widest
     // button boxed in by images (U1), or an image shorter than the bar with images just above and below it (U2).
-    const place = () => {
+    let shownAt = -Infinity; // when a pointer last showed this bar (entered the box while it held no focus)
+    const place = (e?: Event) => {
+      if (e?.type === "pointerenter" && !box.contains(document.activeElement)) shownAt = e.timeStamp;
       box.classList.remove("ween-end"); // measure the bar as it is at the start edge: as wide as the image
       const r = box.getBoundingClientRect();
       const [w, h] = [tools.offsetWidth, tools.offsetHeight];
@@ -196,7 +203,7 @@ function draw(s: FrameRender) {
     box.addEventListener("pointerenter", place);
     box.addEventListener("focusin", place);
     // Placed once it has a size too: a hidden bar still widens the frame's scroll area (a sideways pan) if it hangs past the frame.
-    loaded(place);
+    loaded(() => place());
 
     // Resize: the corner handle follows the pointer; one width is sent on release.
     handle.addEventListener("pointerdown", (e) => {

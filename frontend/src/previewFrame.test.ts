@@ -100,7 +100,8 @@ const ROWS = LAYOUTS.flatMap((layout) =>
   ([1440, 390] as const).filter((at) => (layout.at ?? at) === at).flatMap((at) => INPUTS.map((input) => ({ ...layout, at, input }))),
 );
 
-test.each(ROWS)("tools bar: $name at $at, $input", ({ images, at, active, expect: expected, unsatisfiable, input }) => {
+// Draw a layout at a window width: the image boxes, with their rects and bar sizes mocked as the browser draws them.
+const drawLayout = (images: Layout["images"], at: 1440 | 390) => {
   const { frame, left, article } = FRAMES[at];
   const ids = images(article).map((_, i) => `m${i}`);
   draw({
@@ -117,10 +118,16 @@ test.each(ROWS)("tools bar: $name at $at, $input", ({ images, at, active, expect
     box.querySelector("img")!.getBoundingClientRect = () => rects[i];
     const [w, h] = barSize(rects[i].width);
     Object.defineProperties(box.querySelector(".ween-tools"), { offsetWidth: { value: w }, offsetHeight: { value: h } });
+    box.querySelector("img")!.setPointerCapture = () => {};
   });
+  return { boxes, rects };
+};
+
+test.each(ROWS)("tools bar: $name at $at, $input", ({ images, at, active, expect: expected, unsatisfiable, input }) => {
+  const { frame } = FRAMES[at];
+  const { boxes, rects } = drawLayout(images, at);
   const box = boxes[active];
   const img = box.querySelector("img")!;
-  img.setPointerCapture = () => {};
   if (input === "hover") box.dispatchEvent(new Event("pointerenter"));
   if (input === "focus") box.focus();
   if (input === "load") {
@@ -157,31 +164,40 @@ test.each(ROWS)("tools bar: $name at $at, $input", ({ images, at, active, expect
   expect([side, ...(end ? ["end"] : [])].join(" ")).toBe(expected);
 });
 
-test("the tap that shows the tools bar presses none of its buttons; a later tap on a button does", () => {
-  // The middle of three stacked images: its bar sits inside the top of the image, under the finger that taps it.
-  const [, middle] = stacked(100);
-  const img = middle.querySelector("img")!;
-  img.setPointerCapture = () => {};
-  const earlier = middle.querySelector<HTMLButtonElement>('[data-control="earlier"]')!;
+// Taps on the middle of 3 stacked images at 390, whose bar sits inside the top of the image. A touch press lands on
+// the image (the hidden bar takes no pointer) and the browser sends its click to what is under the finger by then:
+// the "move earlier" button that the press just showed. A mouse click on the image stays on the image. A key press
+// (Enter, Space) on a focused button is a click with detail 0 and no press.
+type Step = [input: "touch" | "mouse" | "key", on: "image" | "button", at: number];
+const TAPS: { name: string; steps: Step[]; posts: number }[] = [
+  { name: "the touch tap that shows the bar", steps: [["touch", "image", 0]], posts: 0 },
+  { name: "a double tap 60 ms apart", steps: [["touch", "image", 0], ["touch", "button", 60]], posts: 0 },
+  { name: "a double tap 250 ms apart", steps: [["touch", "image", 0], ["touch", "button", 250]], posts: 0 },
+  { name: "a tap, then a deliberate tap on the button 400 ms later", steps: [["touch", "image", 0], ["touch", "button", 400]], posts: 1 },
+  { name: "a mouse click on the image, then on the button 60 ms later", steps: [["mouse", "image", 0], ["mouse", "button", 60]], posts: 1 },
+  { name: "a key press on the button right after a touch press on the image", steps: [["touch", "image", 0], ["key", "button", 0]], posts: 1 },
+  { name: "a key press on the button right after a mouse press on the image", steps: [["mouse", "image", 0], ["key", "button", 10]], posts: 1 },
+];
+
+test.each(TAPS)("tools bar taps: $name -> $posts edit(s)", ({ steps, posts }) => {
+  const { boxes } = drawLayout(LAYOUTS.find((l) => l.name === "middle of 3 stacked")!.images, 390);
+  const box = boxes[1];
+  const img = box.querySelector("img")!;
+  const earlier = box.querySelector<HTMLButtonElement>('[data-control="earlier"]')!;
+  const at = <E extends Event>(event: E, ms: number) => Object.defineProperty(event, "timeStamp", { value: 10_000 + ms }) as E;
   const posted = vi.spyOn(parent, "postMessage").mockImplementation(() => {});
-  // A tap: the press lands on the image (the hidden bar takes no pointer), then the browser sends its click to
-  // whatever is under the finger by then, the bar that the press just showed.
-  const tap = (pressed: Element, clicked: Element) => {
-    pressed.dispatchEvent(new MouseEvent("pointerenter"));
-    pressed.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true, button: 0 }));
-    pressed.dispatchEvent(new MouseEvent("pointerup", { bubbles: true, button: 0 }));
-    clicked.dispatchEvent(new MouseEvent("click", { bubbles: true, detail: 1 }));
-  };
   try {
-    tap(img, earlier);
-    expect(side(middle)).toBe("ween-inside");
-    expect(posted).not.toHaveBeenCalled();
-    tap(earlier, earlier);
-    expect(posted.mock.calls.map(([m]) => m)).toEqual([{ id: "m1", move_to: 0, control: "earlier", token, seq: 1 }]);
-    // Enter or Space on a focused button: a click with no press, which acts.
-    posted.mockClear();
-    earlier.dispatchEvent(new MouseEvent("click", { bubbles: true, detail: 0 }));
-    expect(posted).toHaveBeenCalledTimes(1);
+    steps.forEach(([input, on, ms], i) => {
+      if (input === "key") return earlier.dispatchEvent(new MouseEvent("click", { bubbles: true, detail: 0 }));
+      const target = on === "image" ? img : earlier;
+      const pointer = { bubbles: true, button: 0, pointerType: input };
+      if (input === "touch" || i === 0) box.dispatchEvent(at(new PointerEvent("pointerenter", { pointerType: input }), ms));
+      target.dispatchEvent(at(new PointerEvent("pointerdown", pointer), ms));
+      target.dispatchEvent(at(new PointerEvent("pointerup", pointer), ms));
+      (input === "touch" ? earlier : target).dispatchEvent(new MouseEvent("click", { bubbles: true, detail: 1 }));
+      expect(box.classList.contains("ween-inside"), "the bar sits inside the image").toBe(true);
+    });
+    expect(posted.mock.calls.map(([m]) => m)).toEqual(Array(posts).fill({ id: "m1", move_to: 0, control: "earlier", token, seq: 1 }));
   } finally {
     posted.mockRestore();
   }
@@ -250,8 +266,3 @@ test("a resize drag on an image with no width yet posts the dragged width; a dra
     posted.mockRestore();
   }
 });
-
-// X1 (D14 fixes it first): on touch, the tap that shows an image's bar inside the image must not also press the
-// button that appears under the finger; a second, deliberate tap on a button does. Fill in with D14's mechanism.
-test.todo("tools bar: the touch tap that reveals an inside bar presses no button; a second tap on a button does");
-test.todo("tools bar: a keyboard click (detail 0) right after a pointer press elsewhere acts once");
