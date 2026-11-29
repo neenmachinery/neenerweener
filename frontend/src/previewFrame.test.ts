@@ -38,7 +38,7 @@ test("the image tools sit outside the image box, move no layout, and are as wide
   expect(doc).toContain(".ween-inside .ween-tools{bottom:auto;top:0}");
   expect(doc).toContain(".ween-end .ween-tools{left:auto}");
   // Where every place outside would cover another image: inside its own image box, cut to it, scrolling the rest.
-  expect(doc).toContain(".ween-fit .ween-tools{min-width:0;max-height:100%;overflow:auto}");
+  expect(doc).toContain(".ween-fit .ween-tools{box-sizing:border-box;min-width:0;max-height:100%;overflow:auto}");
   // It fades in (a press during the fade presses nothing); one bar shows: while the pointer is on an image, a
   // focused other image hides its bar at once.
   expect(doc).toContain(`.ween-image:hover .ween-tools,.ween-image:focus-within .ween-tools{opacity:1;pointer-events:auto;transition:opacity ${SHOW_MS / 1000}s linear}`);

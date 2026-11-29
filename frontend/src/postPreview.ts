@@ -31,7 +31,7 @@ figure>.ween-image{vertical-align:top}
 .ween-below .ween-tools{bottom:auto;top:100%}
 .ween-inside .ween-tools{bottom:auto;top:0}
 .ween-end .ween-tools{left:auto}
-.ween-fit .ween-tools{min-width:0;max-height:100%;overflow:auto}
+.ween-fit .ween-tools{box-sizing:border-box;min-width:0;max-height:100%;overflow:auto}
 .ween-image:hover .ween-tools,.ween-image:focus-within .ween-tools{opacity:1;pointer-events:auto;transition:opacity 0.35s linear}
 article:has(.ween-image:hover) .ween-image:not(:hover) .ween-tools{opacity:0;pointer-events:none;transition:none}
 .ween-tools button{font:12px/1.4 -apple-system,BlinkMacSystemFont,sans-serif;white-space:nowrap;padding:2px 8px;border-radius:4px;border:1px solid color-mix(in srgb,CanvasText 25%,transparent);background:Canvas;color:CanvasText;cursor:pointer}
