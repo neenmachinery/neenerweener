@@ -23,7 +23,8 @@ def run_migrations_offline() -> None:
 
 
 def run_migrations_online() -> None:
-    engine = database_engine(os.environ["DATABASE_URL"])
+    # fail an ALTER fast during a deploy overlap instead of queueing it (and all reads) behind open transactions
+    engine = database_engine(os.environ["DATABASE_URL"], connect_args={"options": "-c lock_timeout=5s"})
     with engine.connect() as connection:
         context.configure(connection=connection, target_metadata=metadata)
         with context.begin_transaction():

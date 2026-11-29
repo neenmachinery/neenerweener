@@ -9,7 +9,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Protocol
 from zoneinfo import ZoneInfo
 
-from untrusted_markdown import render_untrusted_markdown
+from untrusted_markdown import UNAVAILABLE_HTML, read_stored, render_untrusted_markdown
 from sqlalchemy import (
     BigInteger,
     CheckConstraint,
@@ -29,6 +29,7 @@ from sqlalchemy import (
     create_engine,
     delete,
     desc,
+    event,
     exists,
     func,
     insert,
@@ -118,12 +119,34 @@ POOL_TIMEOUT_SECONDS = 1
 STATEMENT_TIMEOUT_MS = 2000
 
 
+def _pin_utc(connection, _record) -> None:
+    connection.execute("SET TIME ZONE 'UTC'")
+    connection.commit()  # a rollback would undo the SET
+
+
 def database_engine(database_url: str, **kwargs) -> Engine:
     if database_url.startswith("postgres://"):
         database_url = "postgresql+psycopg://" + database_url.removeprefix("postgres://")
     elif database_url.startswith("postgresql://"):
         database_url = "postgresql+psycopg://" + database_url.removeprefix("postgresql://")
-    return create_engine(database_url, **kwargs)
+    engine = create_engine(database_url, **kwargs)
+    if engine.dialect.name == "postgresql":
+        # psycopg returns timestamptz in the session zone; pin UTC so every serializer emits +00:00.
+        event.listen(engine, "connect", _pin_utc)
+    return engine
+
+
+def store_engine(database_url: str) -> Engine:
+    """One bounded engine for request-serving stores: a slow database fails fast instead of hanging requests."""
+    return database_engine(
+        database_url,
+        pool_pre_ping=True,
+        pool_timeout=POOL_TIMEOUT_SECONDS,
+        connect_args={
+            "connect_timeout": CONNECT_TIMEOUT_SECONDS,
+            "options": f"-c statement_timeout={STATEMENT_TIMEOUT_MS}",
+        },
+    )
 
 
 class TimelineStoreProtocol(Protocol):
@@ -175,15 +198,7 @@ def render_timeline(body: str) -> str:
 
 class TimelineStore:
     def __init__(self, database_url: str, engine: Engine | None = None):
-        self.engine = engine or database_engine(
-            database_url,
-            pool_pre_ping=True,
-            pool_timeout=POOL_TIMEOUT_SECONDS,
-            connect_args={
-                "connect_timeout": CONNECT_TIMEOUT_SECONDS,
-                "options": f"-c statement_timeout={STATEMENT_TIMEOUT_MS}",
-            },
-        )
+        self.engine = engine or store_engine(database_url)
 
     def list(self, before: int | None, limit: int) -> list[dict]:
         query = select(timeline_entries).order_by(desc(timeline_entries.c.id)).limit(limit + 1)
@@ -495,9 +510,10 @@ def _with_media(connection: Connection, row) -> dict:
 
 
 def serialize_entry(entry: dict, *, admin: bool = False) -> dict:
+    html = read_stored("timeline entry", entry["id"], lambda: render_timeline(entry["body_markdown"]))
     result = {
         "id": entry["id"],
-        "html": render_timeline(entry["body_markdown"]),
+        "html": UNAVAILABLE_HTML if html is None else html,
         "created_at": _timestamp(entry["created_at"]),
         "created_zone": _zone(entry["created_at"]),
         "edited_at": _timestamp(entry.get("edited_at")),

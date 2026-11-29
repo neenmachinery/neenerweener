@@ -283,11 +283,8 @@ def test_rendered_mark_fragments_match_every_canonical_segment(body):
 
 
 @pytest.fixture
-def annotation_db():
-    url = os.environ.get("DATABASE_URL")
-    if not url:
-        pytest.skip("DATABASE_URL not configured")
-    store = AnnotationStore(url)
+def annotation_db(database_url):
+    store = AnnotationStore(database_url)
     post_annotations.metadata.create_all(store.engine)
     with store.engine.begin() as connection:
         connection.execute(delete(post_annotations))

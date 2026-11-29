@@ -256,11 +256,11 @@ def test_admin_page_title_is_sign_in_without_the_hint_and_its_label_with_it(site
 
 
 def test_every_page_kind_has_a_renderer():
-    assert set(app.RENDERERS) == {kind for kind, _, _ in routes.ROUTES}
+    assert set(app.RENDERERS) == {kind for kind, _ in routes.ROUTES}
 
 
 def test_route_table_covers_every_page_kind():
-    assert {kind for kind, _, _ in routes.ROUTES} <= {case["page"]["kind"] for case in CASES if "page" in case}
+    assert {kind for kind, _ in routes.ROUTES} <= {case["page"]["kind"] for case in CASES if "page" in case}
 
 
 @pytest.mark.parametrize(
@@ -293,5 +293,5 @@ def test_every_server_footer_links_the_feed(site, case):
     footer = re.search(r"<footer><a href=\"/\".*?</footer></main>$", markup)[0]
     assert footer.count(FEED_LINK) == 1
     current = re.findall(r'<a href="([^"]*)" aria-current="page">', footer)
-    expected = {"/": ["/"], "/timeline": ["/timeline"], "/canvas": ["/canvas"], "/forum": ["/forum"], "/forum/1": ["/forum"]}.get(case["path"], [])
+    expected = {"/": ["/"], "/timeline": ["/timeline"], "/forum": ["/forum"], "/forum/1": ["/forum"]}.get(case["path"], [])
     assert current == expected
