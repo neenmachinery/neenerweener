@@ -37,12 +37,21 @@ const MIN_WIDTH = 16;
 let channel: FrameStart;
 // Escape cancels whatever drag or resize is running; a new rendering cancels it too.
 let cancel: (() => void) | null = null;
-// Where the last press began; a tools button takes a pointer click only if it began on that button.
+// Where the last press began, if it began on a fully shown tools bar; a tools button takes a pointer click only if
+// its press began on that button.
 let pressed: EventTarget | null = null;
 
 function start(s: FrameStart) {
   channel = s;
-  addEventListener("pointerdown", (e) => (pressed = e.target), true);
+  addEventListener(
+    "pointerdown",
+    (e) => {
+      // Fully shown: its fade-in is over (opacity 1), so a press during the fade, like a double tap's second, is no choice.
+      const tools = e.target instanceof Element ? e.target.closest(".ween-tools") : null;
+      pressed = tools && getComputedStyle(tools).opacity === "1" ? e.target : null;
+    },
+    true,
+  );
   addEventListener("keydown", (e) => {
     if (e.key === "Escape" && cancel) {
       e.preventDefault();
@@ -142,7 +151,7 @@ function draw(s: FrameRender) {
       button.disabled = (control === "earlier" && !canLand(earlier)) || (control === "later" && !canLand(later));
       button.addEventListener("click", (e) => {
         // On a touch screen the tap that shows the bar gets its click on the bar it just drew (inside the image,
-        // under the finger), so a pointer click whose press began elsewhere is not this button's. Keys: detail 0.
+        // under the finger), so a pointer click whose press did not begin on this shown button is not its. Keys: detail 0.
         if (e.detail && !(pressed instanceof Node && button.contains(pressed))) return;
         if (control === "earlier" || control === "later") post({ id: meta.id, move_to: control === "earlier" ? earlier : later, control });
         else loaded(() => resize(shown() + (control === "larger" ? step() : -step()), control));
@@ -170,27 +179,37 @@ function draw(s: FrameRender) {
       loaded(() => resize(shown() + sign * step(), "width"));
     });
     box.append(tools, handle);
-    // The tools bar sits just above the image, else just below it, else inside the top of its own image: the first
-    // of these that covers no other image (above needs room in the frame). If all three cover one, the least wins.
+    // The one owner of the tools bar's place: the only code that reads its geometry and sets its classes. It never
+    // covers another image. Candidates: above, below, inside the top of the image; a bar wider than its image (an
+    // image narrower than the widest button) also tries the same three hung past the image's left edge (.ween-end).
+    // The first that stays in the frame and covers no other image wins. If none does (a tiny image boxed in by
+    // images, a thin banner between two), .ween-fit keeps the bar inside its own image box and scrolls what does not
+    // fit; on an image shorter than one row of buttons that row shows cut to the image's height (Tab reaches all).
     const place = () => {
+      box.classList.remove("ween-end", "ween-fit"); // measure the bar as it is at the start edge: as wide as the image
       const r = box.getBoundingClientRect();
       const [w, h] = [tools.offsetWidth, tools.offsetHeight];
-      const covered = (top: number) =>
-        [...article.querySelectorAll("img")]
-          .filter((other) => other !== img)
-          .map((other) => other.getBoundingClientRect())
-          .reduce((area, o) => area + Math.max(0, Math.min(r.left + w, o.right) - Math.max(r.left, o.left)) * Math.max(0, Math.min(top + h, o.bottom) - Math.max(top, o.top)), 0);
+      const others = [...article.querySelectorAll("img")].filter((other) => other !== img).map((other) => other.getBoundingClientRect());
+      const clear = (left: number, top: number) => others.every((o) => left + w <= o.left || left >= o.right || top + h <= o.top || top >= o.bottom);
+      const fits = (left: number, side: string | null) =>
+        left >= 0 && left + w <= document.documentElement.clientWidth && (side !== null || r.top + scrollY >= h) && (side !== "ween-inside" || h <= r.height);
       const sides: [string | null, number][] = [
-        [null, r.top + scrollY < h ? Infinity : covered(r.top - h)],
-        ["ween-below", covered(r.bottom)],
-        ["ween-inside", covered(r.top)],
+        [null, r.top - h],
+        ["ween-below", r.bottom],
+        ["ween-inside", r.top],
       ];
-      const [side] = sides.find(([, area]) => area === 0) ?? sides.reduce((best, s) => (s[1] < best[1] ? s : best));
+      const edges: [boolean, number][] = w > Math.round(r.width) /* offsetWidth is rounded */ ? [[false, r.left], [true, r.right - w]] : [[false, r.left]];
+      const best = edges.flatMap(([end, left]) => sides.map(([side, top]) => ({ end, side, ok: fits(left, side) && clear(left, top) }))).find((c) => c.ok);
+      const side = best ? best.side : "ween-inside";
       box.classList.toggle("ween-below", side === "ween-below");
       box.classList.toggle("ween-inside", side === "ween-inside");
+      box.classList.toggle("ween-end", !!best?.end);
+      box.classList.toggle("ween-fit", !best);
     };
     box.addEventListener("pointerenter", place);
     box.addEventListener("focusin", place);
+    // Placed once it has a size too: a hidden bar still widens the frame's scroll area (a sideways pan) if it hangs past the frame.
+    loaded(place);
 
     // Resize: the corner handle follows the pointer; one width is sent on release.
     handle.addEventListener("pointerdown", (e) => {
