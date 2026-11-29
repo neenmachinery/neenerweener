@@ -57,7 +57,7 @@ EXCHANGE_GLOBAL_FAILURE_LIMIT = 1000
 # A request with no usable client IP has no per-IP bucket, so it keeps the old global cap.
 NO_IP_EXCHANGE_GLOBAL_FAILURE_LIMIT = 30
 MAX_REQUEST_BYTES = 16_384
-_ARMORED_SIGNATURE = re.compile(
+ARMORED_SIGNATURE = re.compile(
     r"\A-----BEGIN SSH SIGNATURE-----\n"
     r"(?:[A-Za-z0-9+/]+={0,2}\n)+"
     r"-----END SSH SIGNATURE-----\n\Z"
@@ -447,7 +447,7 @@ class MachineAuthStore:
         if not config.valid or config.rate_secret is None:
             raise RuntimeError("machine authentication unavailable")
         # A malformed signature can never verify; reject it without spending any failure budget.
-        if not _ARMORED_SIGNATURE.fullmatch(signature):
+        if not ARMORED_SIGNATURE.fullmatch(signature):
             raise InvalidProof
         now = datetime.now(timezone.utc)
         with self.engine.connect() as connection:

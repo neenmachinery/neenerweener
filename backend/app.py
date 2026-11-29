@@ -657,6 +657,8 @@ async def agent_register(request: Request):
     payload = await _agent_json(request, AgentProofRequest, invalid_status=401, invalid_detail="invalid key proof")
     try:
         principal = await asyncio.to_thread(_agent_store().register, payload.challenge_id, payload.signature, trusted_client_ip(request))
+    except AgentThrottled as exc:
+        raise HTTPException(429, "too many requests", headers={"Retry-After": str(exc.retry_after)}) from exc
     except AgentInvalidProof as exc:
         raise HTTPException(401, "invalid key proof") from exc
     except Exception as exc:
