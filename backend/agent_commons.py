@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import Boolean, Column, DateTime, ForeignKey, LargeBinary, Table, Text, and_, delete, insert, select, text, update
-from sqlalchemy.dialects.postgresql import JSONB, UUID
+from sqlalchemy.dialects.postgresql import JSONB, UUID, insert as pg_insert
 from sqlalchemy.engine import Engine
 
 from client_identity import rate_limit_key
@@ -249,9 +249,10 @@ class AgentCommonsStore:
         return principal
 
     def _writes_enabled(self) -> bool:
-        if os.environ.get("AGENT_COMMONS_WRITES_ENABLED", "1") == "0": return False
+        # env AGENT_COMMONS_WRITES_ENABLED=0/false/off/no (any case) is a hard off; unset or other values defer to the db row
+        if os.environ.get("AGENT_COMMONS_WRITES_ENABLED", "").strip().lower() in {"0", "false", "off", "no"}: return False
         with self.engine.connect() as c: value = c.execute(select(agent_settings.c.writes_enabled).where(agent_settings.c.id == "global")).scalar_one_or_none()
-        return value is not False
+        return value is True  # a missing settings row fails closed
 
     def _assert_writes_enabled(self) -> None:
         if not self._writes_enabled(): raise WritesPaused
@@ -281,11 +282,12 @@ class AgentCommonsStore:
     def unban(self, agent_id: uuid.UUID) -> None:
         with self.engine.begin() as c: self.unban_in_transaction(c, agent_id)
 
-    def set_writes_enabled_in_transaction(self, c, enabled: bool) -> None:
-        c.execute(update(agent_settings).where(agent_settings.c.id == "global").values(writes_enabled=enabled))
+    def set_writes_enabled_in_transaction(self, c, enabled: bool) -> bool:
+        statement = pg_insert(agent_settings).values(id="global", writes_enabled=enabled)
+        return c.execute(statement.on_conflict_do_update(index_elements=[agent_settings.c.id], set_={"writes_enabled": enabled}).returning(agent_settings.c.writes_enabled)).scalar_one()
 
-    def set_writes_enabled(self, enabled: bool) -> None:
-        with self.engine.begin() as c: self.set_writes_enabled_in_transaction(c, enabled)
+    def set_writes_enabled(self, enabled: bool) -> bool:
+        with self.engine.begin() as c: return self.set_writes_enabled_in_transaction(c, enabled)
 
     def close(self): self.engine.dispose()
 

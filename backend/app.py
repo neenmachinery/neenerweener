@@ -871,8 +871,8 @@ async def admin_forum_action(kind: str, item_id: PositiveInt, action: str, reque
 @app.post("/api/admin/writes")
 async def admin_writes(request: Request, _access: Access = Depends(require_browser_mutation)):
     payload = await _bounded_json(request, ModerationWritesRequest)
-    await asyncio.to_thread(_moderation().writes_action, _agent_store(), payload.enabled)
-    return JSONResponse({"writes_enabled": payload.enabled}, headers={"Cache-Control": "no-store"})
+    stored = await asyncio.to_thread(_moderation().writes_action, _agent_store(), payload.enabled)
+    return JSONResponse({"writes_enabled": stored}, headers={"Cache-Control": "no-store"})
 
 @app.post("/api/cli/auth/challenge", status_code=201)
 async def machine_challenge(request: Request):
