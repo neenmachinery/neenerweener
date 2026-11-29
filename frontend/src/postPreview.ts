@@ -13,8 +13,10 @@ const random = () => [...crypto.getRandomValues(new Uint8Array(16))].map((b) => 
 // The controls the frame controller adds around each managed image (previewFrame.ts). The tools bar is as wide as
 // its image (its buttons wrap), at least as wide as its widest button. It sits just above the image box, below it
 // (.ween-below) or inside its top (.ween-inside); a bar wider than its image hangs past the image's left edge with
-// .ween-end, else past its right edge. place() in previewFrame.ts picks these classes. Out of the flow, it moves no
-// layout. Box and bar make one rectangle, so every straight pointer path from the image to a button keeps the box's
+// .ween-end, else past its right edge. Where each of these would cover another image, .ween-fit keeps it inside its
+// own image box: as wide and at most as tall as the image, scrolling what does not fit. place() in previewFrame.ts
+// picks these classes. Out of the flow, it moves no layout. It fades in (and its buttons take only presses that begin
+// once it is fully shown, so the second tap of a double tap does not press the bar the first tap showed). Box and bar make one rectangle, so every straight pointer path from the image to a button keeps the box's
 // :hover. One bar shows: the hovered image's, else the focused one's (a tap focuses the image). Its solid background
 // keeps the text it may sit over from showing between the buttons. The box keeps the baseline alignment of an inline
 // img (an inline-block whose only child is a block sits on its bottom edge), so rows line up as on the published page;
@@ -29,8 +31,9 @@ figure>.ween-image{vertical-align:top}
 .ween-below .ween-tools{bottom:auto;top:100%}
 .ween-inside .ween-tools{bottom:auto;top:0}
 .ween-end .ween-tools{left:auto}
-.ween-image:hover .ween-tools,.ween-image:focus-within .ween-tools{opacity:1;pointer-events:auto}
-article:has(.ween-image:hover) .ween-image:not(:hover) .ween-tools{opacity:0;pointer-events:none}
+.ween-fit .ween-tools{min-width:0;max-height:100%;overflow:auto}
+.ween-image:hover .ween-tools,.ween-image:focus-within .ween-tools{opacity:1;pointer-events:auto;transition:opacity 0.35s linear}
+article:has(.ween-image:hover) .ween-image:not(:hover) .ween-tools{opacity:0;pointer-events:none;transition:none}
 .ween-tools button{font:12px/1.4 -apple-system,BlinkMacSystemFont,sans-serif;white-space:nowrap;padding:2px 8px;border-radius:4px;border:1px solid color-mix(in srgb,CanvasText 25%,transparent);background:Canvas;color:CanvasText;cursor:pointer}
 .ween-tools button:disabled{opacity:.45;cursor:default}
 .ween-handle{position:absolute;right:-7px;bottom:-7px;width:14px;height:14px;border-radius:4px;background:var(--accent,Highlight);border:2px solid Canvas;cursor:nwse-resize;touch-action:none}

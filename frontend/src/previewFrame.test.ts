@@ -37,9 +37,17 @@ test("the image tools sit outside the image box, move no layout, and are as wide
   expect(doc).toContain(".ween-below .ween-tools{bottom:auto;top:100%}");
   expect(doc).toContain(".ween-inside .ween-tools{bottom:auto;top:0}");
   expect(doc).toContain(".ween-end .ween-tools{left:auto}");
-  // One bar shows: while the pointer is on an image, a focused other image hides its bar.
-  expect(doc).toContain("article:has(.ween-image:hover) .ween-image:not(:hover) .ween-tools{opacity:0;pointer-events:none}");
+  // Where every place outside would cover another image: inside its own image box, cut to it, scrolling the rest.
+  expect(doc).toContain(".ween-fit .ween-tools{min-width:0;max-height:100%;overflow:auto}");
+  // It fades in (a press during the fade presses nothing); one bar shows: while the pointer is on an image, a
+  // focused other image hides its bar at once.
+  expect(doc).toContain(`.ween-image:hover .ween-tools,.ween-image:focus-within .ween-tools{opacity:1;pointer-events:auto;transition:opacity ${SHOW_MS / 1000}s linear}`);
+  expect(doc).toContain("article:has(.ween-image:hover) .ween-image:not(:hover) .ween-tools{opacity:0;pointer-events:none;transition:none}");
 });
+
+// The bar's fade-in as the frame CSS draws it (checked above): linear from opacity 0 to 1 in SHOW_MS.
+const SHOW_MS = 350;
+const fade = (ms: number) => String(Math.min(1, Math.max(0, ms / SHOW_MS)));
 
 // The tools bar as the frame CSS draws it (measured in Chromium): as wide as its image but at least its widest
 // button plus padding, its 4 buttons wrapped into rows. Under the old CSS (one max-content row, 286 x 27 px) the
@@ -62,7 +70,7 @@ const barSize = (imageWidth: number): [number, number] => {
 // The frame at each window width (measured): its width, and the article's left edge and width in it.
 const FRAMES = { 1440: { frame: 795, left: 26, article: 742 }, 390: { frame: 390, left: 19, article: 352 } };
 type Box = [x: number, top: number, width: number, height: number]; // x from the article's left edge, frame px
-type Layout = { name: string; at?: 1440 | 390; images: (article: number) => Box[]; active: number; expect: string; unsatisfiable?: true };
+type Layout = { name: string; at?: 1440 | 390; images: (article: number) => Box[]; active: number; expect: string };
 // Paragraph images sit 15 px apart; a wrapped row line 6 px (the descender under the baseline). Row images share a
 // bottom (baseline aligned, as published).
 const LAYOUTS: Layout[] = [
@@ -89,10 +97,10 @@ const LAYOUTS: Layout[] = [
   { name: "wide, stacked between two", images: (a) => [[0, 100, 220, 160], [0, 275, a, 300], [0, 590, 220, 160]], active: 1, expect: "inside" },
   { name: "narrower than the widest button", images: () => [[100, 200, 60, 80]], active: 0, expect: "above" },
   { name: "narrower than the widest button, at the right edge", images: (a) => [[a - 60, 200, 60, 80]], active: 0, expect: "above end" },
-  // U1: a 40 px image with full-width images 15 px above and below: every place covers one; inside is too short.
-  { name: "U1 tiny image boxed in", images: (a) => [[0, 40, a, 150], [100, 205, 40, 40], [0, 260, a, 150]], active: 1, expect: "above", unsatisfiable: true },
-  // U2: a banner shorter than the bar, images 15 px above and below.
-  { name: "U2 thin banner", images: () => [[0, 100, 300, 200], [0, 315, 340, 20], [0, 350, 300, 200]], active: 1, expect: "above", unsatisfiable: true },
+  // A 40 px image with full-width images 15 px above and below: every place outside covers one; inside is too short.
+  { name: "tiny image boxed in", images: (a) => [[0, 40, a, 150], [100, 205, 40, 40], [0, 260, a, 150]], active: 1, expect: "inside fit" },
+  // A banner shorter than one row of buttons, images 15 px above and below.
+  { name: "thin banner", images: () => [[0, 100, 300, 200], [0, 315, 340, 20], [0, 350, 300, 200]], active: 1, expect: "inside fit" },
 ];
 // load: where the hidden bar rests once its image has a size (it still counts in the frame's scroll width).
 const INPUTS = ["hover", "focus", "touch", "load"] as const;
@@ -123,7 +131,7 @@ const drawLayout = (images: Layout["images"], at: 1440 | 390) => {
   return { boxes, rects };
 };
 
-test.each(ROWS)("tools bar: $name at $at, $input", ({ images, at, active, expect: expected, unsatisfiable, input }) => {
+test.each(ROWS)("tools bar: $name at $at, $input", ({ images, at, active, expect: expected, input }) => {
   const { frame } = FRAMES[at];
   const { boxes, rects } = drawLayout(images, at);
   const box = boxes[active];
@@ -149,51 +157,79 @@ test.each(ROWS)("tools bar: $name at $at, $input", ({ images, at, active, expect
     rects
       .filter((_, i) => i !== active)
       .reduce((area, o) => area + Math.max(0, Math.min(b.right, o.right) - Math.max(b.left, o.left)) * Math.max(0, Math.min(b.bottom, o.bottom) - Math.max(b.top, o.top)), 0);
-  const inFrame = (b: DOMRect, side: string) => b.left >= 0 && b.right <= frame && b.top >= -scrollY && (side !== "inside" || h <= r.height);
   const side = box.classList.contains("ween-below") ? "below" : box.classList.contains("ween-inside") ? "inside" : "above";
   const end = box.classList.contains("ween-end");
-  const chosen = bar(side, end);
+  const fit = box.classList.contains("ween-fit");
+  const chosen = fit ? rect(r.left, r.top, r.width, Math.min(h, r.height)) : bar(side, end);
 
-  expect(inFrame(chosen, side), "bar inside the frame").toBe(true);
-  if (unsatisfiable) {
-    const places = ["above", "below", "inside"].flatMap((s) => [false, true].map((e) => [s, bar(s, e)] as const)).filter(([s, b]) => inFrame(b, s));
-    expect(covered(chosen), "the least cover of any place in the frame").toBe(Math.min(...places.map(([, b]) => covered(b))));
-  } else expect(covered(chosen), "px² of other images covered").toBe(0);
+  expect(chosen.left >= 0 && chosen.right <= frame && chosen.top >= -scrollY, "bar inside the frame").toBe(true);
+  expect(fit || side !== "inside" || h <= r.height, "an inside bar fits its image").toBe(true);
+  // Invariant 1: the bar never overlaps any image but its own.
+  expect(covered(chosen), "px² of other images covered").toBe(0);
   // Box and bar make one rectangle, so a straight pointer path from the image to a button never leaves the box.
-  if (r.width >= MIN_BAR) expect([chosen.left, chosen.right], "bar spans the image").toEqual([r.left, r.right]);
-  expect([side, ...(end ? ["end"] : [])].join(" ")).toBe(expected);
+  if (r.width >= MIN_BAR || fit) expect([chosen.left, chosen.right], "bar spans the image").toEqual([r.left, r.right]);
+  expect([side, ...(end ? ["end"] : []), ...(fit ? ["fit"] : [])].join(" ")).toBe(expected);
+
+  // Invariant 2: a bar button acts only on a press that began on it once the bar was fully shown. The load input
+  // shows no bar; the others show it with a fade, mid-way and then done.
+  const tools = box.querySelector<HTMLElement>(".ween-tools")!;
+  const button = [...tools.querySelectorAll("button")].find((b) => !b.disabled && b.dataset.control !== "larger")!;
+  if (!Object.hasOwn(img, "naturalWidth")) Object.defineProperties(img, { complete: { value: true }, naturalWidth: { value: r.width } });
+  const posted = vi.spyOn(parent, "postMessage").mockImplementation(() => {});
+  const press = (opacity: string) => {
+    tools.style.opacity = opacity;
+    button.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0, pointerType: input === "touch" ? "touch" : "mouse" }));
+    button.dispatchEvent(new MouseEvent("click", { bubbles: true, detail: 1 }));
+    return posted.mock.calls.length;
+  };
+  try {
+    if (input === "load") expect(press("0"), "a press on the hidden bar").toBe(0);
+    else {
+      expect(press(fade(SHOW_MS / 2)), "a press during the fade-in").toBe(0);
+      expect(press(fade(SHOW_MS)), "a press on the fully shown bar").toBe(1);
+    }
+  } finally {
+    posted.mockRestore();
+  }
 });
 
-// Taps on the middle of 3 stacked images at 390, whose bar sits inside the top of the image. A touch press lands on
-// the image (the hidden bar takes no pointer) and the browser sends its click to what is under the finger by then:
-// the "move earlier" button that the press just showed. A mouse click on the image stays on the image. A key press
-// (Enter, Space) on a focused button is a click with detail 0 and no press.
-type Step = [input: "touch" | "mouse" | "key", on: "image" | "button", at: number];
+// Presses on the middle of 3 stacked images at 390, whose bar sits inside the top of the image. The first step shows
+// the bar at 0 ms (a tap focuses the image, a hover enters it) and it fades in over SHOW_MS. A touch press on the image
+// lands on the image (the hidden bar takes no pointer) and the browser sends its click to what is under the finger by
+// then: the "move earlier" button that the press just showed. A mouse or pen click on the image stays on the image. A
+// key press (Enter, Space) on a focused button is a click with detail 0 and no press.
+type Step = [input: "touch" | "mouse" | "pen" | "key", on: "image" | "hover" | "button", at: number];
 const TAPS: { name: string; steps: Step[]; posts: number }[] = [
   { name: "the touch tap that shows the bar", steps: [["touch", "image", 0]], posts: 0 },
   { name: "a double tap 60 ms apart", steps: [["touch", "image", 0], ["touch", "button", 60]], posts: 0 },
   { name: "a double tap 250 ms apart", steps: [["touch", "image", 0], ["touch", "button", 250]], posts: 0 },
-  { name: "a tap, then a deliberate tap on the button 400 ms later", steps: [["touch", "image", 0], ["touch", "button", 400]], posts: 1 },
-  { name: "a mouse click on the image, then on the button 60 ms later", steps: [["mouse", "image", 0], ["mouse", "button", 60]], posts: 1 },
+  { name: "a tap, then a deliberate tap on the button once the bar is fully shown", steps: [["touch", "image", 0], ["touch", "button", 400]], posts: 1 },
+  { name: "a mouse press on the button during the fade-in", steps: [["mouse", "hover", 0], ["mouse", "button", 100]], posts: 0 },
+  { name: "a mouse hover, then a single click once the bar is fully shown", steps: [["mouse", "hover", 0], ["mouse", "button", 400]], posts: 1 },
+  { name: "a pen press on the button during the fade-in", steps: [["pen", "hover", 0], ["pen", "button", 200]], posts: 0 },
+  { name: "a pen hover, then a tap once the bar is fully shown", steps: [["pen", "hover", 0], ["pen", "button", SHOW_MS]], posts: 1 },
+  { name: "a mouse click on the image, then on the button once the bar is fully shown", steps: [["mouse", "image", 0], ["mouse", "button", 400]], posts: 1 },
   { name: "a key press on the button right after a touch press on the image", steps: [["touch", "image", 0], ["key", "button", 0]], posts: 1 },
   { name: "a key press on the button right after a mouse press on the image", steps: [["mouse", "image", 0], ["key", "button", 10]], posts: 1 },
 ];
 
-test.each(TAPS)("tools bar taps: $name -> $posts edit(s)", ({ steps, posts }) => {
+test.each(TAPS)("tools bar presses: $name -> $posts edit(s)", ({ steps, posts }) => {
   const { boxes } = drawLayout(LAYOUTS.find((l) => l.name === "middle of 3 stacked")!.images, 390);
   const box = boxes[1];
   const img = box.querySelector("img")!;
+  const tools = box.querySelector<HTMLElement>(".ween-tools")!;
   const earlier = box.querySelector<HTMLButtonElement>('[data-control="earlier"]')!;
-  const at = <E extends Event>(event: E, ms: number) => Object.defineProperty(event, "timeStamp", { value: 10_000 + ms }) as E;
   const posted = vi.spyOn(parent, "postMessage").mockImplementation(() => {});
   try {
     steps.forEach(([input, on, ms], i) => {
+      tools.style.opacity = i === 0 ? "0" : fade(ms); // the bar as it is when this step's press begins
       if (input === "key") return earlier.dispatchEvent(new MouseEvent("click", { bubbles: true, detail: 0 }));
+      box.dispatchEvent(new PointerEvent("pointerenter", { pointerType: input }));
+      if (on === "hover") return;
       const target = on === "image" ? img : earlier;
       const pointer = { bubbles: true, button: 0, pointerType: input };
-      if (input === "touch" || i === 0) box.dispatchEvent(at(new PointerEvent("pointerenter", { pointerType: input }), ms));
-      target.dispatchEvent(at(new PointerEvent("pointerdown", pointer), ms));
-      target.dispatchEvent(at(new PointerEvent("pointerup", pointer), ms));
+      target.dispatchEvent(new PointerEvent("pointerdown", pointer));
+      target.dispatchEvent(new PointerEvent("pointerup", pointer));
       (input === "touch" ? earlier : target).dispatchEvent(new MouseEvent("click", { bubbles: true, detail: 1 }));
       expect(box.classList.contains("ween-inside"), "the bar sits inside the image").toBe(true);
     });
