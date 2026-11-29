@@ -17,6 +17,8 @@
   --scrim: color-mix(in srgb, var(--fg) 20%, transparent);
   /* Timeline entry text: name, handle, time and body. */
   --entry-font-size: 1rem;
+  /* The width of a page's main, and of a published post's column with its side padding. */
+  --main-width: 52rem;
   font: 15px/1.6 -apple-system, BlinkMacSystemFont, sans-serif;
   color: var(--fg);
   background: var(--bg);
@@ -89,7 +91,7 @@ li {
 /* border-box on every main, so the server markup and the React page (with its footer) have the same width. */
 main {
   box-sizing: border-box;
-  max-width: 52rem;
+  max-width: var(--main-width);
   margin: 0 auto;
   padding: 3rem 1.25rem 6rem;
 }
@@ -655,8 +657,14 @@ section.admin-section.entries {
 /* Signed in: a 1000px shell, the nav rail on the left (it stays in view while the page scrolls) and the page with
    the footer on the right. The rail's hairline is the content's left border, so it runs to the footer. */
 main.admin-shell {
+  /* The rail's column, and the content's left padding plus its 1px border. */
+  --admin-rail: 179px;
+  --admin-inset: 40px;
+  /* The post preview frame: the published main (or the window when narrower), 1rem more (main stays its width,
+     centred) for a classic scrollbar in the frame, and the 2px border. Its article has the published column width. */
+  --post-frame: calc(min(var(--main-width) + 1rem, 100vw) + 2px);
   display: grid;
-  grid-template-columns: 179px minmax(0, 1fr);
+  grid-template-columns: var(--admin-rail) minmax(0, 1fr);
   align-items: start;
   max-width: 1000px;
   min-height: 100dvh;
@@ -745,7 +753,7 @@ main.admin-shell {
   flex-direction: column;
   align-self: stretch;
   min-width: 0;
-  padding-left: 39px;
+  padding-left: calc(var(--admin-inset) - 1px);
   border-left: 1px solid color-mix(in srgb, var(--fg) 8%, transparent);
 }
 
@@ -806,7 +814,8 @@ main.admin-shell {
   }
 }
 
-/* Under 760px the rail is a top bar (avatar, admin, log out) over a row of tabs, across the whole width. */
+/* Under 760px the rail is a top bar (avatar, admin, log out) over a row of tabs, across the whole width. The post
+   editor repeats these rules up to 1053.5px (below .post-preview). */
 @media (max-width: 760px) {
   main.admin-shell {
     display: flex;
@@ -1142,13 +1151,10 @@ form.admin-section {
   font-size: 0.9rem;
 }
 
-/* The frame is as wide as the published page's main: 52rem (its max-width), or the window when narrower, so its
-   article has the published column width. 1rem more (main stays 52rem, centred) leaves room for a classic scrollbar
-   in the frame; the 2px are the border. Under 760px it spans the window without side borders. */
 .post-preview {
   display: block;
   box-sizing: border-box;
-  width: calc(min(53rem, 100vw) + 2px);
+  width: var(--post-frame);
   /* Near the window's height, so a large image's tools and its resize corner fit in view together. */
   height: max(28rem, calc(100vh - 8rem));
   border: 1px solid color-mix(in srgb, var(--fg) 14%, transparent);
@@ -1179,24 +1185,81 @@ form.admin-section {
   .post-fields {
     grid-template-columns: minmax(0, 1fr);
   }
-
-  .post-preview {
-    width: 100vw;
-    margin-inline: calc(50% - 50vw);
-    border-inline: 0;
-    border-radius: 0;
-  }
 }
 
-/* The post editor's shell is wide enough for the preview frame (the rail, the content's padding and border, the
-   frame); in a narrower window the preview scrolls sideways inside its pane, not the page. */
-@media (min-width: 761px) {
+/* The post editor's shell is wide enough for the preview frame beside the rail: its side padding, the rail, the
+   content's inset and the frame (1053.5px). */
+main.admin-shell:has(> .admin-content > .admin-page:not([hidden]) .post-editor) {
+  max-width: calc(2.5rem + var(--admin-rail) + var(--admin-inset) + var(--post-frame));
+}
+
+/* In a narrower window the frame does not fit beside the rail, so the post editor takes the narrow layout (the rail
+   is a top bar, as under 760px; the same rules) and the frame spans the window without side borders: nothing is
+   hidden and the page never scrolls sideways. 1053.5px is the shell above (tied in postPreview.test.ts). */
+@media (max-width: 1053.5px) {
   main.admin-shell:has(> .admin-content > .admin-page:not([hidden]) .post-editor) {
-    max-width: calc(2.5rem + 179px + 40px + 53rem + 2px);
+    display: flex;
+    flex-direction: column;
+    padding: 0;
+
+    & .admin-nav:not([hidden]) {
+      position: static;
+      display: grid;
+      grid-template-columns: auto 1fr auto;
+      grid-template-areas:
+        "avatar title out"
+        "tabs tabs tabs";
+      align-items: center;
+      gap: 8px;
+      padding: 14px 1.25rem 8px;
+      border-bottom: 1px solid color-mix(in srgb, var(--fg) 8%, transparent);
+    }
+
+    & :is(.admin-session, .admin-session .identity) {
+      display: contents;
+    }
+
+    & .admin-session .avatar {
+      grid-area: avatar;
+    }
+
+    & .admin-session .name {
+      display: none;
+    }
+
+    & .admin-title {
+      grid-area: title;
+      align-self: center;
+      padding: 0;
+    }
+
+    & .admin-session .button {
+      grid-area: out;
+    }
+
+    & .admin-nav ul {
+      grid-area: tabs;
+      flex-direction: row;
+      gap: 4px;
+    }
+
+    & .admin-nav li a {
+      padding: 0 12px;
+    }
+
+    & .admin-content:not([hidden]) {
+      flex: 1;
+      padding: 2rem 1.25rem 0;
+      border-left: 0;
+    }
   }
 
-  .markdown-stack > .preview {
-    overflow-x: auto;
+  /* 100% of the content plus its side padding: the window without a classic page scrollbar (100vw would include it). */
+  .post-preview {
+    width: calc(100% + 2.5rem);
+    margin-inline: -1.25rem;
+    border-inline: 0;
+    border-radius: 0;
   }
 }
 
