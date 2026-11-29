@@ -2118,11 +2118,6 @@ article :is(h2, h3, h4, h5, h6) .anchor:focus-visible {
   color: var(--muted);
 }
 
-.forum-empty .avatar,
-.forum-no-answers .avatar {
-  flex: 0 0 44px;
-}
-
 .forum-retry,
 .forum-new {
   min-height: 40px;
@@ -2172,10 +2167,6 @@ article :is(h2, h3, h4, h5, h6) .anchor:focus-visible {
 
 .forum-no-answers {
   padding: 12px 0 28px;
-}
-
-.forum-no-answers .avatar {
-  border-style: dashed;
 }
 
 .answers-more,
