@@ -76,14 +76,17 @@ function draw(s: FrameRender) {
   const parsed = document.createElement("template");
   parsed.innerHTML = s.html;
   parsed.content.querySelectorAll("meta[http-equiv]").forEach((m) => m.remove());
-  // Pasted images get their data: URL while still inert: once in the document, WebKit would fetch the /media URL,
-  // which 404s until a saved post uses the image.
   const managed = new Map<string, HTMLImageElement>();
   for (const meta of s.images) {
     const img = [...parsed.content.querySelectorAll("img")].find((i) => i.getAttribute("src") === `/media/${meta.id}/lg.webp`);
     if (!img) continue;
-    if (s.local[meta.id]) img.src = s.local[meta.id];
     managed.set(meta.id, img);
+  }
+  // Every copy of a pasted image (a repeat is not managed) gets its data: URL while still inert: once in the
+  // document, WebKit would fetch the /media URL, which 404s until a saved post uses the image.
+  for (const img of parsed.content.querySelectorAll("img")) {
+    const id = /^\/media\/([^/]+)\//.exec(img.getAttribute("src") ?? "")?.[1];
+    if (id && Object.hasOwn(s.local, id)) img.src = s.local[id];
   }
   article.replaceChildren(parsed.content);
 

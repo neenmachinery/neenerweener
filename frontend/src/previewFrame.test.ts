@@ -324,6 +324,29 @@ test("a pasted image goes into the frame with its data: url, never with its unat
   expect(document.querySelector("article img")!.getAttribute("src")).toBe(data);
 });
 
+test("every copy of a repeated pasted image goes into the frame with its data: url; only the first is managed", () => {
+  const observer = new MutationObserver(() => {});
+  observer.observe(document, { subtree: true, childList: true, attributes: true, attributeFilter: ["src"], attributeOldValue: true });
+  const data = "data:image/png;base64,iVBORw0KGgo=";
+  draw({
+    html: '<p><img src="/media/m4/lg.webp" alt="a"></p><p><img src="/media/m4/lg.webp" alt="b"></p><p>row: <img src="/media/m4/lg.webp" alt="c"> <img src="/media/m4/lg.webp" alt="d"> <img src="/media/m5/lg.webp" alt="e"></p>',
+    blocks: 3,
+    images: [{ id: "m4", block: 0, standalone: true, width: null }],
+    local: { m4: data },
+  });
+  const records = observer.takeRecords();
+  observer.disconnect();
+  expect(records.filter((r) => r.type === "attributes").map((r) => r.oldValue)).toEqual([]);
+  const imgs = [...document.querySelectorAll("article img")];
+  expect(imgs.map((i) => [i.getAttribute("alt"), i.getAttribute("src"), !!i.closest(".ween-image")])).toEqual([
+    ["a", data, true],
+    ["b", data, false],
+    ["c", data, false],
+    ["d", data, false],
+    ["e", "/media/m5/lg.webp", false],
+  ]);
+});
+
 test("a resize drag on an image with no width yet posts the dragged width; a drag back to the start posts nothing", async () => {
   const token = "t";
   document.body.innerHTML = `<script type="application/json" id="ween-frame-start">${JSON.stringify({ token, origin: location.origin })}</script><main><article></article></main>`;

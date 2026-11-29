@@ -74,6 +74,7 @@ export async function previewHtml(p: Preview, local: ReadonlyMap<string, string>
     });
     html = doc.body.innerHTML;
   }
-  const pasted = Object.fromEntries(p.images.flatMap((i) => (local.has(i.id) ? [[i.id, local.get(i.id)!]] : [])));
+  // Every pasted image in the post, managed or not: a repeated image is not in p.images.
+  const pasted = Object.fromEntries([...local].filter(([id]) => html.includes(`/media/${id}/`)));
   return { html, blocks: p.blocks, images: p.images, local: pasted };
 }
