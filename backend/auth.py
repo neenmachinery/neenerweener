@@ -45,8 +45,14 @@ from timeline import metadata, store_engine
 SESSION_HOURS = 12
 RATE_WINDOW_MINUTES = 15
 IP_FAILURE_LIMIT = 5
-ACCOUNT_FAILURE_LIMIT = 30
-GLOBAL_FAILURE_LIMIT = 300
+# No account-wide lock for requests with an IP: it let a few IPs lock Henry out. The global
+# ceiling only caps distributed guessing; argon2 verifies run at most LOGIN_VERIFY_CONCURRENCY
+# at once (app.py).
+GLOBAL_FAILURE_LIMIT = 1000
+# A request with no usable client IP has no per-IP bucket, so it keeps the stricter limits:
+# an account bucket counted only by such requests, and a lower cap on the shared global counter.
+NO_IP_ACCOUNT_FAILURE_LIMIT = 30
+NO_IP_GLOBAL_FAILURE_LIMIT = 300
 PRODUCTION_COOKIE = "__Host-ween_session"
 DEVELOPMENT_COOKIE = "ween_session_dev"
 CSRF_HEADER = "X-CSRF-Token"
@@ -189,10 +195,9 @@ class RateIdentity:
         )
 
     def buckets(self) -> tuple[tuple[str, bytes, int], ...]:
-        buckets = [("account", self.account, ACCOUNT_FAILURE_LIMIT), ("global", self.global_, GLOBAL_FAILURE_LIMIT)]
         if self.ip is not None:
-            buckets.insert(0, ("ip", self.ip, IP_FAILURE_LIMIT))
-        return tuple(buckets)
+            return (("ip", self.ip, IP_FAILURE_LIMIT), ("global", self.global_, GLOBAL_FAILURE_LIMIT))
+        return (("account", self.account, NO_IP_ACCOUNT_FAILURE_LIMIT), ("global", self.global_, NO_IP_GLOBAL_FAILURE_LIMIT))
 
 
 def _rate_bucket(secret: bytes, domain: bytes, value: bytes) -> bytes:
