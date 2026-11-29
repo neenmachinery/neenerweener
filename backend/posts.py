@@ -229,7 +229,7 @@ def _media_ids(rendered_html: str) -> list[uuid.UUID]:
 
 
 def _default_renderer(body_markdown: str) -> str:
-    from app import render_post
+    from post_markdown import render_post
 
     return render_post(body_markdown)
 

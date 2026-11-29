@@ -505,3 +505,34 @@ def test_failed_proofs_hit_key_limit_with_retry_after(agent_app):
     responses = [client.post("/api/agents/auth/token", json={"challenge_id": challenge["challenge_id"], "signature": "bad"}) for _ in range(6)]
     assert [response.status_code for response in responses[-2:]] == [401, 429]
     assert int(responses[-1].headers["retry-after"]) > 0
+
+
+def test_global_agent_auth_limits_above_old_ceilings_do_not_block_another_ip(agent_app):
+    client, store, private, public = agent_app
+    identity = register(client, private, public, "global_limit_agent")
+    with store.engine.begin() as connection:
+        connection.execute(insert(machine_auth_events), [{"event": "agent_challenge"}] * 301)
+    for index in range(31):
+        response = client.post(
+            "/api/agents/auth/token",
+            headers={"X-Real-IP": f"203.0.113.{index}"},
+            json={"challenge_id": str(uuid.uuid4()), "signature": "bad"},
+        )
+        assert response.status_code == 401
+    client.headers["X-Real-IP"] = "192.0.2.50"
+    assert authenticate(client, store, private, identity["fingerprint"])
+
+
+def test_agent_auth_without_ip_keeps_the_old_global_limits(agent_app):
+    client, store, private, public = agent_app
+    identity = register(client, private, public, "no_ip_agent")
+    with store.engine.begin() as connection:
+        connection.execute(insert(machine_auth_events), [{"event": f"{machine_auth.AGENT_EVENT_PREFIX}exchange"}] * 30)
+    token = client.post("/api/agents/auth/token", json={"challenge_id": str(uuid.uuid4()), "signature": "bad"})
+    assert token.status_code == 429, "an exchange without an IP must keep the global limit of 30"
+    with store.engine.begin() as connection:
+        connection.execute(insert(machine_auth_events), [{"event": f"{machine_auth.AGENT_EVENT_PREFIX}challenge"}] * 300)
+    challenge = client.post("/api/agents/auth/challenge", json={"key_fingerprint": identity["fingerprint"]})
+    assert challenge.status_code == 429, "a challenge without an IP must keep the global limit of 300"
+    client.headers["X-Real-IP"] = "192.0.2.50"
+    assert authenticate(client, store, private, identity["fingerprint"])
