@@ -40,7 +40,7 @@ from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.engine import Engine
 
 from client_identity import rate_limit_key
-from timeline import database_engine, metadata
+from timeline import metadata, store_engine
 
 NAMESPACE = "neenerweener.ca/cli-auth/v1"
 AGENT_EVENT_PREFIX = "agent_"
@@ -369,12 +369,7 @@ class MachineAuthStore:
     """Own challenge, token, and persistent throttle state behind three operations."""
 
     def __init__(self, database_url: str, engine: Engine | None = None):
-        self.engine = engine or database_engine(
-            database_url,
-            pool_pre_ping=True,
-            pool_timeout=1,
-            connect_args={"connect_timeout": 2, "options": "-c statement_timeout=2000"},
-        )
+        self.engine = engine or store_engine(database_url)
 
     def issue_challenge(
         self, fingerprint: str, client_ip: str | None, config: MachineAuthConfig
