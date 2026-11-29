@@ -328,8 +328,12 @@ test("replay steps forward by applying only the new events", async () => {
   const apply = vi.mocked(canvasLive.applyCanvasEvents);
   apply.mockClear();
   await act(async () => { document.querySelector<HTMLButtonElement>("button.canvas-pill-action")!.click(); await flush(); });
+  // The position text is sized for its widest value ("rev 4 / 4"), so the slider next to it keeps one width while playing.
+  const positionChars = () => document.querySelector<HTMLElement>(".canvas-position")!.style.getPropertyValue("--position-chars");
+  expect(positionChars()).toBe("9");
   for (let step = 0; step < 4; step += 1) await act(async () => { vi.advanceTimersByTime(40); await flush(); });
   expect(document.querySelector(".canvas-position")?.textContent).toContain("rev 4");
+  expect(positionChars()).toBe("9");
   expect(apply.mock.calls.map(([, applied]) => applied.length).filter(Boolean)).toEqual([1, 1, 1, 1]);
 });
 

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type Dispatch, type RefObject, type SetStateAction } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type Dispatch, type RefObject, type SetStateAction } from "react";
 import { applyCanvasEvents, type CanvasEvent, type CanvasSnapshot, useCanvasLive } from "./canvasLive";
 import { loadCanvasHistory, replayDelay, replayPositionToRevision, replayStep, useCanvasMode, useCanvasReplay } from "./canvasReplay";
 
@@ -140,6 +140,8 @@ export default function CanvasPage({ snapshot: initial, initialEvents = [], init
 
   const currentRevision = replay.active ? replay.revision : live.snapshot.revision;
   const markerStyle = canvasMarkerStyle(marker);
+  // Sized for the widest position text, so the slider keeps one width during playback.
+  const positionChars = `rev ${(replay.history.at(-1)?.revision ?? 0).toLocaleString()} / ${replay.history.length.toLocaleString()}`.length;
   const rows = useMemo(() => <ActivityRows events={live.events} palette={live.snapshot.palette} newest={newest} now={now} onHover={(event) => { if (!replay.active) setMarker(event); }} />, [live.events, live.snapshot.palette, newest, now, replay.active]);
   const toggleActivity = () => setActivity((value) => !value);
 
@@ -150,7 +152,7 @@ export default function CanvasPage({ snapshot: initial, initialEvents = [], init
       {!replay.active ? <><span className="canvas-live"><i /> live · rev {live.snapshot.revision.toLocaleString()}</span><span className="canvas-divider" /><button ref={replay.replayButton} className="canvas-pill-action" type="button" onClick={() => !empty && void replay.start()} aria-disabled={empty || undefined}><span className="play-icon" />replay</button><a className="canvas-pill-action" href={empty ? undefined : "/api/canvas.png"} download="neenerweener-canvas.png" aria-label="download png" aria-disabled={empty || undefined}><span className="download-icon" />png</a></> : <div className="canvas-transport" aria-busy={!replay.history.length}>
         <button ref={replay.playButton} type="button" className="canvas-play" onClick={replay.togglePlaying} aria-label={replay.playing ? "pause replay" : "play replay"}><span className={replay.playing ? "pause-icon" : "play-icon"} /></button>
         <input type="range" min="0" max={replay.history.length} value={replay.position} onPointerDown={replay.beginSeek} onPointerUp={replay.endSeek} onBlur={replay.endSeek} onKeyDown={replay.keySeek} onChange={(event) => replay.seek(Number(event.currentTarget.value))} aria-label="replay position" aria-valuetext={`rev ${currentRevision.toLocaleString()} of ${replay.history.length.toLocaleString()}`} />
-        <span className="canvas-position">rev {currentRevision.toLocaleString()} / {replay.history.length.toLocaleString()}</span>
+        <span className="canvas-position" style={{ "--position-chars": positionChars } as CSSProperties}>rev {currentRevision.toLocaleString()} / {replay.history.length.toLocaleString()}</span>
         <button type="button" className="canvas-speed" onClick={replay.cycleSpeed} aria-label={`replay speed, ${replay.speed}×`}>{replay.speed}×</button><span className="canvas-divider" /><button type="button" className="canvas-stop" onClick={() => void replay.stop()}><span />stop replay</button>
       </div>}
       <span className="canvas-divider" /><button ref={toggle} className="canvas-pill-action" type="button" onClick={toggleActivity} aria-expanded={activity} aria-controls="canvas-activity" aria-label={activity ? "hide activity" : "show activity"}><span className="activity-icon" /> <span className="activity-label">activity</span></button>
