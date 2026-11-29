@@ -94,7 +94,8 @@ const LAYOUTS: Layout[] = [
   // U2: a banner shorter than the bar, images 15 px above and below.
   { name: "U2 thin banner", images: () => [[0, 100, 300, 200], [0, 315, 340, 20], [0, 350, 300, 200]], active: 1, expect: "above", unsatisfiable: true },
 ];
-const INPUTS = ["hover", "focus", "touch"] as const;
+// load: where the hidden bar rests once its image has a size (it still counts in the frame's scroll width).
+const INPUTS = ["hover", "focus", "touch", "load"] as const;
 const ROWS = LAYOUTS.flatMap((layout) =>
   ([1440, 390] as const).filter((at) => (layout.at ?? at) === at).flatMap((at) => INPUTS.map((input) => ({ ...layout, at, input }))),
 );
@@ -122,6 +123,10 @@ test.each(ROWS)("tools bar: $name at $at, $input", ({ images, at, active, expect
   img.setPointerCapture = () => {};
   if (input === "hover") box.dispatchEvent(new Event("pointerenter"));
   if (input === "focus") box.focus();
+  if (input === "load") {
+    Object.defineProperties(img, { complete: { value: true }, naturalWidth: { value: rects[active].width } });
+    img.dispatchEvent(new Event("load"));
+  }
   if (input === "touch") {
     // A tap focuses the image; the move drag it starts ends with the tap.
     img.dispatchEvent(new PointerEvent("pointerdown", { button: 0, pointerType: "touch" }));
@@ -215,3 +220,7 @@ test("a resize drag on an image with no width yet posts the dragged width; a dra
     posted.mockRestore();
   }
 });
+
+// X1 (D14 fixes it first): on touch, the tap that shows an image's bar inside the image must not also press the
+// button that appears under the finger; a second, deliberate tap on a button does. Fill in with D14's mechanism.
+test.todo("tools bar: the touch tap that reveals an inside bar presses no button; a second tap on a button does");

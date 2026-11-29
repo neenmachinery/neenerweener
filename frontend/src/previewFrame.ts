@@ -189,6 +189,8 @@ function draw(s: FrameRender) {
     };
     box.addEventListener("pointerenter", place);
     box.addEventListener("focusin", place);
+    // Placed once it has a size too: a hidden bar still widens the frame's scroll area (a sideways pan) if it hangs past the frame.
+    loaded(place);
 
     // Resize: the corner handle follows the pointer; one width is sent on release.
     handle.addEventListener("pointerdown", (e) => {
