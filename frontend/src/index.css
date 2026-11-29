@@ -1142,10 +1142,13 @@ form.admin-section {
   font-size: 0.9rem;
 }
 
+/* The frame is as wide as the published page's main: 52rem (its max-width), or the window when narrower, so its
+   article has the published column width. 1rem more (main stays 52rem, centred) leaves room for a classic scrollbar
+   in the frame; the 2px are the border. Under 760px it spans the window without side borders. */
 .post-preview {
   display: block;
   box-sizing: border-box;
-  width: 100%;
+  width: calc(min(53rem, 100vw) + 2px);
   /* Near the window's height, so a large image's tools and its resize corner fit in view together. */
   height: max(28rem, calc(100vh - 8rem));
   border: 1px solid color-mix(in srgb, var(--fg) 14%, transparent);
@@ -1175,6 +1178,25 @@ form.admin-section {
 @media (max-width: 760px) {
   .post-fields {
     grid-template-columns: minmax(0, 1fr);
+  }
+
+  .post-preview {
+    width: 100vw;
+    margin-inline: calc(50% - 50vw);
+    border-inline: 0;
+    border-radius: 0;
+  }
+}
+
+/* The post editor's shell is wide enough for the preview frame (the rail, the content's padding and border, the
+   frame); in a narrower window the preview scrolls sideways inside its pane, not the page. */
+@media (min-width: 761px) {
+  main.admin-shell:has(> .admin-content > .admin-page:not([hidden]) .post-editor) {
+    max-width: calc(2.5rem + 179px + 40px + 53rem + 2px);
+  }
+
+  .markdown-stack > .preview {
+    overflow-x: auto;
   }
 }
 

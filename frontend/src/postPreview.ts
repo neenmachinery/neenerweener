@@ -14,9 +14,10 @@ const random = () => [...crypto.getRandomValues(new Uint8Array(16))].map((b) => 
 // outside the image box (above it, or below it with .ween-below), so it covers no other image and moves no layout;
 // when both would cover another image it sits inside the top of its own image (.ween-inside). Its
 // padding bridges the gap, so the pointer can reach it without leaving the box's :hover. Its solid background keeps
-// the text it may sit over from showing between the buttons.
+// the text it may sit over from showing between the buttons. The box keeps the baseline alignment of an inline
+// img (an inline-block whose only child is a block sits on its bottom edge), so rows line up as on the published page.
 const CONTROLLER_CSS = `
-.ween-image{position:relative;display:inline-block;max-width:100%;vertical-align:top;touch-action:none;border-radius:6px}
+.ween-image{position:relative;display:inline-block;max-width:100%;touch-action:none;border-radius:6px}
 .ween-image img{display:block;cursor:grab;margin:0}
 .ween-image.ween-dragging img{cursor:grabbing;opacity:.6}
 .ween-image:focus-visible{outline:2px solid var(--accent,Highlight);outline-offset:2px}
