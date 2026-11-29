@@ -3,6 +3,7 @@ import re
 import pytest
 
 import app
+import file_posts
 import post_images
 
 # Synthetic, non-shipping fixtures: placeholder words only.
@@ -78,7 +79,7 @@ def assert_outside_unchanged(before: str, after: str, token: str) -> None:
 def corpus():
     paths = sorted(app.POSTS_DIR.glob("*.md"))
     assert paths, "no tracked posts found"
-    return [pytest.param(app.load(path)["body"], id=path.name) for path in paths]
+    return [pytest.param(file_posts.load(path)["body"], id=path.name) for path in paths]
 
 
 @pytest.mark.parametrize("body", corpus())

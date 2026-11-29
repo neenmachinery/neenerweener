@@ -9,6 +9,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy import delete, text
 
 import app
+import post_markdown
 from annotations import Annotation, AnnotationStore, Selector, _blocks, _markdown, post_annotations, render_with_annotations, resolve, validate_note, validate_selector
 
 
@@ -538,8 +539,8 @@ def test_unresolved_annotations_render_like_a_plain_post(body, monkeypatch):
 
 def test_annotated_post_parses_the_body_at_most_twice(monkeypatch):
     calls = []
-    parse = app.MarkdownIt.parse
-    monkeypatch.setattr(app.MarkdownIt, "parse", lambda self, *args, **kwargs: calls.append(1) or parse(self, *args, **kwargs))
+    parse = post_markdown.MarkdownIt.parse
+    monkeypatch.setattr(post_markdown.MarkdownIt, "parse", lambda self, *args, **kwargs: calls.append(1) or parse(self, *args, **kwargs))
     monkeypatch.setattr(app, "annotation_store", _FakeStore())
     app.annotation_store.rows = [row(1, "text")]
     monkeypatch.setattr(app, "post_catalog", _Catalog("text"))
