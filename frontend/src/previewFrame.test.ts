@@ -157,6 +157,36 @@ test.each(ROWS)("tools bar: $name at $at, $input", ({ images, at, active, expect
   expect([side, ...(end ? ["end"] : [])].join(" ")).toBe(expected);
 });
 
+test("the tap that shows the tools bar presses none of its buttons; a later tap on a button does", () => {
+  // The middle of three stacked images: its bar sits inside the top of the image, under the finger that taps it.
+  const [, middle] = stacked(100);
+  const img = middle.querySelector("img")!;
+  img.setPointerCapture = () => {};
+  const earlier = middle.querySelector<HTMLButtonElement>('[data-control="earlier"]')!;
+  const posted = vi.spyOn(parent, "postMessage").mockImplementation(() => {});
+  // A tap: the press lands on the image (the hidden bar takes no pointer), then the browser sends its click to
+  // whatever is under the finger by then, the bar that the press just showed.
+  const tap = (pressed: Element, clicked: Element) => {
+    pressed.dispatchEvent(new MouseEvent("pointerenter"));
+    pressed.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true, button: 0 }));
+    pressed.dispatchEvent(new MouseEvent("pointerup", { bubbles: true, button: 0 }));
+    clicked.dispatchEvent(new MouseEvent("click", { bubbles: true, detail: 1 }));
+  };
+  try {
+    tap(img, earlier);
+    expect(side(middle)).toBe("ween-inside");
+    expect(posted).not.toHaveBeenCalled();
+    tap(earlier, earlier);
+    expect(posted.mock.calls.map(([m]) => m)).toEqual([{ id: "m1", move_to: 0, control: "earlier", token, seq: 1 }]);
+    // Enter or Space on a focused button: a click with no press, which acts.
+    posted.mockClear();
+    earlier.dispatchEvent(new MouseEvent("click", { bubbles: true, detail: 0 }));
+    expect(posted).toHaveBeenCalledTimes(1);
+  } finally {
+    posted.mockRestore();
+  }
+});
+
 test("the tools bar has a solid background, so text under it does not show between the buttons", async () => {
   const { doc } = await previewShell();
   const rule = /\.ween-tools\{[^}]*\}/.exec(doc)![0];

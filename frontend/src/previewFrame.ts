@@ -37,9 +37,12 @@ const MIN_WIDTH = 16;
 let channel: FrameStart;
 // Escape cancels whatever drag or resize is running; a new rendering cancels it too.
 let cancel: (() => void) | null = null;
+// Where the last press began; a tools button takes a pointer click only if it began on that button.
+let pressed: EventTarget | null = null;
 
 function start(s: FrameStart) {
   channel = s;
+  addEventListener("pointerdown", (e) => (pressed = e.target), true);
   addEventListener("keydown", (e) => {
     if (e.key === "Escape" && cancel) {
       e.preventDefault();
@@ -134,7 +137,10 @@ function draw(s: FrameRender) {
       button.textContent = label;
       button.dataset.control = control;
       button.disabled = (control === "earlier" && !canLand(earlier)) || (control === "later" && !canLand(later));
-      button.addEventListener("click", () => {
+      button.addEventListener("click", (e) => {
+        // On a touch screen the tap that shows the bar gets its click on the bar it just drew (inside the image,
+        // under the finger), so a pointer click whose press began elsewhere is not this button's. Keys: detail 0.
+        if (e.detail && !(pressed instanceof Node && button.contains(pressed))) return;
         if (control === "earlier" || control === "later") post({ id: meta.id, move_to: control === "earlier" ? earlier : later, control });
         else loaded(() => resize(shown() + (control === "larger" ? step() : -step()), control));
       });

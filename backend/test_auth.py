@@ -27,7 +27,7 @@ from auth import (
     main,
 )
 from fastapi.testclient import TestClient
-from sqlalchemy import delete, event, inspect, select, text, update
+from sqlalchemy import delete, event, insert, inspect, select, text, update
 from sqlalchemy.exc import IntegrityError
 from posts import (
     PostStore,
@@ -37,7 +37,7 @@ from posts import (
     web_post_tags,
     web_posts,
 )
-from timeline import TimelineStore, timeline_entries
+from timeline import TimelineStore, media_assets, timeline_entries
 
 
 @pytest.fixture(scope="session")
@@ -658,6 +658,12 @@ def test_admin_post_rejects_outside_input(configured_posts, make_client, body):
             {"body_markdown": "![](/media/00000000-0000-4000-8000-000000000000/lg.webp)"},
             None,
         ),
+        (
+            "image id must be lowercase",
+            {"body_markdown": "![](/media/AAAAAAAA-0000-4000-8000-000000000000/lg.webp)"},
+            None,
+        ),
+        ("image is used elsewhere", {}, "owned image"),
     ],
 )
 def test_admin_post_returns_editor_validation_details(configured_posts, make_client, detail, changes, setup):
@@ -666,6 +672,12 @@ def test_admin_post_returns_editor_validation_details(configured_posts, make_cli
         store.reserved_slugs = lambda: {"fixture"}
     elif setup == "duplicate":
         store.create(title="fixture", slug="fixture")
+    elif setup == "owned image":
+        asset_id = uuid.uuid4()
+        with store.engine.begin() as connection:
+            connection.execute(insert(media_assets).values(id=asset_id, width=1, height=1, byte_size=1, sha256=b"x"))
+        changes = {"body_markdown": f"![](/media/{asset_id}/lg.webp)"}
+        store.create(title="fixture", slug="owner", **changes)
 
     client, csrf = authenticated_client(password, make_client)
     body = {"title": "fixture", "slug": "fixture", **changes}
