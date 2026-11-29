@@ -569,11 +569,15 @@ async def _bounded_body(request: Request, limit: int) -> bytes:
     return bytes(chunks)
 
 
+def _require_json(request: Request) -> None:
+    if request.headers.get("Content-Type", "").split(";", 1)[0].strip().lower() != "application/json":
+        raise HTTPException(415, "application/json required")
+
+
 async def _bounded_json(
     request: Request, model, *, invalid_status: int = 422, invalid_detail: str = "invalid request", limit: int = MAX_REQUEST_BYTES
 ):
-    if request.headers.get("Content-Type", "").split(";", 1)[0].strip().lower() != "application/json":
-        raise HTTPException(415, "application/json required")
+    _require_json(request)
     body = await _bounded_body(request, limit)
     try:
         return model.model_validate_json(body)
@@ -996,12 +1000,34 @@ LOGIN_VERIFY_WAIT_SECONDS = 2.0
 _LOGIN_VERIFY_SLOTS = threading.BoundedSemaphore(LOGIN_VERIFY_CONCURRENCY)
 
 
-@app.post("/api/admin/login", status_code=204)
-def admin_login(payload: LoginRequest, request: Request, response: Response):
+MAX_LOGIN_JSON_BYTES = 4096
+
+
+def _login_config(request: Request) -> AdminConfig:
     config = _admin_config()
     if not config.origin_valid:
         raise HTTPException(401, "invalid credentials")
     _check_origin(request, config)
+    return config
+
+
+async def _login_body(request: Request) -> LoginRequest:
+    _require_json(request)
+    body = await _bounded_body(request, MAX_LOGIN_JSON_BYTES)
+    try:
+        # json.loads keeps a lone surrogate (as FastAPI did), so it fails later like a wrong password, not as a 422.
+        return LoginRequest.model_validate(json.loads(body))
+    except ValueError as exc:  # bad JSON, bad UTF-8, or a ValidationError
+        raise HTTPException(422, "invalid request") from exc
+
+
+@app.post("/api/admin/login", status_code=204)
+def admin_login(
+    request: Request,
+    response: Response,
+    config: AdminConfig = Depends(_login_config),
+    payload: LoginRequest = Depends(_login_body),  # after the origin check: no body is read before it
+):
     if not config.valid:
         raise HTTPException(401, "invalid credentials")
     if auth_store is None:
@@ -1161,9 +1187,14 @@ async def upload_profile_avatar(
     return {"id": str(asset_id)}
 
 
+async def _profile_body(request: Request) -> ProfileMutation:
+    return await _bounded_json(request, ProfileMutation)
+
+
 @app.patch("/api/admin/profile")
 def update_profile(
-    payload: ProfileMutation, _access: Access = Depends(require_browser_mutation)
+    _access: Access = Depends(require_browser_mutation),
+    payload: ProfileMutation = Depends(_profile_body),  # after access: no body is read before auth
 ):
     try:
         avatar = payload.avatar_id if "avatar_id" in payload.model_fields_set else ...
@@ -1209,11 +1240,15 @@ def get_admin_timeline(
     return _admin_entry(entry)
 
 
+async def _timeline_mutation_body(request: Request) -> TimelineMutation:
+    return await _bounded_json(request, TimelineMutation, limit=MAX_TIMELINE_JSON_BYTES)
+
+
 @app.patch("/api/admin/timeline/{entry_id}")
 def update_admin_timeline(
     entry_id: int,
-    payload: TimelineMutation,
     _access: Access = Depends(require_browser_mutation),
+    payload: TimelineMutation = Depends(_timeline_mutation_body),  # after access: no body is read before auth
 ):
     if entry_id <= 0:
         raise HTTPException(422, "invalid timeline id")
