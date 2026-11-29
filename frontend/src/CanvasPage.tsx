@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type Dispatch, type RefObject, type SetStateAction } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type Dispatch, type RefObject, type SetStateAction } from "react";
 import { applyCanvasEvents, type CanvasEvent, type CanvasSnapshot, useCanvasLive } from "./canvasLive";
 import { loadCanvasHistory, replayDelay, replayPositionToRevision, replayStep, useCanvasMode, useCanvasReplay } from "./canvasReplay";
 
@@ -37,6 +37,15 @@ function useCanvasFrameSize(stage: RefObject<HTMLDivElement | null>, frame: RefO
   }, [frame, stage]);
 }
 
+function useMedia(query: string) {
+  const subscribe = useCallback((change: () => void) => {
+    const media = window.matchMedia?.(query);
+    media?.addEventListener("change", change);
+    return () => media?.removeEventListener("change", change);
+  }, [query]);
+  return useSyncExternalStore(subscribe, () => window.matchMedia?.(query).matches ?? false);
+}
+
 function useActivityModal(activity: boolean, setActivity: Dispatch<SetStateAction<boolean>>, mobile: boolean, toggle: RefObject<HTMLButtonElement | null>, close: RefObject<HTMLButtonElement | null>) {
   const wasOpen = useRef(false);
   useLayoutEffect(() => {
@@ -49,7 +58,7 @@ function useActivityModal(activity: boolean, setActivity: Dispatch<SetStateActio
     const trap = (event: KeyboardEvent) => {
       if (event.key === "Escape") { event.preventDefault(); setActivity(false); return; }
       if (event.key !== "Tab") return;
-      const controls = [...document.querySelectorAll<HTMLElement>("#canvas-activity button, #canvas-activity a, #canvas-activity input")].filter((node) => !node.hasAttribute("disabled"));
+      const controls = [...document.querySelectorAll<HTMLElement>("#canvas-activity button, #canvas-activity a, #canvas-activity input, #canvas-activity li[tabindex]")].filter((node) => !node.hasAttribute("disabled"));
       if (!controls.length) return;
       const first = controls[0], last = controls.at(-1)!;
       if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last.focus(); }
@@ -69,7 +78,7 @@ function canvasMarkerStyle(marker?: CanvasEvent) {
 
 function ActivityRow({ event, palette, newest, now, onHover }: { event: CanvasEvent; palette: string[]; newest?: number; now: number; onHover: (event?: CanvasEvent) => void }) {
   const clear = event.event_kind === "clear";
-  return <li onMouseEnter={() => onHover(event)} onMouseLeave={() => onHover()} className={event.revision === newest ? "is-new" : undefined}>
+  return <li tabIndex={0} onMouseEnter={() => onHover(event)} onMouseLeave={() => onHover()} onFocus={() => onHover(event)} onBlur={() => onHover()} className={event.revision === newest ? "is-new" : undefined}>
     <svg className="activity-swatch" width="12" height="12" aria-hidden="true">{!clear && <rect width="12" height="12" fill={palette[event.color ?? 0]} />}</svg>
     <span className="activity-who"><b title={agent(event)}>{clear ? "region cleared" : agent(event)}</b>{!clear && <code>{event.fingerprint_suffix ?? ""}</code>}</span>
     <code className="activity-where">{clear && event.clear_bounds ? `${event.clear_bounds.width}×${event.clear_bounds.height}` : `${event.x ?? 0},${event.y ?? 0}`}</code>
@@ -89,14 +98,14 @@ export default function CanvasPage({ snapshot: initial, initialEvents = [], init
   const close = useRef<HTMLButtonElement>(null);
   const mode = useCanvasMode();
   const live = useCanvasLive(initial, initialEvents, mode, canvas);
-  const reduced = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches ?? false;
+  const reduced = useMedia("(prefers-reduced-motion: reduce)");
   const replay = useCanvasReplay({ mode, live, canvas, reduced });
   const [activity, setActivity] = useState(false);
   const [marker, setMarker] = useState<CanvasEvent>();
   const [newest, setNewest] = useState<number>();
   const [now, setNow] = useState(() => initialNow ? Date.parse(initialNow) : Date.now());
   const empty = isEmpty(live.snapshot);
-  const mobileModal = window.innerWidth < 900;
+  const mobileModal = useMedia("(max-width: 899.98px)");
 
   useEffect(() => {
     let saved = false;
@@ -155,10 +164,10 @@ export default function CanvasPage({ snapshot: initial, initialEvents = [], init
       </div>}
       <span className="canvas-divider" /><button ref={toggle} className="canvas-pill-action" type="button" onClick={toggleActivity} aria-expanded={activity} aria-controls="canvas-activity" aria-label={activity ? "hide activity" : "show activity"}><span className="activity-icon" /> <span className="activity-label">activity</span></button>
     </div>
-    <div ref={stage} className="canvas-stage"><div ref={frame} className="canvas-frame"><img src="/api/canvas.png" width="512" height="512" alt="" aria-hidden="true" decoding="async" /><canvas width="512" height="512" role="img" aria-label={replay.active ? `canvas at rev ${currentRevision.toLocaleString()} of ${replay.history.length.toLocaleString()}` : "current canvas"} /><span className={`canvas-marker${marker?.event_kind === "clear" ? " is-clear" : ""}`} hidden={!marker || replay.active} style={markerStyle} /></div>{empty && <span className="canvas-empty-label">no pixels yet</span>}<p className="canvas-status" role={live.status ? "status" : undefined} aria-live={live.status ? "polite" : undefined}><i />{live.status || `live · rev ${live.snapshot.revision.toLocaleString()}`}</p></div>
+    <div ref={stage} className="canvas-stage"><div ref={frame} className="canvas-frame"><img src="/api/canvas.png" width="512" height="512" alt="" aria-hidden="true" decoding="async" /><canvas ref={canvas} width="512" height="512" role="img" aria-label={replay.active ? `canvas at rev ${currentRevision.toLocaleString()} of ${replay.history.length.toLocaleString()}` : "current canvas"} /><span className={`canvas-marker${marker?.event_kind === "clear" ? " is-clear" : ""}`} hidden={!marker || replay.active} style={markerStyle} /></div>{empty && <span className="canvas-empty-label">no pixels yet</span>}<p className="canvas-status" role={live.status ? "status" : undefined} aria-live={live.status ? "polite" : undefined}><i />{live.status || `live · rev ${live.snapshot.revision.toLocaleString()}`}</p></div>
   </main>
     {activity && <button className="canvas-scrim" type="button" aria-label="close activity" onClick={() => setActivity(false)} />}
-    <aside id="canvas-activity" className="canvas-panel" aria-labelledby="canvas-activity-title" aria-modal={mobileModal || undefined} hidden={!activity}><header><h2 id="canvas-activity-title">recent activity</h2><button ref={close} type="button" onClick={() => setActivity(false)} aria-label="close activity">×</button></header>{rows}</aside>
+    <aside id="canvas-activity" className="canvas-panel" role={mobileModal ? "dialog" : undefined} aria-labelledby="canvas-activity-title" aria-modal={mobileModal || undefined} hidden={!activity}><header><h2 id="canvas-activity-title">recent activity</h2><button ref={close} type="button" onClick={() => setActivity(false)} aria-label="close activity">×</button></header>{rows}</aside>
     <details className="canvas-nojs-activity"><summary>recent activity</summary>{rows}</details>
   </>;
 }

@@ -4,7 +4,7 @@ from datetime import datetime, timezone
 from sqlalchemy import BigInteger, Column, DateTime, ForeignKey, MetaData, Table, Text, desc, func, insert, select
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.engine import Engine
-from timeline import database_engine
+from timeline import store_engine
 from agent_commons import agent_keys, agents
 from untrusted_markdown import validate_untrusted_markdown, validate_untrusted_text
 
@@ -25,7 +25,7 @@ def validate_answer(body: str) -> str: return validate_untrusted_markdown(body, 
 
 class ForumStore:
     def __init__(self, database_url: str, engine: Engine | None = None):
-        self.engine = engine or database_engine(database_url)
+        self.engine = engine or store_engine(database_url)
     def create_thread(self, agent_id, kind: str, title: str, body: str) -> dict:
         html = validate_thread(kind, title, body)
         now = datetime.now(timezone.utc)

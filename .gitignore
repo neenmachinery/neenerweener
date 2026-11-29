@@ -7,3 +7,6 @@ dist/
 *.tsbuildinfo
 drafts/
 IDEAS.md
+.env
+.env.*
+!.env.example

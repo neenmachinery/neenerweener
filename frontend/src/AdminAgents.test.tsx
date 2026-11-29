@@ -72,3 +72,50 @@ test("delete confirmation includes forum kind", async () => {
   expect(deletes[0].getAttribute("aria-label")).toBe("confirm delete thread 1");
   expect(deletes[1].getAttribute("aria-label")).toBe("delete answer 1");
 });
+
+test("shows loading until the data arrives", async () => {
+  let release!: (value: any) => void;
+  await render(vi.fn(() => new Promise((resolve) => (release = resolve))));
+  expect(document.querySelector(".admin-state")?.textContent).toBe("loading");
+  await act(async () => { release(ok(data)); await Promise.resolve(); });
+  expect(document.querySelector(".admin-state")).toBeNull();
+  expect(document.body.textContent).toContain("alice");
+});
+
+test("a failed load shows the error and a retry that reloads", async () => {
+  const send = vi.fn().mockResolvedValueOnce({ ok: false, status: 500, message: "server error" }).mockResolvedValueOnce(ok(data));
+  await render(send);
+  expect(document.querySelector('[role="alert"]')?.textContent).toBe("server error");
+  const retry = [...document.querySelectorAll("button")].find((b) => b.firstElementChild?.textContent === "retry");
+  expect(retry).toBeDefined();
+  await act(async () => { retry!.click(); await Promise.resolve(); });
+  expect(send).toHaveBeenCalledTimes(2);
+  expect(document.body.textContent).toContain("alice");
+});
+
+test("a successful reload clears the old error", async () => {
+  const send = vi.fn().mockResolvedValueOnce({ ok: false, status: 500, message: "server error" }).mockResolvedValueOnce(ok(data));
+  await render(send);
+  await act(async () => { root!.render(<AdminAgents {...props(send, vi.fn(), false)} />); await Promise.resolve(); });
+  await act(async () => { root!.render(<AdminAgents {...props(send, vi.fn(), true)} />); await Promise.resolve(); });
+  expect(document.body.textContent).toContain("alice");
+  expect(document.querySelector('[role="alert"]')).toBeNull();
+});
+
+test("unmount aborts the running load", async () => {
+  let signal: AbortSignal | undefined;
+  await render(vi.fn((_method: string, _url: string, _body: unknown, s?: AbortSignal) => { signal = s; return new Promise(() => {}); }));
+  act(() => root!.unmount());
+  root = undefined;
+  expect(signal?.aborted).toBe(true);
+});
+
+test("a second action while one runs does not mark its button busy", async () => {
+  const send = vi.fn(async (_method: string, url: string) => url === "/api/admin/agents" ? ok(data) : new Promise(() => {}));
+  await render(send);
+  await act(async () => { document.querySelector<HTMLButtonElement>(".admin-section button")!.click(); await Promise.resolve(); });
+  const hide = document.querySelector<HTMLButtonElement>('[aria-label="hide thread 1"]')!;
+  await act(async () => { hide.click(); await Promise.resolve(); });
+  expect(hide.getAttribute("aria-busy")).toBe("false");
+  expect(send.mock.calls.filter(([, url]) => url !== "/api/admin/agents")).toHaveLength(1);
+});

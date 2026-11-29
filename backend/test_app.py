@@ -76,11 +76,8 @@ def test_admin_spa_is_noindex_and_public_pages_do_not_link_to_it(tmp_path, monke
         assert missing.headers["X-Content-Type-Options"] == "nosniff"
         assert missing.headers["Referrer-Policy"] == "strict-origin-when-cross-origin"
         assert missing.headers["X-Frame-Options"] == "DENY"
-        assert missing.headers["Content-Security-Policy-Report-Only"] == (
-            "default-src 'self'; script-src 'self' 'sha256-qOhFsq0QMV2REqNwk5hGH5bZE9SkX6gt6yeyKdYPv+U='; "
-            "img-src 'self' blob:; connect-src 'self'; object-src 'none'; "
-            "base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
-        )
+        assert missing.headers["Content-Security-Policy"].startswith("default-src 'self'; script-src 'self' 'sha256-")
+        assert "Content-Security-Policy-Report-Only" not in missing.headers
         assert client.head("/admin").headers["X-Robots-Tag"] == "noindex"
         for path in ("/", "/timeline"):
             public = client.get(path)
@@ -468,6 +465,67 @@ def test_code_containment(code_dir):
         r = c.get(path)
         assert r.status_code == 404, path
         assert "outside secret" not in r.text, path
+
+
+def _counting(monkeypatch, owner, name):
+    calls = []
+    original = getattr(owner, name)
+    monkeypatch.setattr(owner, name, lambda *args, **kwargs: calls.append(args) or original(*args, **kwargs))
+    return calls
+
+
+def test_file_posts_parsed_and_rendered_once_until_the_file_changes(tmp_path, monkeypatch):
+    posts = tmp_path / "posts"
+    posts.mkdir()
+    post = posts / "memo.md"
+    post.write_text("---\ntitle: First\ndate: 2026-01-01\n---\nmemo body one")
+    monkeypatch.setattr(app, "POSTS_DIR", posts)
+    parses = _counting(monkeypatch, app, "split_frontmatter")
+    renders = _counting(monkeypatch, app.md, "render")
+    c = TestClient(app.app)
+    for _ in range(3):
+        assert c.get("/api/posts/memo").json()["title"] == "First"
+        assert c.get("/api/posts").json()[0]["title"] == "First"
+    assert len(parses) == 1, f"parsed {len(parses)} times for 6 requests"
+    assert len(renders) == 1, f"rendered {len(renders)} times for 3 requests"
+
+    post.write_text("---\ntitle: Second\ndate: 2026-01-01\n---\nmemo body two")
+    assert c.get("/api/posts/memo").json()["title"] == "Second"
+    assert "memo body two" in c.get("/api/posts/memo").json()["html"]
+
+
+def test_code_project_scanned_once_per_snapshot(code_dir, monkeypatch, tmp_path):
+    dist = tmp_path / "dist"
+    dist.mkdir()
+    (dist / "index.html").write_text(INDEX)
+    monkeypatch.setattr(app, "FRONTEND_DIST", dist)
+    scans = _counting(monkeypatch, app, "project_files")
+    readmes = _counting(monkeypatch, app, "readme_html")
+    c = TestClient(app.app)
+    for _ in range(2):
+        assert c.get("/code/demo").status_code == 200
+        assert c.get("/code/demo/main.py").status_code == 200
+        assert c.get("/api/code/demo").status_code == 200
+    assert (len(scans), len(readmes)) == (1, 1), f"{len(scans)} scans, {len(readmes)} readme renders for 6 requests"
+
+    # make code-sync swaps in a new directory: the new snapshot is served.
+    project = code_dir / "demo"
+    project.rename(code_dir / "old")
+    project.mkdir()
+    (project / "new.py").write_text("x = 1\n")
+    assert c.get("/api/code/demo").json()["files"] == ["new.py"]
+
+
+def test_code_page_preloads_the_project(code_dir, monkeypatch, tmp_path):
+    dist = tmp_path / "dist"
+    dist.mkdir()
+    (dist / "index.html").write_text(INDEX)
+    monkeypatch.setattr(app, "FRONTEND_DIST", dist)
+    c = TestClient(app.app)
+    for url in ("/code/demo", "/code/demo/main.py"):
+        page = c.get(url).text
+        preload = json.loads(re.search(r'<script id="preload" type="application/json">(.*?)</script>', page)[1])
+        assert preload.get("/api/code/demo") == c.get("/api/code/demo").json(), url
 
 
 def run_sync(tmp_path, repo, *args):
@@ -928,3 +986,28 @@ def test_ssr_route_heading_table(tmp_path, monkeypatch, url, expected_h1s):
     monkeypatch.setattr(app, "timeline_store", Store())
     page = TestClient(app.app).get(url).text
     assert len(h1s(page)) == expected_h1s
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "/x%00y",
+        "/" + "a" * 5000,
+        "/code/demo/a%00b",
+        "/code/demo/" + "a" * 5000,
+        "/api/code/demo/file/a%00",
+        "/api/code/demo/file/" + "a" * 5000,
+        "/code-raw/demo/a%00",
+        "/code-raw/demo/" + "a" * 5000,
+        "/images/a%00b",
+        "/images/" + "a" * 5000,
+    ],
+    ids=lambda url: url[:30],
+)
+def test_malformed_paths_are_404(url, code_dir, tmp_path, monkeypatch):
+    dist = tmp_path / "dist"
+    dist.mkdir()
+    (dist / "index.html").write_text('<html><head><title>t</title></head><body><div id="root"></div></body></html>')
+    monkeypatch.setattr(app, "FRONTEND_DIST", dist)
+    response = TestClient(app.app, raise_server_exceptions=False).get(url)
+    assert response.status_code == 404
