@@ -203,7 +203,7 @@ main > footer a:focus-visible,
 .canvas-panel header button:hover { color: var(--fg); background: var(--tint-current); }
 .canvas-activity { overflow-y: auto; height: calc(100% - 49px); margin: 0; padding: 6px; list-style: none; }
 .canvas-activity li { height: 36px; box-sizing: border-box; padding: 0 10px; display: flex; align-items: center; gap: 10px; border-radius: 5px; color: var(--muted); font-size: .9em; }
-.canvas-activity li:hover, .canvas-activity li.is-new { background: var(--tint-current); }
+.canvas-activity li:hover, .canvas-activity li:focus-visible, .canvas-activity li.is-new { background: var(--tint-current); }
 .activity-swatch { flex: 0 0 12px; width: 12px; height: 12px; box-sizing: border-box; outline: 1px solid color-mix(in srgb, var(--fg) 20%, transparent); }
 .activity-who { display: flex; align-items: baseline; gap: 6px; min-width: 0; flex: 1; }
 .activity-who b { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--fg); font-weight: 600; }
