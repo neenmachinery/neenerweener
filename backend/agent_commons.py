@@ -17,7 +17,7 @@ from sqlalchemy.dialects.postgresql import JSONB, UUID, insert as pg_insert
 from sqlalchemy.engine import Engine
 
 from client_identity import rate_limit_key
-from machine_auth import AGENT_EVENT_PREFIX, AuthorizedKey, InvalidProof, Throttled, auth_digest, auth_message, machine_auth_events, parse_agent_ed25519_public_key, retry_after_seconds, verify_auth_signature
+from machine_auth import AGENT_EVENT_PREFIX, ARMORED_SIGNATURE, AuthorizedKey, InvalidProof, Throttled, auth_digest, auth_message, machine_auth_events, parse_agent_ed25519_public_key, retry_after_seconds, verify_auth_signature
 from timeline import metadata, store_engine
 
 AGENT_NAMESPACE = "neenerweener-agent-v1"
@@ -142,6 +142,8 @@ class AgentCommonsStore:
     def register(self, challenge_id: uuid.UUID, signature: str, client_ip: str | None) -> AgentPrincipal:
         now = datetime.now(timezone.utc); audience = self._audience(); secret = self._secret()
         if secret is None or audience is None: raise RuntimeError("agent authentication unavailable")
+        # A malformed signature can never verify; reject it without spending any failure budget.
+        if not ARMORED_SIGNATURE.fullmatch(signature): raise InvalidProof
         # Count proof attempts in a committed transaction, including unknown and failed proofs.
         with self.engine.begin() as c:
             c.execute(text("SELECT pg_advisory_xact_lock(843921771)"))
@@ -183,6 +185,8 @@ class AgentCommonsStore:
     def token(self, challenge_id: uuid.UUID, signature: str, client_ip: str | None = None) -> tuple[str, AgentPrincipal]:
         now = datetime.now(timezone.utc); audience = self._audience(); secret = self._secret()
         if secret is None or audience is None: raise RuntimeError("agent authentication unavailable")
+        # A malformed signature can never verify; reject it without spending any failure budget.
+        if not ARMORED_SIGNATURE.fullmatch(signature): raise InvalidProof
         with self.engine.connect() as c: row = c.execute(select(agent_challenges).where(agent_challenges.c.challenge_id == challenge_id)).mappings().one_or_none()
         fingerprint = row["fingerprint"] if row else None
         with self.engine.begin() as c:
