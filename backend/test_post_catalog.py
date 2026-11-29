@@ -298,3 +298,32 @@ def test_annotation_store_outage_serves_plain_file_post(tmp_path, monkeypatch):
     assert (page.status_code, page.headers["content-type"]) == (200, "text/html; charset=utf-8")
     assert _preload(page.text)["/api/posts/file-post"]["html"] == app.render_post(app.load(app.POSTS_DIR / "file-post.md")["body"])
     assert client.get("/api/posts/file-post").status_code == 200
+
+
+def test_annotation_render_error_is_not_hidden_as_storage_outage(tmp_path, monkeypatch):
+    class OneAnnotation:
+        def list_for_post(self, _slug):
+            return [object()]
+
+    def broken_render(*_args):
+        raise ValueError("renderer bug")
+
+    _client, _store = _site(tmp_path, monkeypatch, _records())
+    client = TestClient(app.app, raise_server_exceptions=False)
+    monkeypatch.setattr(app, "annotation_store", OneAnnotation())
+    monkeypatch.setattr(app, "render_with_annotations", broken_render)
+
+    for path in ["/api/posts/file-post", "/posts/file-post"]:
+        assert client.get(path).status_code == 500, path
+
+
+@pytest.mark.parametrize("path", ["/", "/posts/web-live"])
+def test_database_outage_503_ignores_if_none_match(tmp_path, monkeypatch, path):
+    client, _store = _site(tmp_path, monkeypatch, _records())
+    monkeypatch.setattr(app, "post_catalog", PostCatalog(lambda: app.all_posts(), FailingStore()))
+
+    first = client.get(path)
+    assert first.status_code == 503
+    for tag in [first.headers["etag"], "*"]:
+        again = client.get(path, headers={"If-None-Match": tag})
+        assert (again.status_code, again.text) == (503, first.text), tag

@@ -177,7 +177,7 @@ def test_timeline_is_unavailable_without_database(monkeypatch):
     assert response.json() == {'detail': 'timeline unavailable'}
 
 
-def test_timeline_omits_invalid_entry_without_leaking_body(monkeypatch, caplog):
+def test_timeline_shows_placeholder_for_invalid_entry_without_leaking_body(monkeypatch, caplog):
     rows = [
         {"id": 8, "body_markdown": "[bad](javascript:alert(1))", "created_at": datetime(2026, 1, 2, tzinfo=timezone.utc), "edited_at": None, "media": []},
         {"id": 7, "body_markdown": "valid", "created_at": datetime(2026, 1, 1, tzinfo=timezone.utc), "edited_at": None, "media": []},
@@ -186,9 +186,9 @@ def test_timeline_omits_invalid_entry_without_leaking_body(monkeypatch, caplog):
     with caplog.at_level("WARNING"):
         response = TestClient(app.app).get('/api/timeline?limit=2')
     assert response.status_code == 200
-    assert [entry['id'] for entry in response.json()['entries']] == [7]
+    assert [(entry['id'], entry['html']) for entry in response.json()['entries']] == [(8, "<p>content unavailable</p>"), (7, "<p>valid</p>\n")]
     assert response.json()['next_cursor'] is None
-    assert "invalid timeline entry id=8 error=ValueError" in caplog.messages[0]
+    assert "invalid stored timeline entry id=8" in caplog.messages[0]
     assert "javascript" not in caplog.text
 
 

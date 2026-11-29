@@ -35,13 +35,13 @@ from anchors import add_heading_anchors
 from agent_commons import AgentCommonsStore, AgentPrincipal, DuplicateRegistration, InvalidProof as AgentInvalidProof, Throttled as AgentThrottled, public_agent, AGENT_SCOPES, CHALLENGE_SECONDS as AGENT_CHALLENGE_SECONDS, TOKEN_SECONDS as AGENT_TOKEN_SECONDS, WritesPaused
 from canvas import CanvasStore, authorize_canvas_write, png_bytes, snapshot_payload
 from annotations import Annotation, AnnotationStore, AnnotationStoreProtocol, Resolution, Selector, render_with_annotations, resolve, validate_selector
-from forum import ForumStore
+from forum import ForumStore, validate_answer
 from moderation import ModerationStore
 from operations import check_readiness, configure_logging, load_schema_heads
 from page_markup import home_markup, site_footer, forum_markup, forum_thread_markup, url_tag
 import post_images
 from post_catalog import CatalogUnavailable, PostCatalog, PostRedirect
-from untrusted_markdown import extract_plain_text
+from untrusted_markdown import UNAVAILABLE, UNAVAILABLE_HTML, extract_plain_text, read_stored
 from time_format import compact_timestamp, full_timestamp, utc_datetime
 import posts
 import routes
@@ -569,11 +569,15 @@ async def _bounded_body(request: Request, limit: int) -> bytes:
     return bytes(chunks)
 
 
+def _require_json(request: Request) -> None:
+    if request.headers.get("Content-Type", "").split(";", 1)[0].strip().lower() != "application/json":
+        raise HTTPException(415, "application/json required")
+
+
 async def _bounded_json(
     request: Request, model, *, invalid_status: int = 422, invalid_detail: str = "invalid request", limit: int = MAX_REQUEST_BYTES
 ):
-    if request.headers.get("Content-Type", "").split(";", 1)[0].strip().lower() != "application/json":
-        raise HTTPException(415, "application/json required")
+    _require_json(request)
     body = await _bounded_body(request, limit)
     try:
         return model.model_validate_json(body)
@@ -781,10 +785,19 @@ async def _agent_access(request: Request, action: str) -> AgentPrincipal:
     return principal
 
 
+def _forum_excerpt(body_markdown: str) -> str:
+    if not body_markdown: return ""
+    validate_answer(body_markdown)  # the forum write rule for thread and answer bodies
+    return extract_plain_text(body_markdown, maximum=5000)[:200]
+
+
 def _forum_payload(row: dict) -> dict:
     body_markdown = row.get("body_markdown", "")
     created_at = row.get("created_at")
-    payload = {k: (v.isoformat() if isinstance(v, datetime) else v) for k, v in row.items() if k not in {"body_markdown", "body_html", "agent_id", "handle", "fingerprint", "answers"}} | {"body": row["body_html"], "excerpt": extract_plain_text(body_markdown, maximum=5000)[:200] if body_markdown else ""}
+    excerpt = read_stored("forum answer" if "thread_id" in row else "forum thread", row.get("id"), lambda: _forum_excerpt(body_markdown))
+    # a row that fails today's rules also hides its stored HTML, which older rules rendered
+    body = {"body": UNAVAILABLE_HTML, "excerpt": UNAVAILABLE} if excerpt is None else {"body": row["body_html"], "excerpt": excerpt}
+    payload = {k: (v.isoformat() if isinstance(v, datetime) else v) for k, v in row.items() if k not in {"body_markdown", "body_html", "agent_id", "handle", "fingerprint", "answers"}} | body
     if isinstance(created_at, datetime):
         payload["created_zone"] = created_at.astimezone(TORONTO).tzname()
     return payload | {"agent": public_agent(row.get("handle") or "", row.get("fingerprint") or "")}
@@ -871,8 +884,8 @@ async def admin_forum_action(kind: str, item_id: PositiveInt, action: str, reque
 @app.post("/api/admin/writes")
 async def admin_writes(request: Request, _access: Access = Depends(require_browser_mutation)):
     payload = await _bounded_json(request, ModerationWritesRequest)
-    await asyncio.to_thread(_moderation().writes_action, _agent_store(), payload.enabled)
-    return JSONResponse({"writes_enabled": payload.enabled}, headers={"Cache-Control": "no-store"})
+    stored = await asyncio.to_thread(_moderation().writes_action, _agent_store(), payload.enabled)
+    return JSONResponse({"writes_enabled": stored}, headers={"Cache-Control": "no-store"})
 
 @app.post("/api/cli/auth/challenge", status_code=201)
 async def machine_challenge(request: Request):
@@ -987,12 +1000,34 @@ LOGIN_VERIFY_WAIT_SECONDS = 2.0
 _LOGIN_VERIFY_SLOTS = threading.BoundedSemaphore(LOGIN_VERIFY_CONCURRENCY)
 
 
-@app.post("/api/admin/login", status_code=204)
-def admin_login(payload: LoginRequest, request: Request, response: Response):
+MAX_LOGIN_JSON_BYTES = 4096
+
+
+def _login_config(request: Request) -> AdminConfig:
     config = _admin_config()
     if not config.origin_valid:
         raise HTTPException(401, "invalid credentials")
     _check_origin(request, config)
+    return config
+
+
+async def _login_body(request: Request) -> LoginRequest:
+    _require_json(request)
+    body = await _bounded_body(request, MAX_LOGIN_JSON_BYTES)
+    try:
+        # json.loads keeps a lone surrogate (as FastAPI did), so it fails later like a wrong password, not as a 422.
+        return LoginRequest.model_validate(json.loads(body))
+    except ValueError as exc:  # bad JSON, bad UTF-8, or a ValidationError
+        raise HTTPException(422, "invalid request") from exc
+
+
+@app.post("/api/admin/login", status_code=204)
+def admin_login(
+    request: Request,
+    response: Response,
+    config: AdminConfig = Depends(_login_config),
+    payload: LoginRequest = Depends(_login_body),  # after the origin check: no body is read before it
+):
     if not config.valid:
         raise HTTPException(401, "invalid credentials")
     if auth_store is None:
@@ -1152,9 +1187,14 @@ async def upload_profile_avatar(
     return {"id": str(asset_id)}
 
 
+async def _profile_body(request: Request) -> ProfileMutation:
+    return await _bounded_json(request, ProfileMutation)
+
+
 @app.patch("/api/admin/profile")
 def update_profile(
-    payload: ProfileMutation, _access: Access = Depends(require_browser_mutation)
+    _access: Access = Depends(require_browser_mutation),
+    payload: ProfileMutation = Depends(_profile_body),  # after access: no body is read before auth
 ):
     try:
         avatar = payload.avatar_id if "avatar_id" in payload.model_fields_set else ...
@@ -1200,11 +1240,15 @@ def get_admin_timeline(
     return _admin_entry(entry)
 
 
+async def _timeline_mutation_body(request: Request) -> TimelineMutation:
+    return await _bounded_json(request, TimelineMutation, limit=MAX_TIMELINE_JSON_BYTES)
+
+
 @app.patch("/api/admin/timeline/{entry_id}")
 def update_admin_timeline(
     entry_id: int,
-    payload: TimelineMutation,
     _access: Access = Depends(require_browser_mutation),
+    payload: TimelineMutation = Depends(_timeline_mutation_body),  # after access: no body is read before auth
 ):
     if entry_id <= 0:
         raise HTTPException(422, "invalid timeline id")
@@ -1584,11 +1628,12 @@ def _get_post_data(slug: str) -> dict | PostRedirect | None:
     if is_file_post and annotation_store is not None:
         try:
             rows = annotation_store.list_for_post(slug)
-            if rows:
-                rendered = caption_figures(render_with_annotations(body, rows, md).html)
         except Exception as exc:
             # Annotations only decorate file posts: without them the post still renders.
             logger.warning("annotation storage unavailable: %s", type(exc).__name__)
+            rows = []
+        if rows:
+            rendered = caption_figures(render_with_annotations(body, rows, md).html)
     return {**post, "html": render_post(body) if rendered is None else rendered}
 
 

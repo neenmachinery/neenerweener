@@ -1,11 +1,19 @@
 """safe CommonMark rendering and text extraction for untrusted text."""
 from __future__ import annotations
+import logging
 import re
+from collections.abc import Callable
+from html import escape
+from typing import TypeVar
 from markdown_it import MarkdownIt
 
 _UNSAFE_SCHEME = re.compile(r"^(?:javascript|vbscript|data):", re.IGNORECASE)
 _UNSAFE_MARKDOWN_LINK = re.compile(r"\]\(\s*(?:javascript|vbscript|data):", re.IGNORECASE)
 _markdown = MarkdownIt("commonmark", {"html": False}).disable("image")
+logger = logging.getLogger(__name__)
+T = TypeVar("T")
+UNAVAILABLE = "content unavailable"
+UNAVAILABLE_HTML = f"<p>{escape(UNAVAILABLE)}</p>"
 
 def _validate_links(tokens, *, absolute_links: bool, max_links: int | None) -> None:
     links = 0
@@ -61,3 +69,12 @@ def validate_untrusted_markdown(body: str, *, maximum: int) -> str:
         for child in token.children or ():
             if child.type == "link_open": child.attrSet("rel", "nofollow ugc")
     return _markdown.renderer.render(tokens, _markdown.options, {})
+
+def read_stored(kind: str, row_id: object, read: Callable[[], T]) -> T | None:
+    """Re-validate stored untrusted Markdown on a read path. A row that fails today's rules (stored before a
+    stricter rule) logs one warning with its id, never its content, and reads as None so the page stays up."""
+    try:
+        return read()
+    except ValueError:
+        logger.warning("invalid stored %s id=%s", kind, row_id)
+        return None
