@@ -7,6 +7,8 @@ import pytest
 from fastapi.testclient import TestClient
 
 import app
+import code_browser
+import file_posts
 from post_catalog import PostCatalog
 
 
@@ -81,7 +83,7 @@ def _site(tmp_path, monkeypatch, records, redirects=None, file_slug="file-post")
     )
     monkeypatch.setattr(app, "POSTS_DIR", posts)
     monkeypatch.setattr(app, "DRAFTS_DIR", drafts)
-    monkeypatch.setattr(app, "CODE_DIR", code)
+    monkeypatch.setattr(code_browser, "CODE_DIR", code)
     monkeypatch.setattr(app, "FRONTEND_DIST", dist)
     monkeypatch.delenv("SHOW_DRAFTS", raising=False)
     store = PublicStore(records, redirects)
@@ -296,7 +298,7 @@ def test_annotation_store_outage_serves_plain_file_post(tmp_path, monkeypatch):
 
     page = client.get("/posts/file-post")
     assert (page.status_code, page.headers["content-type"]) == (200, "text/html; charset=utf-8")
-    assert _preload(page.text)["/api/posts/file-post"]["html"] == app.render_post(app.load(app.POSTS_DIR / "file-post.md")["body"])
+    assert _preload(page.text)["/api/posts/file-post"]["html"] == app.render_post(file_posts.load(app.POSTS_DIR / "file-post.md")["body"])
     assert client.get("/api/posts/file-post").status_code == 200
 
 

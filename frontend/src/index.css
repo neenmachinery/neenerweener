@@ -176,6 +176,7 @@ main > footer a:focus-visible,
 .canvas-pill-action:active, .canvas-play:active, .canvas-speed:active, .canvas-stop:active { scale: .96; }
 .canvas-pill-action[aria-disabled="true"] { opacity: .5; pointer-events: none; }
 .canvas-live { display: inline-flex; align-items: center; gap: 8px; padding: 0 10px; color: var(--faint); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.canvas-status[data-message] i { display: none; }
 .canvas-live i, .canvas-status i { width: 6px; height: 6px; border-radius: 50%; background: var(--fg); display: inline-block; }
 .canvas-divider { flex: 0 0 1px; width: 1px; height: 16px; background: color-mix(in srgb, var(--fg) 14%, transparent); }
 .play-icon { width: 0; height: 0; border-top: 7px solid transparent; border-bottom: 7px solid transparent; border-left: 10px solid currentColor; }
@@ -221,11 +222,14 @@ main > footer a:focus-visible,
 .canvas-nojs-activity { position: fixed; left: 16px; bottom: 16px; z-index: 6; padding: 10px; background: var(--bg); border: 1px solid var(--line-soft); border-radius: 8px; }
 .js .canvas-nojs-activity { display: none; }
 .canvas-nojs-activity .canvas-activity { height: auto; }
-@media (min-width: 761px) { .canvas-status { display: none; } }
+/* The pill shows the live revision on desktop, so the status line shows only messages there. */
+@media (min-width: 761px) { .canvas-status:not([data-message]) { display: none; } }
 @media (min-width: 900px) { .canvas-instrument[data-activity="open"] .canvas-stage { left: 32px; right: 408px; } .canvas-instrument[data-activity="open"] .canvas-pill { left: calc((100% - 376px) / 2); } }
 @media (max-width: 899px) { .canvas-scrim { display: block; position: fixed; inset: 0; z-index: 3; width: 100%; height: 100%; padding: 0; border: 0; background: var(--scrim); } }
 @media (prefers-reduced-motion: reduce) { .canvas-marker { transition: none; } }
-@media (max-width: 760px) { .canvas-pill { top: 67px; left: 13px; right: 13px; transform: none; width: auto; height: 47px; min-height: 47px; border-radius: 10px; justify-content: space-between; font-size: .9em; } .canvas-home, .canvas-pill-action { min-height: 40px; } .canvas-live, .canvas-pill > .canvas-divider { display: none; } .activity-label { display: none; } .canvas-stage { inset: 116px 3px 14px; } .canvas-panel { top: 123px; left: 13px; right: 13px; bottom: 2px; width: auto; box-shadow: 0 8px 24px color-mix(in srgb, var(--fg) 10%, transparent); } .canvas-panel header button { width: 40px; height: 40px; } .canvas-transport { position: fixed; left: 12px; right: 12px; bottom: 12px; min-height: 48px; padding: 0 4px; background: var(--bg); border: 1px solid color-mix(in srgb, var(--fg) 14%, transparent); border-radius: 10px; } .canvas-transport input { flex: 1; width: auto; } .canvas-position { width: auto; } .canvas-stop { padding-inline: 6px; } }
+@media (max-width: 760px) { .canvas-pill { top: 67px; left: 13px; right: 13px; transform: none; width: auto; height: 47px; min-height: 47px; border-radius: 10px; justify-content: space-between; font-size: .9em; } .canvas-home, .canvas-pill-action { min-height: 40px; } .canvas-live, .canvas-pill > .canvas-divider { display: none; } .activity-label { display: none; } .canvas-stage { inset: 116px 3px 14px; } .canvas-panel { top: 123px; left: 13px; right: 13px; bottom: 2px; width: auto; box-shadow: 0 8px 24px color-mix(in srgb, var(--fg) 10%, transparent); } .canvas-panel header button { width: 40px; height: 40px; } .canvas-transport { position: fixed; left: 12px; right: 12px; bottom: 12px; min-height: 48px; padding: 0 4px; background: var(--bg); border: 1px solid color-mix(in srgb, var(--fg) 14%, transparent); border-radius: 10px; } .canvas-transport input { flex: 1; width: auto; min-width: 0; } .canvas-position { width: calc(var(--position-chars) * 1ch); } .canvas-stop { padding-inline: 6px; } }
+/* Below 580px one row leaves the slider under 200px, so it gets its own second row. */
+@media (max-width: 580px) { .canvas-transport { flex-wrap: wrap; padding: 4px; row-gap: 2px; } .canvas-transport input { order: 1; flex-basis: 100%; } .canvas-position { flex: 1; } }
 
 /* The back arrow hangs in the left margin so the title stays aligned with the text. */
 .has-back {
@@ -592,6 +596,12 @@ div.avatar {
   .admin {
     --error: #f97066;
   }
+}
+
+/* The restored server shell after a render error: scripting works but main.tsx dropped the "js" class. */
+.admin-failed { display: none; }
+@media (scripting: enabled) {
+  html:not(.js) .admin-failed { display: block; }
 }
 
 /* Signed out: the admin h1, then one section under a hairline. */

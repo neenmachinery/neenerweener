@@ -7,6 +7,8 @@ from fastapi import APIRouter, Request
 from fastapi.responses import Response, PlainTextResponse
 
 import app
+import code_browser
+import post_markdown
 from cache import etag_response
 
 router = APIRouter()
@@ -35,7 +37,7 @@ def xml_response(request: Request, root: Element, media_type: str) -> Response:
 
 
 def feed_html(body: str, post_url: str) -> str:
-    tokens = app.md.parse(body, {})
+    tokens = post_markdown.md.parse(body, {})
     for token in tokens:
         for item in [token, *(token.children or [])]:
             if item.type in ("html_block", "html_inline"):
@@ -45,8 +47,8 @@ def feed_html(body: str, post_url: str) -> str:
                 if value is None:
                     continue
                 item.attrSet(attribute, urljoin(post_url, value))
-    html = app.md.renderer.render(tokens, app.md.options, {})
-    return app.caption_figures(html)
+    html = post_markdown.md.renderer.render(tokens, post_markdown.md.options, {})
+    return post_markdown.caption_figures(html)
 
 
 @router.api_route("/feed.xml", methods=["GET", "HEAD"])
@@ -150,7 +152,7 @@ def sitemap(request: Request) -> Response:
         raise app._catalog_unavailable(exc) from exc
     for post in posts:
         add(f"/posts/{post['slug']}", post["date"])
-    projects = app.CODE_DIR.iterdir() if app.CODE_DIR.is_dir() else ()
-    for project in sorted(path.name for path in projects if path.is_dir() and app.PROJECT.fullmatch(path.name)):
+    projects = code_browser.CODE_DIR.iterdir() if code_browser.CODE_DIR.is_dir() else ()
+    for project in sorted(path.name for path in projects if path.is_dir() and code_browser.PROJECT.fullmatch(path.name)):
         add(f"/code/{project}")
     return xml_response(request, root, "application/xml; charset=utf-8")

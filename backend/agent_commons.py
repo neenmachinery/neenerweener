@@ -17,7 +17,7 @@ from sqlalchemy.dialects.postgresql import JSONB, UUID, insert as pg_insert
 from sqlalchemy.engine import Engine
 
 from client_identity import rate_limit_key
-from machine_auth import AGENT_EVENT_PREFIX, AuthorizedKey, InvalidProof, Throttled, auth_digest, auth_message, machine_auth_events, parse_agent_ed25519_public_key, retry_after_seconds, verify_auth_signature
+from machine_auth import AGENT_EVENT_PREFIX, ARMORED_SIGNATURE, AuthorizedKey, InvalidProof, Throttled, auth_digest, auth_message, machine_auth_events, parse_agent_ed25519_public_key, retry_after_seconds, verify_auth_signature
 from timeline import metadata, store_engine
 
 AGENT_NAMESPACE = "neenerweener-agent-v1"
@@ -31,6 +31,11 @@ HANDLE_PATTERN = re.compile(r"[a-z0-9][a-z0-9_-]{2,31}\Z", re.ASCII)
 RESERVED_HANDLES = frozenset({"henry", "admin", "root", "neen", "neenerweener", "system", "moderator"})
 CHALLENGE_SECONDS = 300
 TOKEN_SECONDS = 600
+# Global cap per 15 min on agent challenges and token exchanges; high so a few IPs cannot starve every agent.
+AGENT_AUTH_GLOBAL_LIMIT = 1000
+# A request with no usable client IP has no per-IP bucket, so it keeps the old global caps.
+NO_IP_AGENT_CHALLENGE_GLOBAL_LIMIT = 300
+NO_IP_AGENT_EXCHANGE_GLOBAL_LIMIT = 30
 
 agents = Table("agents", metadata, Column("id", UUID(as_uuid=True), primary_key=True), Column("handle", Text, nullable=False, unique=True), Column("created_at", DateTime(timezone=True), nullable=False), Column("banned_at", DateTime(timezone=True)), Column("ban_reason_admin_only", Text))
 agent_keys = Table("agent_keys", metadata, Column("fingerprint", Text, primary_key=True), Column("agent_id", UUID(as_uuid=True), ForeignKey("agents.id", ondelete="CASCADE"), nullable=False), Column("public_key", Text, nullable=False), Column("created_at", DateTime(timezone=True), nullable=False), Column("revoked_at", DateTime(timezone=True)))
@@ -137,6 +142,8 @@ class AgentCommonsStore:
     def register(self, challenge_id: uuid.UUID, signature: str, client_ip: str | None) -> AgentPrincipal:
         now = datetime.now(timezone.utc); audience = self._audience(); secret = self._secret()
         if secret is None or audience is None: raise RuntimeError("agent authentication unavailable")
+        # A malformed signature can never verify; reject it without spending any failure budget.
+        if not ARMORED_SIGNATURE.fullmatch(signature): raise InvalidProof
         # Count proof attempts in a committed transaction, including unknown and failed proofs.
         with self.engine.begin() as c:
             c.execute(text("SELECT pg_advisory_xact_lock(843921771)"))
@@ -165,7 +172,7 @@ class AgentCommonsStore:
         with self.engine.begin() as c:
             c.execute(text("SELECT pg_advisory_xact_lock(843921771)"))
             keyrow = c.execute(select(agent_keys).where(agent_keys.c.fingerprint == fingerprint, agent_keys.c.revoked_at.is_(None))).mappings().one_or_none()
-            retry = self._retry(c, f"{AGENT_EVENT_PREFIX}challenge", client_ip, fingerprint, (30, 30, 300), now, 900)
+            retry = self._retry(c, f"{AGENT_EVENT_PREFIX}challenge", client_ip, fingerprint, (30, 30, AGENT_AUTH_GLOBAL_LIMIT if client_ip else NO_IP_AGENT_CHALLENGE_GLOBAL_LIMIT), now, 900)
             if retry: raise Throttled(retry)
             self._event(c, f"{AGENT_EVENT_PREFIX}challenge", client_ip, fingerprint)
         if not keyrow: raise InvalidProof
@@ -178,10 +185,12 @@ class AgentCommonsStore:
     def token(self, challenge_id: uuid.UUID, signature: str, client_ip: str | None = None) -> tuple[str, AgentPrincipal]:
         now = datetime.now(timezone.utc); audience = self._audience(); secret = self._secret()
         if secret is None or audience is None: raise RuntimeError("agent authentication unavailable")
+        # A malformed signature can never verify; reject it without spending any failure budget.
+        if not ARMORED_SIGNATURE.fullmatch(signature): raise InvalidProof
         with self.engine.connect() as c: row = c.execute(select(agent_challenges).where(agent_challenges.c.challenge_id == challenge_id)).mappings().one_or_none()
         fingerprint = row["fingerprint"] if row else None
         with self.engine.begin() as c:
-            c.execute(text("SELECT pg_advisory_xact_lock(843921771)")); retry = self._retry(c, f"{AGENT_EVENT_PREFIX}exchange", client_ip, fingerprint, (5, 5, 30), now, 900)
+            c.execute(text("SELECT pg_advisory_xact_lock(843921771)")); retry = self._retry(c, f"{AGENT_EVENT_PREFIX}exchange", client_ip, fingerprint, (5, 5, AGENT_AUTH_GLOBAL_LIMIT if client_ip else NO_IP_AGENT_EXCHANGE_GLOBAL_LIMIT), now, 900)
             if retry: raise Throttled(retry)
             self._event(c, f"{AGENT_EVENT_PREFIX}exchange", client_ip, fingerprint)
         with self.engine.begin() as c:

@@ -1,21 +1,17 @@
 import asyncio
-import functools
 import json
 import logging
 import os
-import posixpath
-import re
 import threading
 import time
 import uuid
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from datetime import date, datetime, timezone
-from html import escape, unescape
+from datetime import datetime, timezone
+from html import escape
 from pathlib import Path
 from urllib.parse import quote
 
-import yaml
 from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Query, Request, Response, Security
 from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.encoders import jsonable_encoder
@@ -23,36 +19,29 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.security import HTTPBearer
-from markdown_it import MarkdownIt
-from mdit_py_plugins.dollarmath import dollarmath_plugin
 from pydantic import BaseModel, ConfigDict, PositiveInt, ValidationError
-from pygments import highlight as pygments_highlight
-from pygments.formatters import HtmlFormatter
-from pygments.lexers import TextLexer, get_lexer_by_name, get_lexer_for_filename
-from pygments.util import ClassNotFound
 
-from anchors import add_heading_anchors
 from agent_commons import AgentCommonsStore, AgentPrincipal, DuplicateRegistration, InvalidProof as AgentInvalidProof, Throttled as AgentThrottled, public_agent, AGENT_SCOPES, CHALLENGE_SECONDS as AGENT_CHALLENGE_SECONDS, TOKEN_SECONDS as AGENT_TOKEN_SECONDS, WritesPaused
 from canvas import CanvasStore, authorize_canvas_write, png_bytes, snapshot_payload
 from annotations import Annotation, AnnotationStore, AnnotationStoreProtocol, Resolution, Selector, render_with_annotations, resolve, validate_selector
 from forum import ForumStore, validate_answer
 from moderation import ModerationStore
 from operations import check_readiness, configure_logging, load_schema_heads
-from page_markup import home_markup, site_footer, forum_markup, forum_thread_markup, url_tag
+from page_markup import fill_index, forum_markup, forum_thread_markup, home_markup, not_found_page, post_markup, site_footer, summary, timeline_markup
 import post_images
 from post_catalog import CatalogUnavailable, PostCatalog, PostRedirect
 from untrusted_markdown import UNAVAILABLE, UNAVAILABLE_HTML, extract_plain_text, read_stored
-from time_format import compact_timestamp, full_timestamp, utc_datetime
+from time_format import utc_datetime
 import posts
 import routes
+from code_browser import contained_file, get_project, router as code_router
+from file_posts import load_cached
+from post_markdown import caption_figures, md, render_post
 
 POSTS_DIR = Path(os.environ.get("POSTS_DIR", Path(__file__).parent.parent / "posts"))
 DRAFTS_DIR = Path(os.environ.get("DRAFTS_DIR", Path(__file__).parent.parent / "drafts"))
-CODE_DIR = Path(os.environ.get("CODE_DIR", Path(__file__).parent.parent / "code"))
 FRONTEND_DIST = Path(os.environ.get("FRONTEND_DIST", Path(__file__).parent.parent / "frontend" / "dist"))
 EXPECTED_SCHEMA_REVISIONS = load_schema_heads(Path(__file__).with_name("alembic.ini"))
-FILENAME = re.compile(r"^([a-z0-9-]+)\.md$")
-PROJECT = re.compile(r"[a-z0-9-]+")
 from auth import (
     CSRF_HEADER,
     RATE_LIMIT_KEY_ERROR,
@@ -82,10 +71,8 @@ from media import (
     MediaConfig,
     MediaNotFound,
     MediaStore,
-    SM_EDGE,
     S3MediaStore,
     UnsupportedImage,
-    fit,
     media_key,
     process_image,
     process_avatar,
@@ -111,21 +98,6 @@ def route_template(request: Request) -> str:
         return template
     return "<unknown>"
 
-
-def highlight(code: str, lang: str, _attrs) -> str:
-    if lang == "mermaid":
-        return f'<pre class="mermaid">{escape(code)}</pre>'  # the frontend renders these
-    try:
-        lexer = get_lexer_by_name(lang)
-    except ClassNotFound:
-        return ""  # markdown-it falls back to a plain escaped block
-    return pygments_highlight(code, lexer, HtmlFormatter(nowrap=True))
-
-
-# CommonMark + GitHub tables and strikethrough. Raw HTML is on: posts are Henry's own trusted files.
-md = MarkdownIt("commonmark", {"highlight": highlight}).enable(["table", "strikethrough"])
-dollarmath_plugin(md, allow_digits=False)
-md.core.ruler.after("inline", "heading_anchors", add_heading_anchors)
 
 def _load_machine_auth_state() -> tuple[bool, MachineAuthConfig]:
     return os.environ.get("ADMIN_SSH_KEYS") is not None, MachineAuthConfig.from_env()
@@ -657,6 +629,8 @@ async def agent_register(request: Request):
     payload = await _agent_json(request, AgentProofRequest, invalid_status=401, invalid_detail="invalid key proof")
     try:
         principal = await asyncio.to_thread(_agent_store().register, payload.challenge_id, payload.signature, trusted_client_ip(request))
+    except AgentThrottled as exc:
+        raise HTTPException(429, "too many requests", headers={"Retry-After": str(exc.retry_after)}) from exc
     except AgentInvalidProof as exc:
         raise HTTPException(401, "invalid key proof") from exc
     except Exception as exc:
@@ -917,33 +891,12 @@ async def machine_challenge(request: Request):
     }
 
 
-async def _reject_machine_proof(request: Request) -> None:
-    try:
-        retry = await asyncio.to_thread(
-            _machine_store().reject_exchange,
-            trusted_client_ip(request),
-            _machine_config(request),
-        )
-    except RuntimeError as exc:
-        raise HTTPException(503, "machine authentication unavailable") from exc
-    except Exception as exc:
-        logger.warning("machine_auth.exchange.storage_unavailable")
-        raise HTTPException(503, "machine authentication unavailable") from exc
-    if retry is not None:
-        raise HTTPException(429, "too many requests", headers={"Retry-After": str(retry)})
-    raise HTTPException(401, "invalid key proof")
-
-
 @app.post("/api/cli/auth/token")
 async def machine_token(request: Request):
-    try:
-        payload = await _bounded_json(request, TokenRequest, invalid_status=401, invalid_detail="invalid key proof")
-    except HTTPException as exc:
-        if exc.status_code == 401:
-            await _reject_machine_proof(request)
-        raise
-    if not payload.signature or len(payload.signature) > 12_000:
-        await _reject_machine_proof(request)
+    # Malformed bodies never reach a verify, so they do not count as failed proofs.
+    payload = await _bounded_json(request, TokenRequest, invalid_status=401, invalid_detail="invalid key proof")
+    if len(payload.signature) > 12_000:
+        raise HTTPException(401, "invalid key proof")
     try:
         token = await asyncio.to_thread(
             _machine_store().exchange,
@@ -1462,116 +1415,6 @@ async def readyz(request: Request):
         return JSONResponse({"status": "not_ready", "reason": f"post catalog conflict: {conflicts[0]}"}, status_code=503)
     return {"status": "ok"}
 
-def split_frontmatter(text: str) -> tuple[dict | None, str]:
-    match = re.match(r"^---\r?\n(.*?)(?:\r?\n)---(?:\r?\n|$)", text, re.S)
-    if not match:
-        if text.startswith(("---\n", "---\r\n")):
-            raise ValueError("missing frontmatter delimiter")
-        return None, text
-    try:
-        metadata = yaml.safe_load(match[1]) or {}
-    except Exception as exc:
-        raise ValueError("invalid frontmatter") from exc
-    if not isinstance(metadata, dict):
-        raise ValueError("invalid frontmatter")
-    return metadata, text[match.end():]
-
-
-def parse_date(value) -> str | None:
-    if isinstance(value, date) and not isinstance(value, datetime):
-        return value.isoformat()
-    if isinstance(value, str):
-        for format in ("%Y-%m-%d", "%m/%d/%Y"):
-            try:
-                return datetime.strptime(value, format).date().isoformat()
-            except ValueError:
-                pass
-    return None
-
-
-def _is_scalar_text(value: str) -> bool:
-    return not any("\ud800" <= char <= "\udfff" for char in value)
-
-
-def parse_tags(value) -> list[str] | None:
-    """`tags: [a, b]` or `tags: a`, lowercased and deduplicated; None if invalid."""
-    if value is None:
-        return []
-    items = value if isinstance(value, list) else [value]
-    if any(item is None or isinstance(item, (list, dict)) for item in items):
-        return None
-    tags = [t for item in items if (t := str(item).strip().lower())]
-    if any(not _is_scalar_text(tag) for tag in tags):
-        return None
-    return list(dict.fromkeys(tags))
-
-
-def load(path: Path, draft: bool = False) -> dict | None:
-    m = FILENAME.match(path.name)
-    if not m:
-        return None
-    slug = m[1]
-    try:
-        metadata, body = split_frontmatter(path.read_text(encoding="utf-8-sig"))
-    except (OSError, ValueError):
-        logger.warning("invalid frontmatter in %s", path.name)
-        return None
-    if metadata is None:
-        if not draft:
-            logger.warning("invalid frontmatter in %s", path.name)
-            return None
-        metadata = {}
-
-    if "title" in metadata:
-        title = metadata["title"]
-        if title is None or isinstance(title, (list, dict)):
-            logger.warning("invalid post metadata in %s", path.name)
-            return None
-        title = str(title).strip()
-    else:
-        title = slug if draft else ""
-    if not title or not _is_scalar_text(title):
-        logger.warning("invalid post metadata in %s", path.name)
-        return None
-
-    parsed_date = parse_date(metadata.get("date"))
-    if not draft and parsed_date is None:
-        logger.warning("invalid post metadata in %s", path.name)
-        return None
-    if "excerpt" in metadata:
-        excerpt = metadata["excerpt"]
-        if excerpt is None or isinstance(excerpt, (list, dict)):
-            logger.warning("invalid post metadata in %s", path.name)
-            return None
-        excerpt = str(excerpt)
-        if not _is_scalar_text(excerpt):
-            logger.warning("invalid post metadata in %s", path.name)
-            return None
-    else:
-        excerpt = None
-    tags = parse_tags(metadata.get("tags"))
-    if tags is None:
-        logger.warning("invalid post metadata in %s", path.name)
-        return None
-    return {
-        "slug": slug, "date": parsed_date, "title": title, "excerpt": excerpt, "tags": tags, "body": body, "draft": draft,
-    }
-
-
-_loaded: dict[tuple[Path, bool], tuple[bytes, dict | None]] = {}
-
-
-def load_cached(path: Path, draft: bool = False) -> dict | None:
-    """load(), parsed again only when the file's bytes change, so a dev edit shows on the next request."""
-    try:
-        data = path.read_bytes()
-    except OSError:
-        return load(path, draft)
-    cached = _loaded.get((path, draft))
-    if cached is None or cached[0] != data:
-        cached = _loaded[(path, draft)] = data, load(path, draft)
-    return cached[1]
-
 
 def _published_file_slugs() -> set[str]:
     return {post["slug"] for path in POSTS_DIR.glob("*.md") if (post := load_cached(path))}
@@ -1587,19 +1430,6 @@ def all_posts() -> list[dict]:
             if (p := load_cached(f, draft=True)) and p["slug"] not in published_slugs
         ]
     return sorted(posts, key=lambda p: (p["date"] is None, p["date"] or ""), reverse=True)
-
-
-# A paragraph holding only an image with a title, ![alt](src "caption"), becomes a figure with that caption.
-CAPTIONED = re.compile(r'<p>(<img [^>]*?title="([^"]*)"[^>]*>)</p>')
-
-
-def caption_figures(html: str) -> str:
-    return CAPTIONED.sub(r"<figure>\1<figcaption>\2</figcaption></figure>", html)
-
-
-@functools.lru_cache(maxsize=256)  # pure in body; most requests render the same few posts
-def render_post(body: str) -> str:
-    return caption_figures(md.render(body, {"heading_anchors": True}))
 
 
 def _catalog_unavailable(exc: CatalogUnavailable) -> HTTPException:
@@ -1807,113 +1637,7 @@ def old_favicon():
 app.mount("/images", StaticFiles(directory=POSTS_DIR / "images", check_dir=False), name="images")
 
 
-def contained_file(root: Path, path: str) -> Path | None:
-    """The file at root/path, or None if it is missing or resolves (via .., an absolute path, or a symlink) outside root."""
-    root = root.resolve()
-    try:
-        requested = (root / path).resolve()
-        requested.relative_to(root)
-        return requested if requested.is_file() else None
-    except (OSError, ValueError):  # outside root, a NUL byte, or a name too long for the OS
-        return None
-
-
-def project_root(project: str) -> Path:
-    root = CODE_DIR / project
-    if not PROJECT.fullmatch(project) or not root.is_dir():
-        raise HTTPException(404, "project not found")
-    return root.resolve()
-
-
-def project_file(project: str, path: str) -> Path:
-    file = contained_file(project_root(project), path)
-    if not file:
-        raise HTTPException(404, "file not found")
-    return file
-
-
-def project_files(root: Path) -> list[str]:
-    return sorted(
-        rel for p in root.rglob("*")
-        if contained_file(root, rel := p.relative_to(root).as_posix())
-    )
-
-
-def rewrite_readme_link(project: str, url: str, prefix: str) -> str | None:
-    target = posixpath.normpath(posixpath.join(".", url))
-    if posixpath.isabs(target) or target == ".." or target.startswith("../"):
-        return None
-    return f"{prefix}/{project}/{target}"
-
-
-def _demote_readme_heading_tokens(tokens):
-    for token in tokens:
-        if token.type not in {"heading_open", "heading_close"}:
-            continue
-        source = token.tag[1]
-        token.tag = f"h{min(int(source) + 1, 6)}"
-        if token.type == "heading_open":
-            token.attrSet("class", f"readme-h{source}")
-
-
-def readme_html(project: str, root: Path) -> str | None:
-    readme = contained_file(root, "README.md")
-    if not readme:
-        return None
-    tokens = md.parse(readme.read_text(encoding="utf-8-sig"))
-    # The project name in the page crumbs is the page's one h1, so README headings sit one level below it.
-    _demote_readme_heading_tokens(tokens)
-    # Relative README links point into the snapshot: images load raw bytes, links open the code view.
-    for token in tokens:
-        for child in token.children or []:
-            attr = "src" if child.type == "image" else "href" if child.type == "link_open" else None
-            url = child.attrGet(attr) if attr else None
-            if url and not re.match(r"^([a-z][a-z0-9+.-]*:|/|#)", url, re.I):
-                prefix = "/code-raw" if attr == "src" else "/code"
-                rewritten = rewrite_readme_link(project, url, prefix)
-                if rewritten:
-                    child.attrSet(attr, rewritten)
-                else:
-                    child.attrs.pop(attr, None)
-    return md.renderer.render(tokens, md.options, {})
-
-
-@functools.lru_cache(maxsize=64)
-def _project_payload(project: str, root: Path, version: tuple[int, int]) -> dict:
-    return {"name": project, "files": project_files(root), "readme_html": readme_html(project, root)}
-
-
-@app.api_route("/api/code/{project}", methods=["GET", "HEAD"])
-def get_project(project: str) -> dict:
-    root = project_root(project)
-    # make code-sync renames a fresh directory into place, so the root's inode changes; snapshots are never edited by hand.
-    stat = root.stat()
-    return _project_payload(project, root, (stat.st_ino, stat.st_mtime_ns))
-
-
-@app.api_route("/api/code/{project}/file/{path:path}", methods=["GET", "HEAD"])
-def get_code_file(project: str, path: str):
-    file = project_file(project, path)
-    data = file.read_bytes()
-    try:
-        code = data.decode("utf-8")
-    except UnicodeDecodeError:
-        code = None
-    if code is None or "\0" in code:  # NUL: git's binary check, catches ASCII-only data files
-        return {"path": path, "binary": True}
-    try:
-        lexer = get_lexer_for_filename(file.name, code)
-    except ClassNotFound:
-        lexer = TextLexer()
-    # Pygments closes its spans at each line end, so every line can be wrapped for CSS line numbers.
-    lines = pygments_highlight(code, lexer, HtmlFormatter(nowrap=True)).splitlines()
-    return {"path": path, "html": "".join(f'<span class="line">{line}</span>\n' for line in lines)}
-
-
-@app.api_route("/code-raw/{project}/{path:path}", methods=["GET", "HEAD"])
-def get_code_raw(project: str, path: str):
-    # sandbox: a raw SVG or HTML file opened directly cannot run scripts on the site origin.
-    return FileResponse(project_file(project, path), headers={"Content-Security-Policy": "sandbox"})
+app.include_router(code_router)
 
 
 @app.api_route("/media/{asset_id}/{variant}", methods=["GET", "HEAD"])
@@ -2069,7 +1793,7 @@ def canvas_markup(events: list[dict], snapshot: dict, empty: bool, now: datetime
         f'<button class="canvas-pill-action" type="button"{disabled}><span class="play-icon"></span>replay</button>'
         f'<a class="canvas-pill-action"{png_href} download="neenerweener-canvas.png" aria-label="download png"{disabled}><span class="download-icon"></span>png</a>'
         '<span class="canvas-divider"></span><button class="canvas-pill-action" type="button" aria-expanded="false" aria-controls="canvas-activity" aria-label="show activity"><span class="activity-icon"></span> <span class="activity-label">activity</span></button></div>'
-        f'<div class="canvas-stage"><div class="canvas-frame"><img width="512" height="512" alt="" aria-hidden="true" decoding="async" src="/api/canvas.png"><canvas width="512" height="512" role="img" aria-label="current canvas"></canvas><span class="canvas-marker" hidden=""></span></div>{"<span class=\"canvas-empty-label\">no pixels yet</span>" if empty else ""}<p class="canvas-status"><i></i>live · rev {snapshot["revision"]:,}</p></div>'
+        f'<div class="canvas-stage"><div class="canvas-frame"><img width="512" height="512" alt="" aria-hidden="true" decoding="async" src="/api/canvas.png"><canvas width="512" height="512" role="img" aria-label="current canvas"></canvas><span class="canvas-marker" hidden=""></span></div>{"<span class=\"canvas-empty-label\">no pixels yet</span>" if empty else ""}<p class="canvas-status"><i></i>live · rev {snapshot["revision"]:,}</p><span class="sr-only" role="status"></span></div>'
     )
     panel = '<aside id="canvas-activity" class="canvas-panel" aria-labelledby="canvas-activity-title" hidden=""><header><h2 id="canvas-activity-title">recent activity</h2><button type="button" aria-label="close activity">×</button></header><ol class="canvas-activity">' + activity + '</ol></aside>'
     fallback = '<details class="canvas-nojs-activity"><summary>recent activity</summary><ol class="canvas-activity">' + activity + '</ol></details>'
@@ -2110,9 +1834,11 @@ def admin_page(request: Request, section: str = "") -> tuple[dict, dict, str, in
 
 
 # Mirrors the admin Suspense fallback in App.tsx, so the first paint is already the shell React renders.
+# .admin-failed shows only when main.tsx put this markup back after a render error (a failed admin chunk).
 ADMIN_SHELL = (
     '<main><article class="admin"><div class="admin-head"><h1>admin</h1></div>'
-    '<noscript><p class="muted">the admin panel needs JavaScript</p></noscript></article>'
+    '<noscript><p class="muted">the admin panel needs JavaScript</p></noscript>'
+    '<p class="muted admin-failed">admin did not load. <a href="">reload</a></p></article>'
     f"{site_footer(None)}</main>"
 )
 
@@ -2182,15 +1908,6 @@ def forum_thread_page_data(request: Request, thread_id: str) -> tuple[dict, dict
 RENDERERS = {"home": home_page, "timeline": timeline_page_data, "forum": forum_page_data, "forum-thread": forum_thread_page_data, "canvas": canvas_page_data, "admin": admin_page, "post": post_page_data, "code": code_page_data}
 
 
-def not_found_page(label: str, back: bool = False, status_code: int = 404) -> tuple[dict, dict, str, int]:
-    """The one not-found view; the React app reads it from the preload and renders the same markup."""
-    heading = f'<h1 class="muted">{escape(label)}</h1>'
-    heading = f'<div class="has-back"><a class="back" href="/" aria-label="back">←</a>{heading}</div>' if back else f'{heading}<a href="/">neenerweener</a>'
-    markup = f'<main>{heading}{site_footer(None)}</main>'
-    page = {"kind": "not-found", "label": label, "back": back}
-    return {"page": page}, {"title": "not found" if status_code == 404 else label, "robots": "noindex"}, markup, status_code
-
-
 def timeline_page(before: int | None, profile: dict) -> tuple[dict | None, str, int]:
     try:
         page = list_timeline(before=before, limit=20)
@@ -2202,127 +1919,3 @@ def timeline_page(before: int | None, profile: dict) -> tuple[dict | None, str, 
     return page, timeline_markup(page, profile), 200
 
 
-def summary(html: str, limit: int = 200) -> str:
-    """The start of the first paragraph as plain text, for link previews."""
-    first = re.search(r"<p>(.*?)</p>", html, re.S)
-    text = re.sub(r"<[^>]+>", "", first[1]) if first else ""
-    text = " ".join(unescape(text).split())
-    return text if len(text) <= limit else text[: limit - 1].rsplit(" ", 1)[0] + "…"
-
-
-def timeline_markup(page: dict | None, profile: dict) -> str:
-    """The first timeline page as the client renders it; None means the timeline is unavailable."""
-    entries = page["entries"] if page else []
-    if page is None:
-        content = '<p class="muted">could not load timeline</p>'
-    elif not entries and page["next_cursor"] is None:
-        content = '<p class="muted">nothing here yet</p>'
-    else:
-        items = []
-        avatar = avatar_markup(profile)
-        name = f'<span class="name">{escape(profile["display_name"], quote=False)}</span>'
-        if profile["handle"]:
-            name += f'<span class="handle">@{escape(profile["handle"], quote=False)}</span>'
-        for entry in entries:
-            edited = ""
-            if entry.get("edited_at"):
-                edited_full = escape(full_timestamp(entry["edited_at"], entry["edited_zone"]))
-                edited = (
-                    f'<span aria-hidden="true">·</span><span class="edited" title="{edited_full}">'
-                    f'edited<span class="sr-only"> {edited_full}</span></span>'
-                )
-            created = entry["created_at"]
-            created_utc = utc_datetime(created).isoformat(timespec="milliseconds").replace("+00:00", "Z")
-            created_full = escape(full_timestamp(created, entry["created_zone"]))
-            items.append(
-                f'<article class="timeline-entry" id="entry-{entry["id"]}">{avatar}<div class="entry-main">'
-                f'<header>{name}<span class="when"><span aria-hidden="true">·</span>'
-                f'<a href="#entry-{entry["id"]}" aria-label="{created_full}">'
-                f'<time datetime="{escape(created_utc)}" title="{created_full}">{compact_timestamp(created, page["now"])}</time>'
-                f'</a>{edited}</span></header>'
-                f'<div class="entry-body">{entry["html"]}</div>'
-                f'{media_markup(entry["media"])}'
-                "</div></article>"
-            )
-        content = f'<div class="timeline">{"".join(items)}</div>'
-    if page is not None and page["next_cursor"] is not None:
-        cursor = page["next_cursor"]
-        content += f'<div class="load-more"><a href="/timeline?before={cursor}">load more</a></div>'
-    if page is not None:
-        content += '<p class="sr-only" role="status"></p>'  # the React page's always-mounted status region
-    return f'<main><article><h1>timeline</h1>{content}</article>{site_footer("timeline")}</main>'
-
-
-# A single image keeps its shape up to this height (CSS px); 2 to 4 images fill a grid of fixed cell shapes.
-SINGLE_IMAGE_MAX_HEIGHT = 512
-# Rendered widths for the sizes hints, from frontend/src/index.css (test_media_sizes_follow_the_css checks them):
-# 1rem is 15px, main is at most 52rem wide with 1.25rem side padding, images sit right of the 44px avatar and
-# its 12px gap, a single image is capped at 100% - 2px, and the 2 to 4 image grid has a 1px border and a 2px
-# gap between its two columns.
-PAGE_MAX_WIDTH = 52 * 15  # 780: above this the column stops growing
-SINGLE_GUTTER = 2 * 1.25 * 15 + 44 + 12 + 2  # 95.5: window width minus a single image's widest box
-GRID_SIZES = "(max-width: 780px) calc(50vw - 48.75px), 341.25px"  # (window - 97.5px) / 2, capped at (780 - 97.5) / 2
-
-
-def avatar_markup(profile: dict) -> str:
-    """The poster's 44px picture, or a circle with the initial; Avatar in App.tsx renders the same markup."""
-    if not profile["avatar_id"]:
-        return f'<div class="avatar" aria-hidden="true">{escape(profile["avatar_initial"], quote=False)}</div>'
-    base = f'/media/{escape(profile["avatar_id"])}'
-    return (
-        f'<img class="avatar" sizes="44px" width="44" height="44" alt="" aria-hidden="true" '
-        f'srcset="{base}/sm.webp 96w, {base}/lg.webp 192w" src="{base}/sm.webp">'
-    )
-
-
-def media_markup(media: list[dict]) -> str:
-    """An entry's images like a tweet's; EntryMedia in App.tsx renders the same markup."""
-    if not media:
-        return ""
-    items = []
-    for item in media:
-        width, height = item["width"], item["height"]
-        base = f'/media/{escape(item["id"])}'
-        sm_width = fit(width, height, SM_EDGE)[0]
-        srcset = f"{base}/sm.webp {sm_width}w" + (f", {base}/lg.webp {width}w" if sm_width < width else "")
-        if len(media) == 1:
-            # The width and height attributes reserve the box before the image loads, so nothing shifts.
-            if height > SINGLE_IMAGE_MAX_HEIGHT:
-                width, height = max(1, round(width * SINGLE_IMAGE_MAX_HEIGHT / height)), SINGLE_IMAGE_MAX_HEIGHT
-            # It shows at min(width, window - gutter), so the window width where the cap starts is the breakpoint.
-            sizes = (
-                f"(max-width: {min(width + SINGLE_GUTTER, PAGE_MAX_WIDTH)}px) calc(100vw - {SINGLE_GUTTER}px), "
-                f"{min(width, PAGE_MAX_WIDTH - SINGLE_GUTTER)}px"
-            )
-        else:
-            sizes = GRID_SIZES
-        label = "" if item["alt"] else ' aria-label="open image"'
-        items.append(
-            # React writes srcset and src last; the same order here keeps the two markups equal.
-            f'<a href="{base}/lg.webp"{label}><img sizes="{sizes}" width="{width}" height="{height}" '
-            f'alt="{escape(item["alt"])}" loading="lazy" decoding="async" srcset="{srcset}" src="{base}/sm.webp"></a>'
-        )
-    return f'<div class="media media-{len(media)}">{"".join(items)}</div>'
-
-
-def post_markup(post: dict) -> str:
-    # Mirrors PostPage in App.tsx so the swap to the React page is not visible.
-    tags = "".join(f'<a href="/?tag={url_tag(t)}">#{escape(t)}</a>' for t in post["tags"])
-    return (
-        '<main><article><div class="has-back post-head"><a class="back" href="/" aria-label="back">←</a>'
-        f'<h1>{escape(post["title"])}</h1></div><div class="meta"><span class="tags">{tags}</span></div>'
-        f'<div>{post["html"]}</div></article>{site_footer(None)}</main>'
-    )
-
-
-def fill_index(index: str, preload: dict, head: dict, markup: str, canonical_path: str) -> str:
-    from head import head_tags
-
-    tags = head_tags(preload["page"]["kind"], head, canonical_path)
-    tags += ['<link rel="alternate" type="application/atom+xml" href="/feed.xml" title="Atom feed" />']
-    # "<" escaped so post text cannot close the script tag.
-    data = json.dumps(jsonable_encoder(preload)).replace("<", "\\u003c")
-    tags.append(f'<script id="preload" type="application/json">{data}</script>')
-    index = re.sub(r"<title>.*?</title>", "", index, count=1, flags=re.S)
-    index = index.replace("</head>", "\n".join(tags) + "\n</head>", 1)
-    return re.sub(r'<div id="root">\s*</div>', lambda _: f'<div id="root">{markup}</div>', index, count=1)
