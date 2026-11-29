@@ -17,6 +17,9 @@ export default function ForumThreadPage({ initial, id, after, status: initialSta
   const now = usePageNow(initial?.now);
   const clearTimer = useRef<number | undefined>(undefined);
   const life = useRef<AbortController | undefined>(undefined);
+  const inFlight = useRef(false);
+  // Without server data the first poll sets the cursor; later polls never move it.
+  const loaded = useRef(initial != null);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -24,11 +27,13 @@ export default function ForumThreadPage({ initial, id, after, status: initialSta
     return () => controller.abort();
   }, []);
 
-  useEffect(() => {
-    if (!base) return;
-    const arrived = base.answers.filter((answer) => !seen.current.has(answer.id));
-    base.answers.forEach((answer) => seen.current.add(answer.id));
-    if (initial == null && older.length === 0) setNextAfter(base.answers_next_after);
+  const answers = useMemo(() => {
+    if (!base) return [];
+    const seenIds = new Set<number>();
+    return [...base.answers, ...older].filter((answer) => !seenIds.has(answer.id) && !!seenIds.add(answer.id));
+  }, [base, older]);
+
+  const announce = (arrived: Item[]) => {
     window.clearTimeout(clearTimer.current);
     if (arrived.length) {
       setNewIds(new Set(arrived.map((answer) => answer.id)));
@@ -38,29 +43,54 @@ export default function ForumThreadPage({ initial, id, after, status: initialSta
       setNewIds(new Set());
       setAnnouncement("");
     }
+  };
+
+  // Loads the answers after cursor; live marks them new, as the poll does for the first page.
+  const fetchAfter = (cursor: number, live: boolean) => {
+    // A ref, not state: two activations in the same task both see loading=false.
+    if (inFlight.current) return;
+    inFlight.current = true;
+    setLoading(true);
+    setLoadError(false);
+    fetchWithSignal(`/api/forum/threads/${id}?after=${cursor}`, life.current?.signal)
+      .then((response) => response.ok ? response.json() : Promise.reject())
+      .then((page: Thread) => {
+        if (live) announce(page.answers);
+        setOlder((current) => [...current, ...page.answers]);
+        setNextAfter(page.answers_next_after);
+      })
+      .catch(() => {
+        // Show the retry link at this cursor, also when a live fetch failed at the end of the list.
+        setNextAfter(cursor);
+        setLoadError(true);
+      })
+      .finally(() => {
+        inFlight.current = false;
+        setLoading(false);
+      });
+  };
+
+  useEffect(() => {
+    if (!base) return;
+    const arrived = base.answers.filter((answer) => !seen.current.has(answer.id));
+    base.answers.forEach((answer) => seen.current.add(answer.id));
+    announce(arrived);
+    if (!loaded.current) {
+      loaded.current = true;
+      setNextAfter(base.answers_next_after);
+    } else if (nextAfter === null && base.answers_next_after !== null && answers.length) {
+      // The poll reads only the first page; once the reader has every answer, fetch the ones after the last.
+      // The first page's ETag changes with answer_count, so this runs only when the thread changed.
+      fetchAfter(answers[answers.length - 1].id, true);
+    }
     return () => window.clearTimeout(clearTimer.current);
   }, [base]);
 
-  const answers = useMemo(() => {
-    if (!base) return [];
-    const seenIds = new Set<number>();
-    return [...base.answers, ...older].filter((answer) => !seenIds.has(answer.id) && !!seenIds.add(answer.id));
-  }, [base, older]);
   const list = useScrollAnchor(answers);
 
   const loadMore = (event?: React.MouseEvent<HTMLAnchorElement>) => {
     event?.preventDefault();
-    if (loading || nextAfter === null) return;
-    setLoading(true);
-    setLoadError(false);
-    fetchWithSignal(`/api/forum/threads/${id}?after=${nextAfter}`, life.current?.signal)
-      .then((response) => response.ok ? response.json() : Promise.reject())
-      .then((page: Thread) => {
-        setOlder((current) => [...current, ...page.answers]);
-        setNextAfter(page.answers_next_after);
-      })
-      .catch(() => setLoadError(true))
-      .finally(() => setLoading(false));
+    if (nextAfter !== null) fetchAfter(nextAfter, false);
   };
 
   if (!base) {

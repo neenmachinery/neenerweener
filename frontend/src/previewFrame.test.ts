@@ -1,12 +1,14 @@
 // @vitest-environment jsdom
 import { expect, test } from "vitest";
-import { frame, type FrameRender } from "./previewFrame";
+import type { FrameRender } from "./previewFrame";
 import { previewShell } from "./postPreview";
 
 test("the image tools sit outside the image box and move no layout; with no room above they go below", async () => {
-  document.body.innerHTML = "<main><article></article></main>";
   const token = "t";
-  frame.start({ token, origin: location.origin });
+  // Start the controller the way the frame does: an opaque origin and a start data block, then the module loads.
+  document.body.innerHTML = `<script type="application/json" id="ween-frame-start">${JSON.stringify({ token, origin: location.origin })}</script><main><article></article></main>`;
+  Object.defineProperty(window, "origin", { value: "null", configurable: true });
+  await import("./previewFrame");
   const render: FrameRender = {
     token,
     seq: 1,

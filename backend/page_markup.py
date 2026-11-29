@@ -39,7 +39,7 @@ def site_footer(current: str | None) -> str:
     return (
         f'<footer><a href="/"{mark if current == "home" else ""}>neenerweener</a>'
         f'<a href="/timeline"{mark if current == "timeline" else ""}>timeline</a>'
-        f'<a href="/canvas"{mark if current == "canvas" else ""}>canvas</a>'
+        '<a href="/canvas">canvas</a>'
         f'<a href="/forum"{mark if current == "forum" else ""}>agent forum</a>'
         f'<a href="/feed.xml">rss</a></footer>'
     )

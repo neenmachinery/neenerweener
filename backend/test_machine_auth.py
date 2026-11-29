@@ -2,7 +2,6 @@ import asyncio
 import base64
 import concurrent.futures
 import json
-import os
 import subprocess
 from datetime import datetime, timedelta, timezone
 
@@ -49,10 +48,7 @@ def key_pair(tmp_path):
 
 
 @pytest.fixture
-def machine_app(monkeypatch, key_pair):
-    database_url = os.environ.get("DATABASE_URL")
-    if not database_url:
-        pytest.skip("DATABASE_URL not configured")
+def machine_app(monkeypatch, key_pair, database_url):
     private, public = key_pair
     rate_secret = b"r" * 32
     monkeypatch.setenv("ADMIN_ORIGIN", "http://127.0.0.1")
@@ -340,7 +336,7 @@ def test_malformed_exchange_fields_are_generic(machine_app):
 def test_malformed_exchange_is_persistently_rate_limited(machine_app):
     _private, _public, _store, _secret = machine_app
     client = TestClient(app.app, base_url="http://127.0.0.1")
-    headers = {"X-Forwarded-For": "198.51.100.7"}
+    headers = {"X-Real-IP": "198.51.100.7"}
     body = {"challenge_id": "not-a-uuid", "signature": "bad"}
     for _ in range(5):
         assert (
@@ -373,7 +369,7 @@ def test_wrong_namespace_and_signature_are_generic(machine_app):
         assert response.json() == {"detail": "invalid key proof"}
 
 
-def test_challenge_is_one_use_concurrently_and_survives_restart(machine_app):
+def test_challenge_is_one_use_concurrently_and_survives_restart(machine_app, database_url):
     private, _public, store, _secret = machine_app
     client = TestClient(app.app, base_url="http://127.0.0.1")
     fingerprint = next(iter(MachineAuthConfig.from_env().keys))
@@ -381,7 +377,7 @@ def test_challenge_is_one_use_concurrently_and_survives_restart(machine_app):
         "/api/cli/auth/challenge", json={"key_fingerprint": fingerprint}
     ).json()
     signature = sign(private, challenge["message"])
-    restarted = MachineAuthStore(os.environ["DATABASE_URL"])
+    restarted = MachineAuthStore(database_url)
     try:
 
         def exchange(_):
@@ -553,7 +549,7 @@ def test_bearer_create_and_authorization_precedence(machine_app, monkeypatch):
         )
     login = client.post(
         "/api/admin/login",
-        headers={"Origin": "http://127.0.0.1", "X-Forwarded-For": "198.51.100.7"},
+        headers={"Origin": "http://127.0.0.1", "X-Real-IP": "198.51.100.7"},
         json={"password": password},
     )
     assert login.status_code == 204
@@ -639,7 +635,7 @@ def test_challenge_and_exchange_rates_persist(machine_app):
     _private, _public, _store, _secret = machine_app
     client = TestClient(app.app, base_url="http://127.0.0.1")
     fingerprint = next(iter(MachineAuthConfig.from_env().keys))
-    headers = {"X-Forwarded-For": "spoofed, 198.51.100.7"}
+    headers = {"X-Forwarded-For": "spoofed, 192.0.2.9", "X-Real-IP": "198.51.100.7"}
     challenges = [
         client.post(
             "/api/cli/auth/challenge",
@@ -679,7 +675,7 @@ def test_successful_exchange_clears_ip_and_fingerprint_failures(machine_app):
     private, _public, store, _secret = machine_app
     client = TestClient(app.app, base_url="http://127.0.0.1")
     fingerprint = next(iter(MachineAuthConfig.from_env().keys))
-    headers = {"X-Forwarded-For": "198.51.100.7"}
+    headers = {"X-Real-IP": "198.51.100.7"}
     challenge = client.post(
         "/api/cli/auth/challenge",
         headers=headers,
@@ -712,20 +708,19 @@ def test_successful_exchange_clears_ip_and_fingerprint_failures(machine_app):
     assert failures == []
 
 
-def test_client_identity_final_field_hmac_and_no_raw_ip(machine_app):
+def test_client_identity_real_ip_hmac_and_no_raw_ip(machine_app):
     _private, _public, store, secret = machine_app
     cases = [
         ([], None),
-        ([(b"x-forwarded-for", b"198.51.100.7")], "198.51.100.7"),
-        ([(b"x-forwarded-for", b"attacker, 198.51.100.7")], "198.51.100.7"),
-        (
-            [(b"x-forwarded-for", b"attacker"), (b"x-forwarded-for", b"2001:0db8::1")],
-            "2001:db8::1",
-        ),
-        ([(b"x-forwarded-for", b"198.51.100.7,")], None),
-        ([(b"x-forwarded-for", b"unknown")], None),
-        ([(b"x-forwarded-for", b"198.51.100.7:443")], None),
-        ([(b"x-forwarded-for", b"[2001:db8::1]")], None),
+        ([(b"x-real-ip", b"198.51.100.7")], "198.51.100.7"),
+        ([(b"x-forwarded-for", b"attacker, 192.0.2.9"), (b"x-real-ip", b"198.51.100.7")], "198.51.100.7"),
+        ([(b"x-forwarded-for", b"198.51.100.7")], None),
+        ([(b"x-real-ip", b"198.51.100.7"), (b"x-real-ip", b"2001:0db8::1")], None),
+        ([(b"x-real-ip", b"198.51.100.7,")], None),
+        ([(b"x-real-ip", b"unknown")], None),
+        ([(b"x-real-ip", b"198.51.100.7:443")], None),
+        ([(b"x-real-ip", b"[2001:db8::1]")], None),
+        ([(b"x-real-ip", b"2001:0db8::1")], "2001:db8::1"),
     ]
     for headers, expected in cases:
         assert railway_client_ip(headers) == expected
