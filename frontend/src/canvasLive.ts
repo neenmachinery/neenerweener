@@ -79,6 +79,9 @@ export function drawCanvas(canvas: HTMLCanvasElement, snapshot: CanvasSnapshot, 
   canvas.dataset.drawn = "";
 }
 
+const pollFailed = "live updates are unavailable; retrying";
+const restoreFailed = "live canvas restore failed; retrying";
+
 function delay(milliseconds: number) {
   return new Promise<void>((resolve) => window.setTimeout(resolve, milliseconds));
 }
@@ -157,12 +160,13 @@ export function useCanvasLive(initial: CanvasSnapshot, initialEvents: CanvasEven
           if (!loaded.response.ok || !loaded.data) throw new Error("poll failed");
           catchUp = commitEvents(loaded.data, currentRevision);
         }
-        if (mounted.current) setStatus("");
+        // Clear only the poll's own messages; a status like "replay failed" stays.
+        if (mounted.current) setStatus((value) => value === pollFailed || value === restoreFailed ? "" : value);
         schedule(needsSnapshot.current || catchUp ? 0 : 3000);
       } catch (error) {
         if (!stopped && mode.current === "live" && (error as Error).name !== "AbortError") {
           needsSnapshot.current = true;
-          if (mounted.current) setStatus("live updates are unavailable; retrying");
+          if (mounted.current) setStatus(pollFailed);
           schedule(3000);
         }
       }
@@ -200,7 +204,7 @@ export function useCanvasLive(initial: CanvasSnapshot, initialEvents: CanvasEven
         return true;
       } catch (error) {
         if ((error as Error).name === "AbortError") return false;
-        if (mounted.current) setStatus("live canvas restore failed; retrying");
+        if (mounted.current) setStatus(restoreFailed);
         await delay(250 * (attempt + 1));
       }
     }
