@@ -863,7 +863,8 @@ def test_media_sizes_follow_the_css():
     css = (Path(__file__).parents[1] / "frontend/src/index.css").read_text()
     rem = _css_px(css, r":root \{[^}]*font: ([\d.]+)px/")
     main = re.search(r"\nmain \{([^}]*)\}", css).group(1)
-    page = _css_px(main, r"max-width: ([\d.]+)rem;") * rem
+    assert "max-width: var(--main-width);" in main
+    page = _css_px(css, r":root \{[^}]*--main-width: ([\d.]+)rem;") * rem
     entry = re.search(r"\n\.timeline-entry,\n\.composer \{([^}]*)\}", css).group(1)
     avatar = _css_px(entry, r"grid-template-columns: ([\d.]+)px minmax\(0, 1fr\);") + _css_px(entry, r"column-gap: ([\d.]+)px;")
     padding = 2 * _css_px(main, r"padding: [\d.]+rem ([\d.]+)rem") * rem + avatar
