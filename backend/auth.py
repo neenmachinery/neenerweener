@@ -327,9 +327,6 @@ class AuthStore:
             if row["expires_at"] <= now or not hmac.compare_digest(row["password_hash_identity"], hash_identity(password_hash)):
                 connection.execute(delete(admin_sessions).where(admin_sessions.c.token_digest == digest))
                 return None
-            if not hmac.compare_digest(row["csrf_digest"], token_digest(csrf_token)):
-                connection.execute(delete(admin_sessions).where(admin_sessions.c.token_digest == digest))
-                return None
             return Session(csrf_token, row["expires_at"])
 
     def delete_session(self, token: str) -> None:
