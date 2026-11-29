@@ -13,106 +13,143 @@ const draw = (render: Omit<FrameRender, "token" | "seq" | "focus">) =>
 const rect = (left: number, top: number, width: number, height: number) =>
   ({ left, top, right: left + width, bottom: top + height, width, height }) as DOMRect;
 
-test("the image tools sit outside the image box and move no layout; with no room above they go below", async () => {
-  const render: FrameRender = {
-    token,
-    seq: 1,
+test("the image tools sit outside the image box, move no layout, and are as wide as the image", async () => {
+  draw({
     html: '<p><img src="/media/m1/lg.webp" alt="shot"></p>',
     blocks: 1,
     images: [{ id: "m1", block: 0, standalone: true, width: null }],
     local: {},
-    focus: null,
-  };
-  dispatchEvent(new MessageEvent("message", { data: render, origin: location.origin, source: window }));
+  });
   const box = document.querySelector<HTMLElement>(".ween-image")!;
   // The image stays first in its box, so it sits where it sits on the published page.
   expect([...box.children].map((el) => el.className || el.tagName)).toEqual(["IMG", "ween-tools", "ween-handle"]);
 
-  // Out of the flow, just outside the box: above it by default, below it with .ween-below.
+  // Out of the flow, just outside the box: above it by default, below it with .ween-below. As wide as the box
+  // (at least its widest button, buttons wrap); .ween-end hangs a wider bar past the image's left edge instead.
   const { doc } = await previewShell();
   const rule = /\.ween-tools\{[^}]*\}/.exec(doc)![0];
   expect(rule).toContain("position:absolute");
-  expect(rule).toContain("bottom:100%");
-  expect(doc).toContain(".ween-below .ween-tools{bottom:auto;top:100%");
-
-  // A 30 px bar fits above an image 100 px down the frame, but not above one 10 px down.
-  const tools = box.querySelector<HTMLElement>(".ween-tools")!;
-  Object.defineProperty(tools, "offsetHeight", { value: 30 });
-  let top = 100;
-  box.getBoundingClientRect = () => ({ top }) as DOMRect;
-  box.dispatchEvent(new Event("pointerenter"));
-  expect(box.classList.contains("ween-below")).toBe(false);
-  top = 10;
-  box.dispatchEvent(new FocusEvent("focusin"));
-  expect(box.classList.contains("ween-below")).toBe(true);
+  expect(rule).toContain("left:0;right:0;bottom:100%");
+  expect(rule).toContain("flex-wrap:wrap");
+  expect(rule).toContain("min-width:min-content");
+  expect(rule).not.toContain("max-content");
+  expect(doc).toContain(".ween-tools button{font:12px/1.4 -apple-system,BlinkMacSystemFont,sans-serif;white-space:nowrap;");
+  expect(doc).toContain(".ween-below .ween-tools{bottom:auto;top:100%}");
+  expect(doc).toContain(".ween-inside .ween-tools{bottom:auto;top:0}");
+  expect(doc).toContain(".ween-end .ween-tools{left:auto}");
+  // One bar shows: while the pointer is on an image, a focused other image hides its bar.
+  expect(doc).toContain("article:has(.ween-image:hover) .ween-image:not(:hover) .ween-tools{opacity:0;pointer-events:none}");
 });
 
-test("the tools bar goes below when above it would cover the image in the paragraph or line above", () => {
-  draw({
-    html: '<p><img src="/media/m0/lg.webp" alt="a"></p><p><img src="/media/m1/lg.webp" alt="b"></p>',
-    blocks: 2,
-    images: [
-      { id: "m0", block: 0, standalone: true, width: null },
-      { id: "m1", block: 1, standalone: true, width: null },
-    ],
-    local: {},
-  });
-  const [first, second] = document.querySelectorAll<HTMLElement>(".ween-image");
-  const tools = second.querySelector<HTMLElement>(".ween-tools")!;
-  Object.defineProperty(tools, "offsetHeight", { value: 27 });
-  Object.defineProperty(tools, "offsetWidth", { value: 300 });
-  // The second image starts 15 px under the first (a paragraph gap): a 27 px bar above it would cover 12 px.
-  first.querySelector("img")!.getBoundingClientRect = () => rect(0, 100, 220, 160);
-  second.getBoundingClientRect = () => rect(0, 275, 140, 360);
-  second.querySelector("img")!.getBoundingClientRect = () => rect(0, 275, 140, 360);
-  second.dispatchEvent(new Event("pointerenter"));
-  expect(second.classList.contains("ween-below")).toBe(true);
-
-  // The same image with the first one beside the bar, not under it: the bar stays above.
-  first.querySelector("img")!.getBoundingClientRect = () => rect(320, 100, 220, 160);
-  second.dispatchEvent(new Event("pointerenter"));
-  expect(second.classList.contains("ween-below")).toBe(false);
-});
-
-// Three stacked images 15 px apart: the 27 px bar of the middle one would cover 12 px of an image above and below.
-const stacked = (top: number) => {
-  draw({
-    html: ["m0", "m1", "m2"].map((id) => `<p><img src="/media/${id}/lg.webp" alt="${id}"></p>`).join(""),
-    blocks: 3,
-    images: [0, 1, 2].map((block) => ({ id: `m${block}`, block, standalone: true, width: null })),
-    local: {},
-  });
-  const boxes = [...document.querySelectorAll<HTMLElement>(".ween-image")];
-  boxes.forEach((box, i) => {
-    const r = rect(0, top + i * 175, 140, 160);
-    box.getBoundingClientRect = () => r;
-    box.querySelector("img")!.getBoundingClientRect = () => r;
-  });
-  const tools = boxes[1].querySelector<HTMLElement>(".ween-tools")!;
-  Object.defineProperty(tools, "offsetHeight", { value: 27 });
-  Object.defineProperty(tools, "offsetWidth", { value: 300 });
-  return boxes;
+// The tools bar as the frame CSS draws it (measured in Chromium): as wide as its image but at least its widest
+// button plus padding, its 4 buttons wrapped into rows. Under the old CSS (one max-content row, 286 x 27 px) the
+// same table runs, so it shows what that CSS got wrong.
+const BUTTONS = [87.28, 77.16, 58.84, 50.8];
+const [ROW, GAP, PAD] = [22.8, 4, 4];
+const MIN_BAR = Math.max(...BUTTONS) + 2 * PAD;
+const asWideAsImage = /\.ween-tools\{[^}]*left:0;right:0/.test((await previewShell()).doc);
+const barSize = (imageWidth: number): [number, number] => {
+  if (!asWideAsImage) return [286, 27];
+  const w = Math.max(imageWidth, MIN_BAR);
+  let [rows, line] = [1, -GAP];
+  for (const b of BUTTONS) {
+    if (line + GAP + b > w - 2 * PAD) [rows, line] = [rows + 1, b];
+    else line += GAP + b;
+  }
+  return [Math.round(w), Math.round(rows * ROW + (rows - 1) * GAP + 2 * PAD)];
 };
-const side = (box: HTMLElement) => ["ween-below", "ween-inside"].find((c) => box.classList.contains(c)) ?? "above";
 
-test("when the bar would cover another image both above and below, it sits inside the top of its own image", async () => {
-  const [first, middle] = stacked(100);
-  middle.dispatchEvent(new Event("pointerenter"));
-  expect(side(middle)).toBe("ween-inside");
-  const { doc } = await previewShell();
-  expect(doc).toContain(".ween-inside .ween-tools{bottom:auto;top:0;");
+// The frame at each window width (measured): its width, and the article's left edge and width in it.
+const FRAMES = { 1440: { frame: 795, left: 26, article: 742 }, 390: { frame: 390, left: 19, article: 352 } };
+type Box = [x: number, top: number, width: number, height: number]; // x from the article's left edge, frame px
+type Layout = { name: string; at?: 1440 | 390; images: (article: number) => Box[]; active: number; expect: string; unsatisfiable?: true };
+// Paragraph images sit 15 px apart; a wrapped row line 6 px (the descender under the baseline). Row images share a
+// bottom (baseline aligned, as published).
+const LAYOUTS: Layout[] = [
+  { name: "single", images: () => [[0, 100, 300, 200]], active: 0, expect: "above" },
+  { name: "single at the frame top", images: () => [[0, 10, 300, 200]], active: 0, expect: "below" },
+  { name: "first of 2 stacked", images: () => [[0, 100, 220, 160], [0, 275, 140, 360]], active: 0, expect: "above" },
+  { name: "last of 2 stacked", images: () => [[0, 100, 220, 160], [0, 275, 140, 360]], active: 1, expect: "below" },
+  { name: "middle of 3 stacked", images: () => [[0, 100, 220, 160], [0, 275, 140, 160], [0, 450, 220, 160]], active: 1, expect: "inside" },
+  { name: "first of 2 stacked at the frame top", images: () => [[0, 10, 140, 160], [0, 185, 140, 160]], active: 0, expect: "inside" },
+  { name: "row of 2, first", at: 1440, images: () => [[0, 300, 220, 160], [220, 100, 140, 360]], active: 0, expect: "above" },
+  { name: "row of 2, second", at: 1440, images: () => [[0, 300, 220, 160], [220, 100, 140, 360]], active: 1, expect: "above" },
+  { name: "row of 2 wrapped, first", at: 390, images: () => [[0, 100, 220, 160], [0, 266, 140, 360]], active: 0, expect: "above" },
+  { name: "row of 2 wrapped, second", at: 390, images: () => [[0, 100, 220, 160], [0, 266, 140, 360]], active: 1, expect: "below" },
+  { name: "row of 2 narrow ones, second", images: () => [[0, 100, 140, 180], [140, 100, 140, 180]], active: 1, expect: "above" },
+  { name: "row of 3, narrow middle", at: 1440, images: () => [[0, 120, 220, 160], [220, 100, 140, 180], [360, 120, 220, 160]], active: 1, expect: "above" },
+  { name: "row of 3 wrapped, middle", at: 390, images: () => [[0, 100, 220, 160], [0, 266, 140, 180], [0, 452, 220, 160]], active: 1, expect: "inside" },
+  {
+    name: "stacked over a row, the row's shorter first image",
+    images: (a) => [[0, 100, 220, 160], [Math.min(220, a - 140), 275, 140, 180], [0, 295, Math.min(220, a - 140), 160], [0, 470, 220, 160]],
+    active: 2,
+    expect: "inside",
+  },
+  { name: "narrow", images: () => [[0, 100, 140, 180]], active: 0, expect: "above" },
+  { name: "wide, stacked between two", images: (a) => [[0, 100, 220, 160], [0, 275, a, 300], [0, 590, 220, 160]], active: 1, expect: "inside" },
+  { name: "narrower than the widest button", images: () => [[100, 200, 60, 80]], active: 0, expect: "above" },
+  { name: "narrower than the widest button, at the right edge", images: (a) => [[a - 60, 200, 60, 80]], active: 0, expect: "above end" },
+  // U1: a 40 px image with full-width images 15 px above and below: every place covers one; inside is too short.
+  { name: "U1 tiny image boxed in", images: (a) => [[0, 40, a, 150], [100, 205, 40, 40], [0, 260, a, 150]], active: 1, expect: "above", unsatisfiable: true },
+  // U2: a banner shorter than the bar, images 15 px above and below.
+  { name: "U2 thin banner", images: () => [[0, 100, 300, 200], [0, 315, 340, 20], [0, 350, 300, 200]], active: 1, expect: "above", unsatisfiable: true },
+];
+const INPUTS = ["hover", "focus", "touch"] as const;
+const ROWS = LAYOUTS.flatMap((layout) =>
+  ([1440, 390] as const).filter((at) => (layout.at ?? at) === at).flatMap((at) => INPUTS.map((input) => ({ ...layout, at, input }))),
+);
 
-  // With the first image moved out of the way, above is free again.
-  first.querySelector("img")!.getBoundingClientRect = () => rect(320, 100, 140, 160);
-  middle.dispatchEvent(new Event("pointerenter"));
-  expect(side(middle)).toBe("above");
-});
+test.each(ROWS)("tools bar: $name at $at, $input", ({ images, at, active, expect: expected, unsatisfiable, input }) => {
+  const { frame, left, article } = FRAMES[at];
+  const ids = images(article).map((_, i) => `m${i}`);
+  draw({
+    html: ids.map((id) => `<p><img src="/media/${id}/lg.webp" alt="${id}"></p>`).join(""),
+    blocks: ids.length,
+    images: ids.map((id, block) => ({ id, block, standalone: true, width: null })),
+    local: {},
+  });
+  Object.defineProperty(document.documentElement, "clientWidth", { value: frame, configurable: true });
+  const boxes = [...document.querySelectorAll<HTMLElement>(".ween-image")];
+  const rects = images(article).map(([x, top, width, height]) => rect(left + x, top, width, height));
+  boxes.forEach((box, i) => {
+    box.getBoundingClientRect = () => rects[i];
+    box.querySelector("img")!.getBoundingClientRect = () => rects[i];
+    const [w, h] = barSize(rects[i].width);
+    Object.defineProperties(box.querySelector(".ween-tools"), { offsetWidth: { value: w }, offsetHeight: { value: h } });
+  });
+  const box = boxes[active];
+  const img = box.querySelector("img")!;
+  img.setPointerCapture = () => {};
+  if (input === "hover") box.dispatchEvent(new Event("pointerenter"));
+  if (input === "focus") box.focus();
+  if (input === "touch") {
+    // A tap focuses the image; the move drag it starts ends with the tap.
+    img.dispatchEvent(new PointerEvent("pointerdown", { button: 0, pointerType: "touch" }));
+    img.dispatchEvent(new PointerEvent("pointercancel"));
+    expect(document.activeElement).toBe(box);
+  }
 
-test("with no room above and an image below, the bar sits inside the top of its own image", () => {
-  // The middle image starts 10 px down the frame, so a 27 px bar does not fit above it; below covers the third image.
-  const [, middle] = stacked(-165);
-  middle.dispatchEvent(new Event("focusin"));
-  expect(side(middle)).toBe("ween-inside");
+  // The bar where the classes put it, and what it covers of the other images.
+  const r = rects[active];
+  const [w, h] = barSize(r.width);
+  const bar = (side: string, end: boolean) => rect(end ? r.right - w : r.left, side === "above" ? r.top - h : side === "below" ? r.bottom : r.top, w, h);
+  const covered = (b: DOMRect) =>
+    rects
+      .filter((_, i) => i !== active)
+      .reduce((area, o) => area + Math.max(0, Math.min(b.right, o.right) - Math.max(b.left, o.left)) * Math.max(0, Math.min(b.bottom, o.bottom) - Math.max(b.top, o.top)), 0);
+  const inFrame = (b: DOMRect, side: string) => b.left >= 0 && b.right <= frame && b.top >= -scrollY && (side !== "inside" || h <= r.height);
+  const side = box.classList.contains("ween-below") ? "below" : box.classList.contains("ween-inside") ? "inside" : "above";
+  const end = box.classList.contains("ween-end");
+  const chosen = bar(side, end);
+
+  expect(inFrame(chosen, side), "bar inside the frame").toBe(true);
+  if (unsatisfiable) {
+    const places = ["above", "below", "inside"].flatMap((s) => [false, true].map((e) => [s, bar(s, e)] as const)).filter(([s, b]) => inFrame(b, s));
+    expect(covered(chosen), "the least cover of any place in the frame").toBe(Math.min(...places.map(([, b]) => covered(b))));
+  } else expect(covered(chosen), "px² of other images covered").toBe(0);
+  // Box and bar make one rectangle, so a straight pointer path from the image to a button never leaves the box.
+  if (r.width >= MIN_BAR) expect([chosen.left, chosen.right], "bar spans the image").toEqual([r.left, r.right]);
+  expect([side, ...(end ? ["end"] : [])].join(" ")).toBe(expected);
 });
 
 test("the tools bar has a solid background, so text under it does not show between the buttons", async () => {

@@ -10,11 +10,13 @@ import type { FrameImage, FrameStart } from "./previewFrame";
 const escapeAttr = (s: string) => s.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;");
 const random = () => [...crypto.getRandomValues(new Uint8Array(16))].map((b) => b.toString(16).padStart(2, "0")).join("");
 
-// The controls the frame controller adds around each managed image (previewFrame.ts). The tools bar sits just
-// outside the image box (above it, or below it with .ween-below), so it covers no other image and moves no layout;
-// when both would cover another image it sits inside the top of its own image (.ween-inside). Its
-// padding bridges the gap, so the pointer can reach it without leaving the box's :hover. Its solid background keeps
-// the text it may sit over from showing between the buttons. The box keeps the baseline alignment of an inline
+// The controls the frame controller adds around each managed image (previewFrame.ts). The tools bar is as wide as
+// its image (its buttons wrap), at least as wide as its widest button. It sits just above the image box, below it
+// (.ween-below) or inside its top (.ween-inside); a bar wider than its image hangs past the image's left edge with
+// .ween-end, else past its right edge. place() in previewFrame.ts picks these classes. Out of the flow, it moves no
+// layout. Box and bar make one rectangle, so every straight pointer path from the image to a button keeps the box's
+// :hover. One bar shows: the hovered image's, else the focused one's (a tap focuses the image). Its solid background
+// keeps the text it may sit over from showing between the buttons. The box keeps the baseline alignment of an inline
 // img (an inline-block whose only child is a block sits on its bottom edge), so rows line up as on the published page;
 // in a captioned figure the published img is a block, so there the box is top-aligned and leaves no descender gap.
 const CONTROLLER_CSS = `
@@ -23,11 +25,13 @@ figure>.ween-image{vertical-align:top}
 .ween-image img{display:block;cursor:grab;margin:0}
 .ween-image.ween-dragging img{cursor:grabbing;opacity:.6}
 .ween-image:focus-visible{outline:2px solid var(--accent,Highlight);outline-offset:2px}
-.ween-tools{position:absolute;left:0;bottom:100%;z-index:2;display:flex;flex-wrap:wrap;gap:4px;width:max-content;max-width:calc(100vw - 2.5rem);padding-bottom:4px;border-radius:4px;background:var(--bg,Canvas);opacity:0;pointer-events:none}
-.ween-below .ween-tools{bottom:auto;top:100%;padding:4px 0 0}
-.ween-inside .ween-tools{bottom:auto;top:0;padding:4px}
+.ween-tools{position:absolute;left:0;right:0;bottom:100%;z-index:2;display:flex;flex-wrap:wrap;gap:4px;min-width:min-content;padding:4px;border-radius:4px;background:var(--bg,Canvas);opacity:0;pointer-events:none}
+.ween-below .ween-tools{bottom:auto;top:100%}
+.ween-inside .ween-tools{bottom:auto;top:0}
+.ween-end .ween-tools{left:auto}
 .ween-image:hover .ween-tools,.ween-image:focus-within .ween-tools{opacity:1;pointer-events:auto}
-.ween-tools button{font:12px/1.4 -apple-system,BlinkMacSystemFont,sans-serif;padding:2px 8px;border-radius:4px;border:1px solid color-mix(in srgb,CanvasText 25%,transparent);background:Canvas;color:CanvasText;cursor:pointer}
+article:has(.ween-image:hover) .ween-image:not(:hover) .ween-tools{opacity:0;pointer-events:none}
+.ween-tools button{font:12px/1.4 -apple-system,BlinkMacSystemFont,sans-serif;white-space:nowrap;padding:2px 8px;border-radius:4px;border:1px solid color-mix(in srgb,CanvasText 25%,transparent);background:Canvas;color:CanvasText;cursor:pointer}
 .ween-tools button:disabled{opacity:.45;cursor:default}
 .ween-handle{position:absolute;right:-7px;bottom:-7px;width:14px;height:14px;border-radius:4px;background:var(--accent,Highlight);border:2px solid Canvas;cursor:nwse-resize;touch-action:none}
 .ween-handle:focus-visible{outline:2px solid CanvasText;outline-offset:1px}

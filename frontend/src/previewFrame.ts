@@ -161,24 +161,31 @@ function draw(s: FrameRender) {
       loaded(() => resize(shown() + sign * step(), "width"));
     });
     box.append(tools, handle);
-    // The tools bar sits just above the image, else just below it, else inside the top of its own image: the first
-    // of these that covers no other image (above needs room in the frame). If all three cover one, the least wins.
+    // The one owner of the tools bar's place: the only code that reads its geometry and sets its classes. Candidates:
+    // above, below, inside the top of the image; a bar wider than its image (an image narrower than the widest
+    // button) also tries the same three hung past the image's left edge (.ween-end). The first that stays in the frame
+    // and covers no other image wins, else the least cover. That fails only for an image narrower than the widest
+    // button boxed in by images (U1), or an image shorter than the bar with images just above and below it (U2).
     const place = () => {
+      box.classList.remove("ween-end"); // measure the bar as it is at the start edge: as wide as the image
       const r = box.getBoundingClientRect();
       const [w, h] = [tools.offsetWidth, tools.offsetHeight];
-      const covered = (top: number) =>
-        [...article.querySelectorAll("img")]
-          .filter((other) => other !== img)
-          .map((other) => other.getBoundingClientRect())
-          .reduce((area, o) => area + Math.max(0, Math.min(r.left + w, o.right) - Math.max(r.left, o.left)) * Math.max(0, Math.min(top + h, o.bottom) - Math.max(top, o.top)), 0);
+      const others = [...article.querySelectorAll("img")].filter((other) => other !== img).map((other) => other.getBoundingClientRect());
+      const overlap = (from: number, size: number, start: number, end: number) => Math.max(0, Math.min(from + size, end) - Math.max(from, start));
+      const covered = (left: number, top: number) => others.reduce((area, o) => area + overlap(left, w, o.left, o.right) * overlap(top, h, o.top, o.bottom), 0);
+      const fits = (left: number, side: string | null) =>
+        left >= 0 && left + w <= document.documentElement.clientWidth && (side !== null || r.top + scrollY >= h) && (side !== "ween-inside" || h <= r.height);
       const sides: [string | null, number][] = [
-        [null, r.top + scrollY < h ? Infinity : covered(r.top - h)],
-        ["ween-below", covered(r.bottom)],
-        ["ween-inside", covered(r.top)],
+        [null, r.top - h],
+        ["ween-below", r.bottom],
+        ["ween-inside", r.top],
       ];
-      const [side] = sides.find(([, area]) => area === 0) ?? sides.reduce((best, s) => (s[1] < best[1] ? s : best));
-      box.classList.toggle("ween-below", side === "ween-below");
-      box.classList.toggle("ween-inside", side === "ween-inside");
+      const edges: [boolean, number][] = w > Math.round(r.width) /* offsetWidth is rounded */ ? [[false, r.left], [true, r.right - w]] : [[false, r.left]];
+      const candidates = edges.flatMap(([end, left]) => sides.map(([side, top]) => ({ end, side, area: fits(left, side) ? covered(left, top) : Infinity })));
+      const best = candidates.find((c) => c.area === 0) ?? candidates.reduce((least, c) => (c.area < least.area ? c : least));
+      box.classList.toggle("ween-below", best.side === "ween-below");
+      box.classList.toggle("ween-inside", best.side === "ween-inside");
+      box.classList.toggle("ween-end", best.end);
     };
     box.addEventListener("pointerenter", place);
     box.addEventListener("focusin", place);
