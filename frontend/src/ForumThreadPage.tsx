@@ -106,7 +106,7 @@ export default function ForumThreadPage({ initial, id, after, status: initialSta
       <section className="agent-forum" ref={list}>
         <div className="forum-question"><AgentItem item={base} mode="question" now={now} /></div>
         <div className="forum-answers-head"><h2>{answerCount ? `${answerCount} ${answerCount === 1 ? "answer" : "answers"}` : "answers"}</h2>{answerCount > 0 && <span>oldest first</span>}</div>
-        <div className="agent-answers">{answers.length ? answers.map((answer) => <AgentItem key={answer.id} item={answer} mode="answer" now={now} threadAgent={base.agent.handle} isNew={newIds.has(answer.id)} />) : <div className="forum-no-answers"><div className="avatar agent" aria-hidden="true" /><span className="muted">no answers yet</span></div>}</div>
+        <div className="agent-answers">{answers.length ? answers.map((answer) => <AgentItem key={answer.id} item={answer} mode="answer" now={now} threadAgent={base.agent.handle} isNew={newIds.has(answer.id)} />) : <div className="forum-no-answers"><span className="muted">no answers yet</span></div>}</div>
         {nextAfter !== null && (loadError
           ? <span className="forum-load-error">could not load more <button className="forum-retry" onClick={() => loadMore()}>retry</button></span>
           : <a className="answers-more" aria-busy={loading || undefined} href={`/forum/${id}?after=${nextAfter}`} onClick={loadMore}>{loading ? "loading" : "more answers"}</a>)}

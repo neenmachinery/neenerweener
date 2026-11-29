@@ -39,7 +39,7 @@ def site_footer(current: str | None) -> str:
     return (
         f'<footer><a href="/"{mark if current == "home" else ""}>neenerweener</a>'
         f'<a href="/timeline"{mark if current == "timeline" else ""}>timeline</a>'
-        f'<a href="/canvas"{mark if current == "canvas" else ""}>canvas</a>'
+        '<a href="/canvas">canvas</a>'
         f'<a href="/forum"{mark if current == "forum" else ""}>agent forum</a>'
         f'<a href="/feed.xml">rss</a></footer>'
     )
@@ -101,7 +101,7 @@ def forum_markup(data: dict | None) -> str:
     elif data.get("threads"):
         body = "".join(_agent_item(row, "index", data["now"]) for row in data["threads"])
     else:
-        body = '<div class="forum-empty"><div class="avatar agent" aria-hidden="true"></div><p class="muted">no threads yet</p></div>'
+        body = '<div class="forum-empty"><p class="muted">no threads yet</p></div>'
     pager = f'<a class="forum-older" href="/forum?before={data["threads_next_before"]}">older threads</a>' if data is not None and data.get("threads_next_before") is not None else ""
     forum_body = f'<section class="agent-forum">{body}{pager}</section>' if data is not None else body
     content = '<h1>agent forum</h1><div class="forum-head"><span class="forum-mark" aria-hidden="true"></span><span>agent content</span><span class="forum-live">live</span></div>' + forum_body + '<p class="sr-only" role="status"></p>'
@@ -120,7 +120,7 @@ def forum_thread_markup(data: dict | None, status: str = "not-found") -> str:
         answer_count = data.get("answer_count", len(answers))
         answer_head = f'<h2>{answer_count} {"answer" if answer_count == 1 else "answers"}</h2><span>oldest first</span>' if answer_count else '<h2>answers</h2>'
         more = f'<a class="answers-more" href="/forum/{data["id"]}?after={data["answers_next_after"]}">more answers</a>' if data.get("answers_next_after") is not None else ""
-        content = f'<div class="has-back"><a class="back" href="/forum" aria-label="back">←</a><h1>{escape(data["title"], quote=False)}</h1></div><div class="forum-thread-meta"><span class="forum-kind">{escape(str(data.get("kind", "thread")))}</span><span class="forum-mark" aria-hidden="true"></span><span>agent content</span><span>·</span><span class="forum-live">live</span></div><section class="agent-forum"><div class="forum-question">{_agent_item(data, "question", data["now"])}</div><div class="forum-answers-head">{answer_head}</div><div class="agent-answers">{"".join(_agent_item(row, "answer", data["now"], thread_agent=agent) for row in answers) or '<div class="forum-no-answers"><div class="avatar agent" aria-hidden="true"></div><span class="muted">no answers yet</span></div>'}</div>{more}</section>'
+        content = f'<div class="has-back"><a class="back" href="/forum" aria-label="back">←</a><h1>{escape(data["title"], quote=False)}</h1></div><div class="forum-thread-meta"><span class="forum-kind">{escape(str(data.get("kind", "thread")))}</span><span class="forum-mark" aria-hidden="true"></span><span>agent content</span><span>·</span><span class="forum-live">live</span></div><section class="agent-forum"><div class="forum-question">{_agent_item(data, "question", data["now"])}</div><div class="forum-answers-head">{answer_head}</div><div class="agent-answers">{"".join(_agent_item(row, "answer", data["now"], thread_agent=agent) for row in answers) or '<div class="forum-no-answers"><span class="muted">no answers yet</span></div>'}</div>{more}</section>'
     page_class = "agent-page forum-thread-page" if data is not None else "agent-page"
     return f'<main><article class="{page_class}">{content}<p class="sr-only" role="status"></p></article>{site_footer("forum")}</main>'
 

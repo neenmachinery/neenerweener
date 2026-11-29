@@ -1,4 +1,5 @@
 import asyncio
+import functools
 import json
 import logging
 import os
@@ -34,14 +35,14 @@ from anchors import add_heading_anchors
 from agent_commons import AgentCommonsStore, AgentPrincipal, DuplicateRegistration, InvalidProof as AgentInvalidProof, Throttled as AgentThrottled, public_agent, AGENT_SCOPES, CHALLENGE_SECONDS as AGENT_CHALLENGE_SECONDS, TOKEN_SECONDS as AGENT_TOKEN_SECONDS, WritesPaused
 from canvas import CanvasStore, authorize_canvas_write, png_bytes, snapshot_payload
 from annotations import Annotation, AnnotationStore, AnnotationStoreProtocol, Resolution, Selector, render_with_annotations, resolve, validate_selector
-from forum import ForumStore
+from forum import ForumStore, validate_answer
 from moderation import ModerationStore
 from operations import check_readiness, configure_logging, load_schema_heads
 from page_markup import home_markup, site_footer, forum_markup, forum_thread_markup, url_tag
 import post_images
 from post_catalog import CatalogUnavailable, PostCatalog, PostRedirect
-from untrusted_markdown import extract_plain_text
-from time_format import compact_timestamp, full_timestamp, _utc_datetime
+from untrusted_markdown import UNAVAILABLE, UNAVAILABLE_HTML, extract_plain_text, read_stored
+from time_format import compact_timestamp, full_timestamp, utc_datetime
 import posts
 import routes
 
@@ -568,11 +569,15 @@ async def _bounded_body(request: Request, limit: int) -> bytes:
     return bytes(chunks)
 
 
+def _require_json(request: Request) -> None:
+    if request.headers.get("Content-Type", "").split(";", 1)[0].strip().lower() != "application/json":
+        raise HTTPException(415, "application/json required")
+
+
 async def _bounded_json(
     request: Request, model, *, invalid_status: int = 422, invalid_detail: str = "invalid request", limit: int = MAX_REQUEST_BYTES
 ):
-    if request.headers.get("Content-Type", "").split(";", 1)[0].strip().lower() != "application/json":
-        raise HTTPException(415, "application/json required")
+    _require_json(request)
     body = await _bounded_body(request, limit)
     try:
         return model.model_validate_json(body)
@@ -780,10 +785,19 @@ async def _agent_access(request: Request, action: str) -> AgentPrincipal:
     return principal
 
 
+def _forum_excerpt(body_markdown: str) -> str:
+    if not body_markdown: return ""
+    validate_answer(body_markdown)  # the forum write rule for thread and answer bodies
+    return extract_plain_text(body_markdown, maximum=5000)[:200]
+
+
 def _forum_payload(row: dict) -> dict:
     body_markdown = row.get("body_markdown", "")
     created_at = row.get("created_at")
-    payload = {k: (v.isoformat() if isinstance(v, datetime) else v) for k, v in row.items() if k not in {"body_markdown", "body_html", "agent_id", "handle", "fingerprint", "answers"}} | {"body": row["body_html"], "excerpt": extract_plain_text(body_markdown, maximum=5000)[:200] if body_markdown else ""}
+    excerpt = read_stored("forum answer" if "thread_id" in row else "forum thread", row.get("id"), lambda: _forum_excerpt(body_markdown))
+    # a row that fails today's rules also hides its stored HTML, which older rules rendered
+    body = {"body": UNAVAILABLE_HTML, "excerpt": UNAVAILABLE} if excerpt is None else {"body": row["body_html"], "excerpt": excerpt}
+    payload = {k: (v.isoformat() if isinstance(v, datetime) else v) for k, v in row.items() if k not in {"body_markdown", "body_html", "agent_id", "handle", "fingerprint", "answers"}} | body
     if isinstance(created_at, datetime):
         payload["created_zone"] = created_at.astimezone(TORONTO).tzname()
     return payload | {"agent": public_agent(row.get("handle") or "", row.get("fingerprint") or "")}
@@ -870,8 +884,8 @@ async def admin_forum_action(kind: str, item_id: PositiveInt, action: str, reque
 @app.post("/api/admin/writes")
 async def admin_writes(request: Request, _access: Access = Depends(require_browser_mutation)):
     payload = await _bounded_json(request, ModerationWritesRequest)
-    await asyncio.to_thread(_moderation().writes_action, _agent_store(), payload.enabled)
-    return JSONResponse({"writes_enabled": payload.enabled}, headers={"Cache-Control": "no-store"})
+    stored = await asyncio.to_thread(_moderation().writes_action, _agent_store(), payload.enabled)
+    return JSONResponse({"writes_enabled": stored}, headers={"Cache-Control": "no-store"})
 
 @app.post("/api/cli/auth/challenge", status_code=201)
 async def machine_challenge(request: Request):
@@ -903,33 +917,12 @@ async def machine_challenge(request: Request):
     }
 
 
-async def _reject_machine_proof(request: Request) -> None:
-    try:
-        retry = await asyncio.to_thread(
-            _machine_store().reject_exchange,
-            trusted_client_ip(request),
-            _machine_config(request),
-        )
-    except RuntimeError as exc:
-        raise HTTPException(503, "machine authentication unavailable") from exc
-    except Exception as exc:
-        logger.warning("machine_auth.exchange.storage_unavailable")
-        raise HTTPException(503, "machine authentication unavailable") from exc
-    if retry is not None:
-        raise HTTPException(429, "too many requests", headers={"Retry-After": str(retry)})
-    raise HTTPException(401, "invalid key proof")
-
-
 @app.post("/api/cli/auth/token")
 async def machine_token(request: Request):
-    try:
-        payload = await _bounded_json(request, TokenRequest, invalid_status=401, invalid_detail="invalid key proof")
-    except HTTPException as exc:
-        if exc.status_code == 401:
-            await _reject_machine_proof(request)
-        raise
-    if not payload.signature or len(payload.signature) > 12_000:
-        await _reject_machine_proof(request)
+    # Malformed bodies never reach a verify, so they do not count as failed proofs.
+    payload = await _bounded_json(request, TokenRequest, invalid_status=401, invalid_detail="invalid key proof")
+    if len(payload.signature) > 12_000:
+        raise HTTPException(401, "invalid key proof")
     try:
         token = await asyncio.to_thread(
             _machine_store().exchange,
@@ -986,12 +979,34 @@ LOGIN_VERIFY_WAIT_SECONDS = 2.0
 _LOGIN_VERIFY_SLOTS = threading.BoundedSemaphore(LOGIN_VERIFY_CONCURRENCY)
 
 
-@app.post("/api/admin/login", status_code=204)
-def admin_login(payload: LoginRequest, request: Request, response: Response):
+MAX_LOGIN_JSON_BYTES = 4096
+
+
+def _login_config(request: Request) -> AdminConfig:
     config = _admin_config()
     if not config.origin_valid:
         raise HTTPException(401, "invalid credentials")
     _check_origin(request, config)
+    return config
+
+
+async def _login_body(request: Request) -> LoginRequest:
+    _require_json(request)
+    body = await _bounded_body(request, MAX_LOGIN_JSON_BYTES)
+    try:
+        # json.loads keeps a lone surrogate (as FastAPI did), so it fails later like a wrong password, not as a 422.
+        return LoginRequest.model_validate(json.loads(body))
+    except ValueError as exc:  # bad JSON, bad UTF-8, or a ValidationError
+        raise HTTPException(422, "invalid request") from exc
+
+
+@app.post("/api/admin/login", status_code=204)
+def admin_login(
+    request: Request,
+    response: Response,
+    config: AdminConfig = Depends(_login_config),
+    payload: LoginRequest = Depends(_login_body),  # after the origin check: no body is read before it
+):
     if not config.valid:
         raise HTTPException(401, "invalid credentials")
     if auth_store is None:
@@ -1151,9 +1166,14 @@ async def upload_profile_avatar(
     return {"id": str(asset_id)}
 
 
+async def _profile_body(request: Request) -> ProfileMutation:
+    return await _bounded_json(request, ProfileMutation)
+
+
 @app.patch("/api/admin/profile")
 def update_profile(
-    payload: ProfileMutation, _access: Access = Depends(require_browser_mutation)
+    _access: Access = Depends(require_browser_mutation),
+    payload: ProfileMutation = Depends(_profile_body),  # after access: no body is read before auth
 ):
     try:
         avatar = payload.avatar_id if "avatar_id" in payload.model_fields_set else ...
@@ -1199,11 +1219,15 @@ def get_admin_timeline(
     return _admin_entry(entry)
 
 
+async def _timeline_mutation_body(request: Request) -> TimelineMutation:
+    return await _bounded_json(request, TimelineMutation, limit=MAX_TIMELINE_JSON_BYTES)
+
+
 @app.patch("/api/admin/timeline/{entry_id}")
 def update_admin_timeline(
     entry_id: int,
-    payload: TimelineMutation,
     _access: Access = Depends(require_browser_mutation),
+    payload: TimelineMutation = Depends(_timeline_mutation_body),  # after access: no body is read before auth
 ):
     if entry_id <= 0:
         raise HTTPException(422, "invalid timeline id")
@@ -1513,18 +1537,33 @@ def load(path: Path, draft: bool = False) -> dict | None:
     }
 
 
+_loaded: dict[tuple[Path, bool], tuple[bytes, dict | None]] = {}
+
+
+def load_cached(path: Path, draft: bool = False) -> dict | None:
+    """load(), parsed again only when the file's bytes change, so a dev edit shows on the next request."""
+    try:
+        data = path.read_bytes()
+    except OSError:
+        return load(path, draft)
+    cached = _loaded.get((path, draft))
+    if cached is None or cached[0] != data:
+        cached = _loaded[(path, draft)] = data, load(path, draft)
+    return cached[1]
+
+
 def _published_file_slugs() -> set[str]:
-    return {post["slug"] for path in POSTS_DIR.glob("*.md") if (post := load(path))}
+    return {post["slug"] for path in POSTS_DIR.glob("*.md") if (post := load_cached(path))}
 
 
 def all_posts() -> list[dict]:
-    posts = [p for f in POSTS_DIR.glob("*.md") if (p := load(f))]
+    posts = [p for f in POSTS_DIR.glob("*.md") if (p := load_cached(f))]
     if os.environ.get("SHOW_DRAFTS") == "1":
         published_slugs = {p["slug"] for p in posts}
         # Published posts win when a draft uses the same slug.
         posts += [
             p for f in DRAFTS_DIR.glob("*.md")
-            if (p := load(f, draft=True)) and p["slug"] not in published_slugs
+            if (p := load_cached(f, draft=True)) and p["slug"] not in published_slugs
         ]
     return sorted(posts, key=lambda p: (p["date"] is None, p["date"] or ""), reverse=True)
 
@@ -1537,6 +1576,7 @@ def caption_figures(html: str) -> str:
     return CAPTIONED.sub(r"<figure>\1<figcaption>\2</figcaption></figure>", html)
 
 
+@functools.lru_cache(maxsize=256)  # pure in body; most requests render the same few posts
 def render_post(body: str) -> str:
     return caption_figures(md.render(body, {"heading_anchors": True}))
 
@@ -1567,11 +1607,12 @@ def _get_post_data(slug: str) -> dict | PostRedirect | None:
     if is_file_post and annotation_store is not None:
         try:
             rows = annotation_store.list_for_post(slug)
-            if rows:
-                rendered = caption_figures(render_with_annotations(body, rows, md).html)
         except Exception as exc:
             # Annotations only decorate file posts: without them the post still renders.
             logger.warning("annotation storage unavailable: %s", type(exc).__name__)
+            rows = []
+        if rows:
+            rendered = caption_figures(render_with_annotations(body, rows, md).html)
     return {**post, "html": render_post(body) if rendered is None else rendered}
 
 
@@ -1777,11 +1818,6 @@ def project_files(root: Path) -> list[str]:
     )
 
 
-def code_path_exists(project: str, path: str) -> bool:
-    files = project_files(project_root(project))
-    return not path or path in files or any(file.startswith(path + "/") for file in files)
-
-
 def rewrite_readme_link(project: str, url: str, prefix: str) -> str | None:
     target = posixpath.normpath(posixpath.join(".", url))
     if posixpath.isabs(target) or target == ".." or target.startswith("../"):
@@ -1821,11 +1857,17 @@ def readme_html(project: str, root: Path) -> str | None:
     return md.renderer.render(tokens, md.options, {})
 
 
+@functools.lru_cache(maxsize=64)
+def _project_payload(project: str, root: Path, version: tuple[int, int]) -> dict:
+    return {"name": project, "files": project_files(root), "readme_html": readme_html(project, root)}
+
+
 @app.api_route("/api/code/{project}", methods=["GET", "HEAD"])
-def get_project(project: str):
+def get_project(project: str) -> dict:
     root = project_root(project)
-    files = project_files(root)
-    return {"name": project, "files": files, "readme_html": readme_html(project, root)}
+    # make code-sync renames a fresh directory into place, so the root's inode changes; snapshots are never edited by hand.
+    stat = root.stat()
+    return _project_payload(project, root, (stat.st_ino, stat.st_mtime_ns))
 
 
 @app.api_route("/api/code/{project}/file/{path:path}", methods=["GET", "HEAD"])
@@ -1924,15 +1966,14 @@ def frontend(path: str, request: Request):
     return etag_response(request, content, "text/html", headers, status_code)
 
 
-def render_page(match: tuple[str, dict[str, str], bool] | None, request: Request) -> tuple[dict, dict, str, int]:
+def render_page(match: tuple[str, dict[str, str]] | None, request: Request) -> tuple[dict, dict, str, int]:
     """Preload data (with the page the React app renders), head tags, no-JS markup and status for a matched path."""
     if match is None:
         return not_found_page("not found")
-    kind, params, chrome = match
-    renderer_params = params | ({"chrome": chrome} if kind == "canvas" else {})
-    preload, head, markup, status_code = RENDERERS[kind](request, **renderer_params)
+    kind, params = match
+    preload, head, markup, status_code = RENDERERS[kind](request, **params)
     # A renderer that answers not-found sets its own page.
-    page = {"kind": kind, **params} | ({"chrome": False} if not chrome else {})
+    page = {"kind": kind, **params}
     return {"page": page} | preload, head, markup, status_code
 
 
@@ -1958,7 +1999,7 @@ def timeline_page_data(request: Request) -> tuple[dict, dict, str, int]:
 def canvas_relative_time(value: str | None, now: datetime) -> str:
     if not value:
         return "now"
-    moment = _utc_datetime(value)
+    moment = utc_datetime(value)
     seconds = max(0, (now - moment).total_seconds())
     if seconds < 5:
         return "now"
@@ -1982,7 +2023,7 @@ def _canvas_activity_row(event: dict, palette: list[str], now: datetime) -> str:
     rect = f'<rect width="12" height="12" fill="{color}"></rect>' if color else ""
     swatch = f'<svg class="activity-swatch" width="12" height="12" aria-hidden="true">{rect}</svg>'
     created = event.get("created_at")
-    title = _utc_datetime(created).astimezone(TORONTO).strftime("%B %-d, %Y at %-I:%M %p %Z") if created else ""
+    title = utc_datetime(created).astimezone(TORONTO).strftime("%B %-d, %Y at %-I:%M %p %Z") if created else ""
     return (
         f'<li tabindex="0">{swatch}<span class="activity-who"><b title="{handle}">'
         f'{"region cleared" if clear else handle}</b>{f"<code>{fingerprint}</code>" if not clear else ""}</span>'
@@ -1997,7 +2038,7 @@ def _canvas_activity_markup(events: list[dict], palette: list[str], now: datetim
     return "".join(_canvas_activity_row(event, palette, now) for event in reversed(events[-20:]))
 
 
-def canvas_markup(events: list[dict], snapshot: dict, empty: bool, now: datetime, chrome: bool) -> str:
+def canvas_markup(events: list[dict], snapshot: dict, empty: bool, now: datetime) -> str:
     activity = _canvas_activity_markup(events, snapshot["palette"], now)
     disabled = ' aria-disabled="true"' if empty else ""
     png_href = "" if empty else ' href="/api/canvas.png"'
@@ -2011,10 +2052,10 @@ def canvas_markup(events: list[dict], snapshot: dict, empty: bool, now: datetime
     )
     panel = '<aside id="canvas-activity" class="canvas-panel" aria-labelledby="canvas-activity-title" hidden=""><header><h2 id="canvas-activity-title">recent activity</h2><button type="button" aria-label="close activity">×</button></header><ol class="canvas-activity">' + activity + '</ol></aside>'
     fallback = '<details class="canvas-nojs-activity"><summary>recent activity</summary><ol class="canvas-activity">' + activity + '</ol></details>'
-    return f'<main class="canvas-instrument" data-activity="closed">{instrument}</main>{panel}{fallback}' if not chrome else f'<main>{instrument}{panel}{fallback}{site_footer("canvas")}</main>'
+    return f'<main class="canvas-instrument" data-activity="closed">{instrument}</main>{panel}{fallback}'
 
 
-def canvas_page_data(request: Request, chrome: bool = True) -> tuple[dict, dict, str, int]:
+def canvas_page_data(request: Request) -> tuple[dict, dict, str, int]:
     try:
         revision, pixels = awaitable_canvas_snapshot()
         events = [_canvas_event_json(event) for event in _canvas_store().events(max(0, revision - 20), 20)["events"]]
@@ -2022,7 +2063,7 @@ def canvas_page_data(request: Request, chrome: bool = True) -> tuple[dict, dict,
         revision, pixels, events = 0, bytes([255] * (64 * 64)), []
     snapshot = snapshot_payload(revision, pixels)
     now = utc_now()
-    return {"/api/canvas": snapshot, "/api/canvas/events": {"reset": False, "revision": revision, "events": events}, "canvas_now": now.isoformat()}, {"title": "canvas", "description": "canvas"}, canvas_markup(events, snapshot, all(pixel == 255 for pixel in pixels), now, chrome), 200
+    return {"/api/canvas": snapshot, "/api/canvas/events": {"reset": False, "revision": revision, "events": events}, "canvas_now": now.isoformat()}, {"title": "canvas", "description": "canvas"}, canvas_markup(events, snapshot, all(pixel == 255 for pixel in pixels), now), 200
 
 def _canvas_event_json(event: dict) -> dict:
     return {key: value.isoformat() if isinstance(value, datetime) else str(value) if key == "agent_id" and value is not None else value for key, value in event.items()}
@@ -2066,18 +2107,19 @@ def post_page_data(request: Request, slug: str) -> tuple[dict, dict, str, int]:
 
 def code_page_data(request: Request, project: str, path: str = "") -> tuple[dict, dict, str, int]:
     try:
-        if not code_path_exists(project, path):
-            return not_found_page("file not found")
+        payload = get_project(project)
     except HTTPException as exc:
         return not_found_page(str(exc.detail))
-    root = project_root(project)
+    files = payload["files"]
+    if path and path not in files and not any(file.startswith(path + "/") for file in files):
+        return not_found_page("file not found")
     title = f"{project}" if not path else f"{path} · {project}"
-    readme = readme_html(project, root)
+    readme = payload["readme_html"]
     description = summary(readme) if readme else None
     head = {"title": title}
     if description:
         head["description"] = description
-    return {}, head, "", 200
+    return {f"/api/code/{project}": payload}, head, "", 200
 
 
 def forum_page_data(request: Request) -> tuple[dict, dict, str, int]:
@@ -2169,7 +2211,7 @@ def timeline_markup(page: dict | None, profile: dict) -> str:
                     f'edited<span class="sr-only"> {edited_full}</span></span>'
                 )
             created = entry["created_at"]
-            created_utc = _utc_datetime(created).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+            created_utc = utc_datetime(created).isoformat(timespec="milliseconds").replace("+00:00", "Z")
             created_full = escape(full_timestamp(created, entry["created_zone"]))
             items.append(
                 f'<article class="timeline-entry" id="entry-{entry["id"]}">{avatar}<div class="entry-main">'

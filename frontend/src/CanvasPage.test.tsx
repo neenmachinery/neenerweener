@@ -255,6 +255,19 @@ test("the replay module seeks, stops at the end, resumes after drag, and restore
   expect(document.querySelector("div[data-active]")?.getAttribute("data-active")).toBe("false");
 });
 
+test("blocked localStorage keeps the canvas page working", async () => {
+  mockCanvas();
+  vi.stubGlobal("innerWidth", 1200);
+  const blocked = () => {
+    throw new DOMException("storage blocked", "SecurityError");
+  };
+  vi.stubGlobal("localStorage", { getItem: blocked, setItem: blocked });
+  document.body.innerHTML = '<div id="root"></div>';
+  await act(async () => { root = createRoot(document.getElementById("root")!); root.render(<CanvasPage snapshot={liveSnapshot} />); });
+  await act(async () => document.querySelector<HTMLButtonElement>('[aria-label="show activity"]')!.click());
+  expect(document.querySelector('[aria-label="hide activity"]')).not.toBeNull();
+});
+
 function stubMedia(initial: Record<string, boolean>) {
   const matches = { ...initial };
   const listeners = new Map<string, Set<() => void>>();

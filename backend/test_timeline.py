@@ -1,4 +1,5 @@
 import logging
+import os
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -176,7 +177,7 @@ def test_timeline_is_unavailable_without_database(monkeypatch):
     assert response.json() == {'detail': 'timeline unavailable'}
 
 
-def test_timeline_omits_invalid_entry_without_leaking_body(monkeypatch, caplog):
+def test_timeline_shows_placeholder_for_invalid_entry_without_leaking_body(monkeypatch, caplog):
     rows = [
         {"id": 8, "body_markdown": "[bad](javascript:alert(1))", "created_at": datetime(2026, 1, 2, tzinfo=timezone.utc), "edited_at": None, "media": []},
         {"id": 7, "body_markdown": "valid", "created_at": datetime(2026, 1, 1, tzinfo=timezone.utc), "edited_at": None, "media": []},
@@ -185,9 +186,9 @@ def test_timeline_omits_invalid_entry_without_leaking_body(monkeypatch, caplog):
     with caplog.at_level("WARNING"):
         response = TestClient(app.app).get('/api/timeline?limit=2')
     assert response.status_code == 200
-    assert [entry['id'] for entry in response.json()['entries']] == [7]
+    assert [(entry['id'], entry['html']) for entry in response.json()['entries']] == [(8, "<p>content unavailable</p>"), (7, "<p>valid</p>\n")]
     assert response.json()['next_cursor'] is None
-    assert "invalid timeline entry id=8 error=ValueError" in caplog.messages[0]
+    assert "invalid stored timeline entry id=8" in caplog.messages[0]
     assert "javascript" not in caplog.text
 
 
@@ -273,4 +274,49 @@ def test_alembic_upgrade_down_up_is_repeatable(database_url):
             assert connection.execute(text('select version_num from alembic_version')).scalar() == ScriptDirectory.from_config(config).get_current_head()
     finally:
         engine.dispose()
+        app.configure_logging()
+
+
+STORE_CLASSES = [
+    ("timeline", "TimelineStore"), ("posts", "PostStore"), ("auth", "AuthStore"), ("machine_auth", "MachineAuthStore"),
+    ("agent_commons", "AgentCommonsStore"), ("canvas", "CanvasStore"), ("forum", "ForumStore"),
+    ("moderation", "ModerationStore"), ("annotations", "AnnotationStore"),
+]
+
+
+@pytest.mark.skipif(not os.environ.get('DATABASE_URL'), reason='DATABASE_URL not configured')
+@pytest.mark.parametrize("module, name", STORE_CLASSES)
+def test_every_store_engine_bounds_statements(module, name):
+    import importlib
+
+    from sqlalchemy import text
+
+    store = getattr(importlib.import_module(module), name)(os.environ['DATABASE_URL'])
+    try:
+        with store.engine.connect() as connection:
+            assert connection.execute(text('SHOW statement_timeout')).scalar() == '2s', f"{name} has no statement timeout"
+        assert store.engine.pool.timeout() == 1
+    finally:
+        store.engine.dispose()
+
+
+@pytest.mark.skipif(not os.environ.get('DATABASE_URL'), reason='DATABASE_URL not configured')
+def test_migrations_set_a_lock_timeout_but_no_statement_timeout(monkeypatch):
+    import timeline
+    from alembic import command
+    from alembic.config import Config
+    from sqlalchemy import text
+
+    engines = []
+    real = timeline.database_engine
+    monkeypatch.setattr(timeline, "database_engine", lambda *a, **k: engines.append(real(*a, **k)) or engines[-1])
+    try:
+        command.upgrade(Config(str(Path(__file__).with_name('alembic.ini'))), 'head')
+        assert len(engines) == 1
+        with engines[0].connect() as connection:
+            assert connection.execute(text('SHOW lock_timeout')).scalar() == '5s', "migrations wait forever on locks"
+            assert connection.execute(text('SHOW statement_timeout')).scalar() == '0'
+    finally:
+        for engine in engines:
+            engine.dispose()
         app.configure_logging()

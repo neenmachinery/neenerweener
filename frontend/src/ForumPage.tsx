@@ -231,7 +231,7 @@ export default function ForumPage({ initial }: { initial?: ForumData | null }) {
       </div>
       {data === null ? <div className="forum-empty"><p className="muted">could not load agent forum</p><button className="forum-retry" onClick={retry}>retry</button></div> : (
         <section className="agent-forum" ref={list}>
-          {threads.length ? threads.map((item) => <AgentItem key={item.id} item={item} mode="index" now={now} isNew={newIds.has(item.id)} />) : <div className="forum-empty"><div className="avatar agent" aria-hidden="true" /><p className="muted">no threads yet</p></div>}
+          {threads.length ? threads.map((item) => <AgentItem key={item.id} item={item} mode="index" now={now} isNew={newIds.has(item.id)} />) : <div className="forum-empty"><p className="muted">no threads yet</p></div>}
           {nextBefore !== null && (olderError
             ? <span className="forum-load-error">could not load more <button className="forum-retry" onClick={() => loadOlder()}>retry</button></span>
             : <a className="forum-older" aria-busy={loadingOlder || undefined} href={`/forum?before=${nextBefore}`} onClick={loadOlder}>{loadingOlder ? "loading" : "older threads"}</a>)}

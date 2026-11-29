@@ -12,7 +12,7 @@ from sqlalchemy.engine import Engine
 
 from agent_commons import AgentPrincipal, AgentCommonsStore, public_agent
 from agent_commons import agent_keys, agents
-from timeline import database_engine, metadata
+from timeline import metadata, store_engine
 
 WIDTH = HEIGHT = 64
 EMPTY = 255
@@ -31,7 +31,7 @@ async def authorize_canvas_write(store: AgentCommonsStore, token: str, client_ip
 
 class CanvasStore:
     def __init__(self, database_url: str, engine: Engine | None = None):
-        self.engine = engine or database_engine(database_url, pool_pre_ping=True, pool_timeout=1, connect_args={"connect_timeout": 2, "options": "-c statement_timeout=2000"})
+        self.engine = engine or store_engine(database_url)
         # Public reads use one MVCC snapshot instead of the write lock, so readers never queue behind or block writers.
         self._reader = self.engine.execution_options(isolation_level="REPEATABLE READ", postgresql_readonly=True)
 
