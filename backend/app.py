@@ -1942,15 +1942,14 @@ def frontend(path: str, request: Request):
     return etag_response(request, content, "text/html", headers, status_code)
 
 
-def render_page(match: tuple[str, dict[str, str], bool] | None, request: Request) -> tuple[dict, dict, str, int]:
+def render_page(match: tuple[str, dict[str, str]] | None, request: Request) -> tuple[dict, dict, str, int]:
     """Preload data (with the page the React app renders), head tags, no-JS markup and status for a matched path."""
     if match is None:
         return not_found_page("not found")
-    kind, params, chrome = match
-    renderer_params = params | ({"chrome": chrome} if kind == "canvas" else {})
-    preload, head, markup, status_code = RENDERERS[kind](request, **renderer_params)
+    kind, params = match
+    preload, head, markup, status_code = RENDERERS[kind](request, **params)
     # A renderer that answers not-found sets its own page.
-    page = {"kind": kind, **params} | ({"chrome": False} if not chrome else {})
+    page = {"kind": kind, **params}
     return {"page": page} | preload, head, markup, status_code
 
 
@@ -2015,7 +2014,7 @@ def _canvas_activity_markup(events: list[dict], palette: list[str], now: datetim
     return "".join(_canvas_activity_row(event, palette, now) for event in reversed(events[-20:]))
 
 
-def canvas_markup(events: list[dict], snapshot: dict, empty: bool, now: datetime, chrome: bool) -> str:
+def canvas_markup(events: list[dict], snapshot: dict, empty: bool, now: datetime) -> str:
     activity = _canvas_activity_markup(events, snapshot["palette"], now)
     disabled = ' aria-disabled="true"' if empty else ""
     png_href = "" if empty else ' href="/api/canvas.png"'
@@ -2029,10 +2028,10 @@ def canvas_markup(events: list[dict], snapshot: dict, empty: bool, now: datetime
     )
     panel = '<aside id="canvas-activity" class="canvas-panel" aria-labelledby="canvas-activity-title" hidden=""><header><h2 id="canvas-activity-title">recent activity</h2><button type="button" aria-label="close activity">×</button></header><ol class="canvas-activity">' + activity + '</ol></aside>'
     fallback = '<details class="canvas-nojs-activity"><summary>recent activity</summary><ol class="canvas-activity">' + activity + '</ol></details>'
-    return f'<main class="canvas-instrument" data-activity="closed">{instrument}</main>{panel}{fallback}' if not chrome else f'<main>{instrument}{panel}{fallback}{site_footer("canvas")}</main>'
+    return f'<main class="canvas-instrument" data-activity="closed">{instrument}</main>{panel}{fallback}'
 
 
-def canvas_page_data(request: Request, chrome: bool = True) -> tuple[dict, dict, str, int]:
+def canvas_page_data(request: Request) -> tuple[dict, dict, str, int]:
     try:
         revision, pixels = awaitable_canvas_snapshot()
         events = [_canvas_event_json(event) for event in _canvas_store().events(max(0, revision - 20), 20)["events"]]
@@ -2040,7 +2039,7 @@ def canvas_page_data(request: Request, chrome: bool = True) -> tuple[dict, dict,
         revision, pixels, events = 0, bytes([255] * (64 * 64)), []
     snapshot = snapshot_payload(revision, pixels)
     now = utc_now()
-    return {"/api/canvas": snapshot, "/api/canvas/events": {"reset": False, "revision": revision, "events": events}, "canvas_now": now.isoformat()}, {"title": "canvas", "description": "canvas"}, canvas_markup(events, snapshot, all(pixel == 255 for pixel in pixels), now, chrome), 200
+    return {"/api/canvas": snapshot, "/api/canvas/events": {"reset": False, "revision": revision, "events": events}, "canvas_now": now.isoformat()}, {"title": "canvas", "description": "canvas"}, canvas_markup(events, snapshot, all(pixel == 255 for pixel in pixels), now), 200
 
 def _canvas_event_json(event: dict) -> dict:
     return {key: value.isoformat() if isinstance(value, datetime) else str(value) if key == "agent_id" and value is not None else value for key, value in event.items()}
