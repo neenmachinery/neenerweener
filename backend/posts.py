@@ -222,9 +222,10 @@ def _media_ids(rendered_html: str) -> list[uuid.UUID]:
             asset_id = uuid.UUID(managed.group(1))
         except ValueError as exc:
             raise InvalidAttachment("invalid local media image") from exc
-        if str(asset_id) != managed.group(1).lower() or asset_id in ids:
+        if str(asset_id) != managed.group(1):  # /media/ serves only the canonical form
             raise InvalidAttachment("invalid local media image")
-        ids.append(asset_id)
+        if asset_id not in ids:  # one image shown twice still has one owner row
+            ids.append(asset_id)
     return ids
 
 

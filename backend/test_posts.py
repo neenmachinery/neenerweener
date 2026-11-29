@@ -300,17 +300,64 @@ def test_external_media_path_does_not_reject_a_post(post_store):
     assert post["media"] == []
 
 
-def test_duplicate_or_foreign_media_references_are_rejected(post_store):
+def test_malformed_or_foreign_media_references_are_rejected(post_store):
     asset_id = _asset(post_store)
-    duplicate = f"{_image(asset_id)}\n{_image(asset_id)}"
-    with pytest.raises(InvalidAttachment):
-        post_store.create(title="fixture", slug="duplicate", body_markdown=duplicate)
     with pytest.raises(InvalidAttachment):
         post_store.create(title="fixture", slug="malformed", body_markdown="![](/media/not-an-id/lg.webp)")
+    for label, reference in {
+        "uppercase": str(asset_id).upper(),
+        "moved hyphen": f"{asset_id.hex[:9]}-{asset_id.hex[9:12]}-{asset_id.hex[12:16]}-{asset_id.hex[16:20]}-{asset_id.hex[20:31]}",
+    }.items():
+        with pytest.raises(InvalidAttachment):
+            post_store.create(title="fixture", slug="non-canonical", body_markdown=f"![](/media/{reference}/lg.webp)")
+            pytest.fail(f"{label} id must not attach the asset")
 
     post_store.create(title="fixture", slug="owner", body_markdown=_image(asset_id))
     with pytest.raises(InvalidAttachment):
         post_store.create(title="fixture", slug="other", body_markdown=_image(asset_id))
+
+
+def _owners(store, asset_id):
+    with store.engine.connect() as connection:
+        return connection.execute(
+            select(web_post_media.c.post_id).where(web_post_media.c.asset_id == asset_id)
+        ).scalars().all()
+
+
+def test_a_post_can_use_the_same_image_twice_on_every_save_path(post_store):
+    def twice(asset_id):
+        return f"{_image(asset_id)}\n\n{_image(asset_id)}"
+
+    created = _asset(post_store)
+    try:
+        post = post_store.create(title="fixture", slug="twice", body_markdown=twice(created))
+    except InvalidAttachment:
+        post = None
+    assert post is not None, "a repeated image in one post body must not reject the save"
+    assert post["media"] == [str(created)]
+    assert _owners(post_store, created) == [post["id"]]
+
+    saved = _asset(post_store)
+    post = _update(post_store, post, body_markdown=twice(saved), status="live", published_on="2026-01-01")
+    assert post["media"] == [str(saved)]
+    assert _owners(post_store, saved) == [post["id"]]
+    public, _ = post_store.get_public("twice")
+    assert post_store.renderer(public["body"]).count(f"/media/{saved}/lg.webp") == 2
+
+    restored_revision = post_store.revisions(post["id"])[0]
+    post = _update(post_store, post, body_markdown="no image")
+    assert _owners(post_store, created) == []
+    post = post_store.restore(post["id"], restored_revision["id"], post["version"])
+    assert post["media"] == [str(created)]
+    assert _owners(post_store, created) == [post["id"]]
+
+    deleted = post_store.delete(post["id"], post["version"])
+    post = post_store.restore(post["id"], post_store.revisions(post["id"])[0]["id"], deleted["version"])
+    assert post["media"] == [str(created)]
+    assert _owners(post_store, created) == [post["id"]]
+
+    with pytest.raises(InvalidAttachment):
+        post_store.create(title="fixture", slug="other", body_markdown=twice(created))
 
 
 def test_identical_save_with_reordered_media_is_a_no_op(post_store):
@@ -507,8 +554,18 @@ def test_all_media_attach_paths_share_the_ownership_gate(post_store, path):
         foreign_call()
 
     duplicate = _asset(post_store)
-    with pytest.raises(InvalidAttachment):
-        prepare(duplicate, duplicate=True)()
+    duplicate_call = prepare(duplicate, duplicate=True)
+    if path.startswith("timeline-"):
+        with pytest.raises(InvalidAttachment):
+            duplicate_call()
+        assert not timeline.is_in_use(duplicate)
+    else:  # a post body may show one image twice; the post is still its one owner
+        try:
+            saved = duplicate_call()
+        except InvalidAttachment:
+            saved = None
+        assert saved is not None and saved["media"] == [str(duplicate)], "a repeated image must not reject the post"
+        assert timeline.is_in_use(duplicate)
 
 
 def test_database_constraints_reject_invalid_direct_rows(post_store):
