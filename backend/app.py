@@ -917,33 +917,12 @@ async def machine_challenge(request: Request):
     }
 
 
-async def _reject_machine_proof(request: Request) -> None:
-    try:
-        retry = await asyncio.to_thread(
-            _machine_store().reject_exchange,
-            trusted_client_ip(request),
-            _machine_config(request),
-        )
-    except RuntimeError as exc:
-        raise HTTPException(503, "machine authentication unavailable") from exc
-    except Exception as exc:
-        logger.warning("machine_auth.exchange.storage_unavailable")
-        raise HTTPException(503, "machine authentication unavailable") from exc
-    if retry is not None:
-        raise HTTPException(429, "too many requests", headers={"Retry-After": str(retry)})
-    raise HTTPException(401, "invalid key proof")
-
-
 @app.post("/api/cli/auth/token")
 async def machine_token(request: Request):
-    try:
-        payload = await _bounded_json(request, TokenRequest, invalid_status=401, invalid_detail="invalid key proof")
-    except HTTPException as exc:
-        if exc.status_code == 401:
-            await _reject_machine_proof(request)
-        raise
-    if not payload.signature or len(payload.signature) > 12_000:
-        await _reject_machine_proof(request)
+    # Malformed bodies never reach a verify, so they do not count as failed proofs.
+    payload = await _bounded_json(request, TokenRequest, invalid_status=401, invalid_detail="invalid key proof")
+    if len(payload.signature) > 12_000:
+        raise HTTPException(401, "invalid key proof")
     try:
         token = await asyncio.to_thread(
             _machine_store().exchange,
