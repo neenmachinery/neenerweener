@@ -40,7 +40,7 @@ from sqlalchemy import (
 from sqlalchemy.engine import Engine
 
 from client_identity import railway_client_ip
-from timeline import database_engine, metadata
+from timeline import metadata, store_engine
 
 SESSION_HOURS = 12
 RATE_WINDOW_MINUTES = 15
@@ -279,12 +279,7 @@ class AuthStore:
     """Own all session and login-throttle database state."""
 
     def __init__(self, database_url: str, engine: Engine | None = None):
-        self.engine = engine or database_engine(
-            database_url,
-            pool_pre_ping=True,
-            pool_timeout=1,
-            connect_args={"connect_timeout": 2, "options": "-c statement_timeout=2000"},
-        )
+        self.engine = engine or store_engine(database_url)
 
     def create_session(self, password_hash: str, identity: RateIdentity) -> tuple[str, Session]:
         token = secrets.token_urlsafe(32)

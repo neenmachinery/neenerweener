@@ -108,11 +108,20 @@ export default function CanvasPage({ snapshot: initial, initialEvents = [], init
   const mobileModal = useMedia("(max-width: 899.98px)");
 
   useEffect(() => {
-    const saved = window.innerWidth >= 900 && localStorage.getItem("canvas-activity") === "open";
+    let saved = false;
+    try {
+      saved = window.innerWidth >= 900 && localStorage.getItem("canvas-activity") === "open";
+    } catch {
+      // storage blocked: keep the panel closed
+    }
     if (saved) setActivity(true);
   }, []);
   useEffect(() => {
-    if (window.innerWidth >= 900) localStorage.setItem("canvas-activity", activity ? "open" : "closed");
+    try {
+      if (window.innerWidth >= 900) localStorage.setItem("canvas-activity", activity ? "open" : "closed");
+    } catch {
+      // storage blocked: the choice is not remembered
+    }
   }, [activity]);
   useEffect(() => {
     if (!live.events.length) return;
