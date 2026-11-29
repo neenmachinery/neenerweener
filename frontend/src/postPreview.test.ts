@@ -43,5 +43,7 @@ test("the preview frame lays out the post as the published page does", async () 
   expect(css).toContain("font: 15px/");
   expect(css).toContain("max-width: calc(2.5rem + var(--admin-rail) + var(--admin-inset) + var(--post-frame));");
   const shell = 2.5 * 15 + px("admin-rail") + px("admin-inset") + px("main-width") + 15 + 2;
-  expect(css).toContain(`@media (max-width: ${shell}px) {\n  main.admin-shell:has(> .admin-content > .admin-page:not([hidden]) .post-editor) {\n    display: flex;`);
+  expect(css).toContain(`@media (max-width: ${shell}px) {\n  main.admin-shell:has(> .admin-content > .admin-page:not([hidden]) .post-editor) {\n    display: flex;\n    flex-direction: column;\n    align-items: stretch;`);
+  // Its top bar spans the window, as under 760px (the wide shell's align-items: start would shrink it to its content).
+  expect(css).toContain("main.admin-shell {\n    display: flex;\n    flex-direction: column;\n    align-items: stretch;");
 });

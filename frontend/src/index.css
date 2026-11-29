@@ -820,6 +820,7 @@ main.admin-shell {
   main.admin-shell {
     display: flex;
     flex-direction: column;
+    align-items: stretch;
     padding: 0;
   }
 
@@ -1200,6 +1201,7 @@ main.admin-shell:has(> .admin-content > .admin-page:not([hidden]) .post-editor) 
   main.admin-shell:has(> .admin-content > .admin-page:not([hidden]) .post-editor) {
     display: flex;
     flex-direction: column;
+    align-items: stretch;
     padding: 0;
 
     & .admin-nav:not([hidden]) {
