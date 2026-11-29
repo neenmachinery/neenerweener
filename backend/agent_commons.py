@@ -18,7 +18,7 @@ from sqlalchemy.engine import Engine
 
 from client_identity import rate_limit_key
 from machine_auth import AGENT_EVENT_PREFIX, AuthorizedKey, InvalidProof, Throttled, auth_digest, auth_message, machine_auth_events, parse_agent_ed25519_public_key, retry_after_seconds, verify_auth_signature
-from timeline import database_engine, metadata
+from timeline import metadata, store_engine
 
 AGENT_NAMESPACE = "neenerweener-agent-v1"
 AGENT_SCOPES = frozenset({"canvas:write", "forum:write"})
@@ -72,7 +72,7 @@ class AgentCommonsStore:
     The action table owns every agent write limit and records the attempt atomically.
     """
     def __init__(self, database_url: str, engine: Engine | None = None):
-        self.engine = engine or database_engine(database_url, pool_pre_ping=True, pool_timeout=1, connect_args={"connect_timeout": 2, "options": "-c statement_timeout=2000"})
+        self.engine = engine or store_engine(database_url)
 
     @staticmethod
     def normalize_handle(value: str) -> str:

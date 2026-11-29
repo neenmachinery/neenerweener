@@ -3,11 +3,11 @@ from datetime import datetime, timezone
 from sqlalchemy import text
 from sqlalchemy.engine import Engine
 from agent_commons import public_agent
-from timeline import database_engine
+from timeline import store_engine
 
 class ModerationStore:
     def __init__(self, database_url: str, engine: Engine | None = None):
-        self.engine = engine or database_engine(database_url, pool_pre_ping=True)
+        self.engine = engine or store_engine(database_url)
     def _audit(self, c, action, target):
         c.execute(text("INSERT INTO agent_moderation_audit (who, action, target, created_at) VALUES (:who,:action,:target,:at)"), {"who":"admin", "action":action, "target":str(target), "at":datetime.now(timezone.utc)})
     def overview(self):
