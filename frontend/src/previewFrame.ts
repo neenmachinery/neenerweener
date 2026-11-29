@@ -160,8 +160,8 @@ function draw(s: FrameRender) {
       loaded(() => resize(shown() + sign * step(), "width"));
     });
     box.append(tools, handle);
-    // The tools bar sits just above the image. It goes just below instead when there is no room above it in the
-    // frame, or when above it would cover more of another image (one in the paragraph above, or on the line above).
+    // The tools bar sits just above the image, else just below it, else inside the top of its own image: the first
+    // of these that covers no other image (above needs room in the frame). If all three cover one, the least wins.
     const place = () => {
       const r = box.getBoundingClientRect();
       const [w, h] = [tools.offsetWidth, tools.offsetHeight];
@@ -170,8 +170,14 @@ function draw(s: FrameRender) {
           .filter((other) => other !== img)
           .map((other) => other.getBoundingClientRect())
           .reduce((area, o) => area + Math.max(0, Math.min(r.left + w, o.right) - Math.max(r.left, o.left)) * Math.max(0, Math.min(top + h, o.bottom) - Math.max(top, o.top)), 0);
-      const above = r.top + scrollY < h ? Infinity : covered(r.top - h);
-      box.classList.toggle("ween-below", above > 0 && covered(r.bottom) < above);
+      const sides: [string | null, number][] = [
+        [null, r.top + scrollY < h ? Infinity : covered(r.top - h)],
+        ["ween-below", covered(r.bottom)],
+        ["ween-inside", covered(r.top)],
+      ];
+      const [side] = sides.find(([, area]) => area === 0) ?? sides.reduce((best, s) => (s[1] < best[1] ? s : best));
+      box.classList.toggle("ween-below", side === "ween-below");
+      box.classList.toggle("ween-inside", side === "ween-inside");
     };
     box.addEventListener("pointerenter", place);
     box.addEventListener("focusin", place);

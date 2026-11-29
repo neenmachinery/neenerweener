@@ -74,6 +74,47 @@ test("the tools bar goes below when above it would cover the image in the paragr
   expect(second.classList.contains("ween-below")).toBe(false);
 });
 
+// Three stacked images 15 px apart: the 27 px bar of the middle one would cover 12 px of an image above and below.
+const stacked = (top: number) => {
+  draw({
+    html: ["m0", "m1", "m2"].map((id) => `<p><img src="/media/${id}/lg.webp" alt="${id}"></p>`).join(""),
+    blocks: 3,
+    images: [0, 1, 2].map((block) => ({ id: `m${block}`, block, standalone: true, width: null })),
+    local: {},
+  });
+  const boxes = [...document.querySelectorAll<HTMLElement>(".ween-image")];
+  boxes.forEach((box, i) => {
+    const r = rect(0, top + i * 175, 140, 160);
+    box.getBoundingClientRect = () => r;
+    box.querySelector("img")!.getBoundingClientRect = () => r;
+  });
+  const tools = boxes[1].querySelector<HTMLElement>(".ween-tools")!;
+  Object.defineProperty(tools, "offsetHeight", { value: 27 });
+  Object.defineProperty(tools, "offsetWidth", { value: 300 });
+  return boxes;
+};
+const side = (box: HTMLElement) => ["ween-below", "ween-inside"].find((c) => box.classList.contains(c)) ?? "above";
+
+test("when the bar would cover another image both above and below, it sits inside the top of its own image", async () => {
+  const [first, middle] = stacked(100);
+  middle.dispatchEvent(new Event("pointerenter"));
+  expect(side(middle)).toBe("ween-inside");
+  const { doc } = await previewShell();
+  expect(doc).toContain(".ween-inside .ween-tools{bottom:auto;top:0;");
+
+  // With the first image moved out of the way, above is free again.
+  first.querySelector("img")!.getBoundingClientRect = () => rect(320, 100, 140, 160);
+  middle.dispatchEvent(new Event("pointerenter"));
+  expect(side(middle)).toBe("above");
+});
+
+test("with no room above and an image below, the bar sits inside the top of its own image", () => {
+  // The middle image starts 10 px down the frame, so a 27 px bar does not fit above it; below covers the third image.
+  const [, middle] = stacked(-165);
+  middle.dispatchEvent(new Event("focusin"));
+  expect(side(middle)).toBe("ween-inside");
+});
+
 test("the tools bar has a solid background, so text under it does not show between the buttons", async () => {
   const { doc } = await previewShell();
   const rule = /\.ween-tools\{[^}]*\}/.exec(doc)![0];
