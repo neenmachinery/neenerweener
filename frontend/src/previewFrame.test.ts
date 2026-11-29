@@ -224,3 +224,4 @@ test("a resize drag on an image with no width yet posts the dragged width; a dra
 // X1 (D14 fixes it first): on touch, the tap that shows an image's bar inside the image must not also press the
 // button that appears under the finger; a second, deliberate tap on a button does. Fill in with D14's mechanism.
 test.todo("tools bar: the touch tap that reveals an inside bar presses no button; a second tap on a button does");
+test.todo("tools bar: a keyboard click (detail 0) right after a pointer press elsewhere acts once");
