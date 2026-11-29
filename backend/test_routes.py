@@ -238,6 +238,13 @@ def test_server_admin_pages_equal_the_shared_admin_page_rows():
 
 
 @pytest.mark.parametrize("row", ADMIN_PAGES, ids=[row["path"] for row in ADMIN_PAGES])
+def test_admin_shell_has_a_reload_note_for_a_failed_chunk(site, row):
+    # main.tsx puts this markup back when an admin chunk fails; index.css shows the note only then.
+    markup = re.search(r'<div id="root">(.*)</div></body>', site.get(row["path"]).text, re.S)[1]
+    assert '<p class="muted admin-failed">admin did not load. <a href="">reload</a></p>' in markup
+
+
+@pytest.mark.parametrize("row", ADMIN_PAGES, ids=[row["path"] for row in ADMIN_PAGES])
 def test_admin_page_title_is_sign_in_without_the_hint_and_its_label_with_it(site, row):
     # The hint only picks the title (the sign-in form is the signed-out page); the shell is the same either way.
     titles, shells = [], []

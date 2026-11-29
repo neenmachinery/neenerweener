@@ -1832,9 +1832,11 @@ def admin_page(request: Request, section: str = "") -> tuple[dict, dict, str, in
 
 
 # Mirrors the admin Suspense fallback in App.tsx, so the first paint is already the shell React renders.
+# .admin-failed shows only when main.tsx put this markup back after a render error (a failed admin chunk).
 ADMIN_SHELL = (
     '<main><article class="admin"><div class="admin-head"><h1>admin</h1></div>'
-    '<noscript><p class="muted">the admin panel needs JavaScript</p></noscript></article>'
+    '<noscript><p class="muted">the admin panel needs JavaScript</p></noscript>'
+    '<p class="muted admin-failed">admin did not load. <a href="">reload</a></p></article>'
     f"{site_footer(None)}</main>"
 )
 
