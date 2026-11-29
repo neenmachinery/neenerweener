@@ -302,19 +302,28 @@ def test_external_media_path_does_not_reject_a_post(post_store):
 
 def test_malformed_or_foreign_media_references_are_rejected(post_store):
     asset_id = _asset(post_store)
-    with pytest.raises(InvalidAttachment):
-        post_store.create(title="fixture", slug="malformed", body_markdown="![](/media/not-an-id/lg.webp)")
-    for label, reference in {
-        "uppercase": str(asset_id).upper(),
-        "moved hyphen": f"{asset_id.hex[:9]}-{asset_id.hex[9:12]}-{asset_id.hex[12:16]}-{asset_id.hex[16:20]}-{asset_id.hex[20:31]}",
+    hyphen_moved = f"{asset_id.hex[:9]}-{asset_id.hex[9:12]}-{asset_id.hex[12:16]}-{asset_id.hex[16:20]}-{asset_id.hex[20:31]}"
+    for reference, reason in {
+        "not-an-id": "invalid local media image",
+        str(asset_id).upper(): "image id must be lowercase",
+        hyphen_moved: "invalid local media image",
+        str(uuid.uuid4()): "media asset is unavailable or being swept",
     }.items():
-        with pytest.raises(InvalidAttachment):
+        with pytest.raises(InvalidAttachment) as raised:
             post_store.create(title="fixture", slug="non-canonical", body_markdown=f"![](/media/{reference}/lg.webp)")
-            pytest.fail(f"{label} id must not attach the asset")
+            pytest.fail(f"{reference} must not attach an asset")
+        assert str(raised.value) == reason, reference
 
     post_store.create(title="fixture", slug="owner", body_markdown=_image(asset_id))
-    with pytest.raises(InvalidAttachment):
+    with pytest.raises(InvalidAttachment) as raised:
         post_store.create(title="fixture", slug="other", body_markdown=_image(asset_id))
+    assert str(raised.value) == "image is used elsewhere"
+
+    entry_asset = _asset(post_store)
+    TimelineStore("unused", engine=post_store.engine).create("entry", [(entry_asset, "")])
+    with pytest.raises(InvalidAttachment) as raised:
+        post_store.create(title="fixture", slug="timeline-image", body_markdown=_image(entry_asset))
+    assert str(raised.value) == "image is used elsewhere"
 
 
 def _owners(store, asset_id):

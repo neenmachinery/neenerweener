@@ -114,6 +114,10 @@ class InvalidAttachment(ValueError):
     """An attachment that is unknown, already attached, detached, expired, or malformed."""
 
 
+# Owned by a timeline entry, the profile, or another web post; short and true for each.
+IMAGE_IN_USE = "image is used elsewhere"
+
+
 CONNECT_TIMEOUT_SECONDS = 2
 POOL_TIMEOUT_SECONDS = 1
 STATEMENT_TIMEOUT_MS = 2000
@@ -429,6 +433,11 @@ def _replace_media_ownership(
             .where(media_assets.c.id.in_(new), condition, age, _unused)
         ).scalar_one()
         if attachable != len(new):
+            owned = connection.execute(
+                select(func.count()).select_from(media_assets).where(media_assets.c.id.in_(new), ~_unowned)
+            ).scalar_one()
+            if owned:
+                raise InvalidAttachment(IMAGE_IN_USE)
             raise InvalidAttachment("media asset is unavailable or being swept")
     replace()
     removed = current_set - requested_set
