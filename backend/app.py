@@ -23,15 +23,12 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.security import HTTPBearer
-from markdown_it import MarkdownIt
-from mdit_py_plugins.dollarmath import dollarmath_plugin
 from pydantic import BaseModel, ConfigDict, PositiveInt, ValidationError
 from pygments import highlight as pygments_highlight
 from pygments.formatters import HtmlFormatter
-from pygments.lexers import TextLexer, get_lexer_by_name, get_lexer_for_filename
+from pygments.lexers import TextLexer, get_lexer_for_filename
 from pygments.util import ClassNotFound
 
-from anchors import add_heading_anchors
 from agent_commons import AgentCommonsStore, AgentPrincipal, DuplicateRegistration, InvalidProof as AgentInvalidProof, Throttled as AgentThrottled, public_agent, AGENT_SCOPES, CHALLENGE_SECONDS as AGENT_CHALLENGE_SECONDS, TOKEN_SECONDS as AGENT_TOKEN_SECONDS, WritesPaused
 from canvas import CanvasStore, authorize_canvas_write, png_bytes, snapshot_payload
 from annotations import Annotation, AnnotationStore, AnnotationStoreProtocol, Resolution, Selector, render_with_annotations, resolve, validate_selector
@@ -45,6 +42,7 @@ from untrusted_markdown import UNAVAILABLE, UNAVAILABLE_HTML, extract_plain_text
 from time_format import compact_timestamp, full_timestamp, utc_datetime
 import posts
 import routes
+from post_markdown import caption_figures, md, render_post
 
 POSTS_DIR = Path(os.environ.get("POSTS_DIR", Path(__file__).parent.parent / "posts"))
 DRAFTS_DIR = Path(os.environ.get("DRAFTS_DIR", Path(__file__).parent.parent / "drafts"))
@@ -111,21 +109,6 @@ def route_template(request: Request) -> str:
         return template
     return "<unknown>"
 
-
-def highlight(code: str, lang: str, _attrs) -> str:
-    if lang == "mermaid":
-        return f'<pre class="mermaid">{escape(code)}</pre>'  # the frontend renders these
-    try:
-        lexer = get_lexer_by_name(lang)
-    except ClassNotFound:
-        return ""  # markdown-it falls back to a plain escaped block
-    return pygments_highlight(code, lexer, HtmlFormatter(nowrap=True))
-
-
-# CommonMark + GitHub tables and strikethrough. Raw HTML is on: posts are Henry's own trusted files.
-md = MarkdownIt("commonmark", {"highlight": highlight}).enable(["table", "strikethrough"])
-dollarmath_plugin(md, allow_digits=False)
-md.core.ruler.after("inline", "heading_anchors", add_heading_anchors)
 
 def _load_machine_auth_state() -> tuple[bool, MachineAuthConfig]:
     return os.environ.get("ADMIN_SSH_KEYS") is not None, MachineAuthConfig.from_env()
@@ -1552,19 +1535,6 @@ def all_posts() -> list[dict]:
             if (p := load_cached(f, draft=True)) and p["slug"] not in published_slugs
         ]
     return sorted(posts, key=lambda p: (p["date"] is None, p["date"] or ""), reverse=True)
-
-
-# A paragraph holding only an image with a title, ![alt](src "caption"), becomes a figure with that caption.
-CAPTIONED = re.compile(r'<p>(<img [^>]*?title="([^"]*)"[^>]*>)</p>')
-
-
-def caption_figures(html: str) -> str:
-    return CAPTIONED.sub(r"<figure>\1<figcaption>\2</figcaption></figure>", html)
-
-
-@functools.lru_cache(maxsize=256)  # pure in body; most requests render the same few posts
-def render_post(body: str) -> str:
-    return caption_figures(md.render(body, {"heading_anchors": True}))
 
 
 def _catalog_unavailable(exc: CatalogUnavailable) -> HTTPException:

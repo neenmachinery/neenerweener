@@ -7,6 +7,7 @@ from fastapi import APIRouter, Request
 from fastapi.responses import Response, PlainTextResponse
 
 import app
+import post_markdown
 from cache import etag_response
 
 router = APIRouter()
@@ -35,7 +36,7 @@ def xml_response(request: Request, root: Element, media_type: str) -> Response:
 
 
 def feed_html(body: str, post_url: str) -> str:
-    tokens = app.md.parse(body, {})
+    tokens = post_markdown.md.parse(body, {})
     for token in tokens:
         for item in [token, *(token.children or [])]:
             if item.type in ("html_block", "html_inline"):
@@ -45,8 +46,8 @@ def feed_html(body: str, post_url: str) -> str:
                 if value is None:
                     continue
                 item.attrSet(attribute, urljoin(post_url, value))
-    html = app.md.renderer.render(tokens, app.md.options, {})
-    return app.caption_figures(html)
+    html = post_markdown.md.renderer.render(tokens, post_markdown.md.options, {})
+    return post_markdown.caption_figures(html)
 
 
 @router.api_route("/feed.xml", methods=["GET", "HEAD"])
