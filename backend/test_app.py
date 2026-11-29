@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import app
+import page_markup
 import code_browser
 import file_posts
 from timeline import serialize_entry
@@ -828,7 +829,7 @@ def _image(n: int, width: int = 2048, height: int = 1536, alt: str = "") -> dict
 
 @pytest.mark.parametrize("count", [1, 2, 3, 4])
 def test_entry_images_reserve_their_box_and_load_lazily(count):
-    markup = app.media_markup([_image(n, alt=f"photo {n}") for n in range(count)])
+    markup = page_markup.media_markup([_image(n, alt=f"photo {n}") for n in range(count)])
     assert markup.startswith(f'<div class="media media-{count}">')
     imgs = re.findall(r"<img [^>]*>", markup)
     assert len(imgs) == count
@@ -841,7 +842,7 @@ def test_entry_images_reserve_their_box_and_load_lazily(count):
         assert f'alt="photo {n}"' in img
         # one image: its own shape, at most 512px tall; a grid cell: the stored size, cropped by CSS
         assert ('width="683" height="512"' if count == 1 else 'width="2048" height="1536"') in img
-        assert ('sizes="(max-width: 778.5px) calc(100vw - 95.5px), 683px"' if count == 1 else f'sizes="{app.GRID_SIZES}"') in img
+        assert ('sizes="(max-width: 778.5px) calc(100vw - 95.5px), 683px"' if count == 1 else f'sizes="{page_markup.GRID_SIZES}"') in img
 
 
 def _css_px(css: str, pattern: str) -> float:
@@ -853,7 +854,7 @@ def _css_px(css: str, pattern: str) -> float:
 def test_media_sizes_follow_the_css():
     """The sizes hints are the widths index.css gives the images; a CSS change that moves them fails here."""
     def sizes(media):
-        return re.findall(r'sizes="([^"]*)"', app.media_markup(media))
+        return re.findall(r'sizes="([^"]*)"', page_markup.media_markup(media))
 
     # The images sit right of the 44px avatar and its 12px gap: 18.75px main padding each side + 56 + 2px border.
     assert sizes([_image(1, 2048, 1152)]) == ["(max-width: 780px) calc(100vw - 95.5px), 684.5px"]
@@ -879,7 +880,7 @@ def test_media_sizes_follow_the_css():
 
 
 def test_entry_image_alt_is_escaped_text_and_empty_alt_stays_empty():
-    markup = app.media_markup([_image(1, alt='<script>alert("x")</script> & "q"'), _image(2)])
+    markup = page_markup.media_markup([_image(1, alt='<script>alert("x")</script> & "q"'), _image(2)])
     assert "<script>" not in markup
     assert 'alt="&lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt; &amp; &quot;q&quot;"' in markup
     assert 'alt="" ' in markup
@@ -888,8 +889,8 @@ def test_entry_image_alt_is_escaped_text_and_empty_alt_stays_empty():
 
 
 def test_small_image_has_one_srcset_candidate_and_text_only_entry_has_no_media():
-    assert 'srcset="/media/00000000-0000-4000-8000-000000000001/sm.webp 300w" ' in app.media_markup([_image(1, 300, 200)])
-    assert app.media_markup([]) == ""
+    assert 'srcset="/media/00000000-0000-4000-8000-000000000001/sm.webp 300w" ' in page_markup.media_markup([_image(1, 300, 200)])
+    assert page_markup.media_markup([]) == ""
     page = {"entries": [TEXT_ENTRY], "next_cursor": None, "now": NOW}
     assert 'class="media' not in app.timeline_markup(page, PROFILE)
 
@@ -901,12 +902,12 @@ TIME_CASES = json.loads((Path(__file__).parents[1] / "frontend/src/time_cases.js
 def test_full_time_is_toronto_with_the_serializers_zone(instant, zone, expected):
     entry = serialize_entry({"id": 1, "body_markdown": "x", "created_at": datetime.fromisoformat(instant), "edited_at": None, "media": []})
     assert entry["created_zone"] == zone
-    assert app.full_timestamp(entry["created_at"], entry["created_zone"]) == expected
+    assert page_markup.full_timestamp(entry["created_at"], entry["created_zone"]) == expected
 
 
 @pytest.mark.parametrize(("instant", "now", "expected"), TIME_CASES["compact"])
 def test_compact_time_is_age_then_toronto_date(instant, now, expected):
-    assert app.compact_timestamp(instant, now) == expected
+    assert page_markup.compact_timestamp(instant, now) == expected
 
 
 def test_image_caption():
