@@ -1282,7 +1282,8 @@ def _post_operation(operation):
             detail = "invalid post"
         raise HTTPException(422, detail) from exc
     except posts.InvalidAttachment as exc:
-        raise HTTPException(422, "image unavailable") from exc
+        detail = str(exc) if str(exc) in {posts.IMAGE_IN_USE, posts.IMAGE_ID_NOT_LOWERCASE} else "image unavailable"
+        raise HTTPException(422, detail) from exc
     except ValueError as exc:
         raise HTTPException(422, "invalid post") from exc
     except posts.PostConflict as exc:
