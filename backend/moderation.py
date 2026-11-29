@@ -19,7 +19,7 @@ class ModerationStore:
             audit = c.execute(text("SELECT action, target, created_at FROM agent_moderation_audit ORDER BY id DESC LIMIT 100")).mappings().all()
         def agent(r): return {"id":str(r["id"]), **public_agent(r["handle"], r["fingerprint"] or ""), "created_at":r["created_at"].isoformat(),"banned":r["banned_at"] is not None}
         def content(r): return {"id":r["id"],"thread_id":r.get("thread_id"),"created_at":r["created_at"].isoformat(),"hidden":r["hidden_at"] is not None,"deleted":r["deleted_at"] is not None, **public_agent(r["handle"], r["fingerprint"] or "")}
-        return {"agents":[agent(r) for r in agents],"threads":[content(r)|{"title":r["title"]} for r in threads],"answers":[content(r) for r in answers],"writes_enabled":True if writes is None else writes,"audit":[{"action":r["action"],"target":r["target"],"created_at":r["created_at"].isoformat()} for r in audit]}
+        return {"agents":[agent(r) for r in agents],"threads":[content(r)|{"title":r["title"]} for r in threads],"answers":[content(r) for r in answers],"writes_enabled":writes is True,"audit":[{"action":r["action"],"target":r["target"],"created_at":r["created_at"].isoformat()} for r in audit]}
     def audit(self, action, target):
         with self.engine.begin() as c: self._audit(c, action, target)
 
@@ -33,8 +33,9 @@ class ModerationStore:
 
     def writes_action(self, agent_store, enabled):
         with self.engine.begin() as c:
-            agent_store.set_writes_enabled_in_transaction(c, enabled)
+            stored = agent_store.set_writes_enabled_in_transaction(c, enabled)
             self._audit(c, "resume_writes" if enabled else "pause_writes", "global")
+        return stored
 
     def canvas_clear(self, canvas_store, x, y, width, height):
         with self.engine.begin() as c:
