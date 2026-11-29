@@ -4,13 +4,13 @@ from zoneinfo import ZoneInfo
 TORONTO = ZoneInfo("America/Toronto")
 
 
-def _utc_datetime(value: str) -> datetime:
+def utc_datetime(value: str) -> datetime:
     return datetime.fromisoformat(value).astimezone(timezone.utc)
 
 
 def compact_timestamp(value: str, now: str) -> str:
     """Age against the page's clock, then the Toronto date with the year when needed."""
-    moment, current = _utc_datetime(value), _utc_datetime(now)
+    moment, current = utc_datetime(value), utc_datetime(now)
     seconds = (current - moment).total_seconds()
     if seconds < 60:
         return "now"
@@ -25,4 +25,4 @@ def compact_timestamp(value: str, now: str) -> str:
 
 def full_timestamp(value: str, zone: str) -> str:
     """Toronto wall time; zone is the serializer's EST or EDT for this instant."""
-    return _utc_datetime(value).astimezone(TORONTO).strftime(f"%B %-d, %Y at %-I:%M %p {zone}")
+    return utc_datetime(value).astimezone(TORONTO).strftime(f"%B %-d, %Y at %-I:%M %p {zone}")
