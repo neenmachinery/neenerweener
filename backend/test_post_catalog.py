@@ -7,6 +7,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 import app
+import code_browser
 import file_posts
 from post_catalog import PostCatalog
 
@@ -82,7 +83,7 @@ def _site(tmp_path, monkeypatch, records, redirects=None, file_slug="file-post")
     )
     monkeypatch.setattr(app, "POSTS_DIR", posts)
     monkeypatch.setattr(app, "DRAFTS_DIR", drafts)
-    monkeypatch.setattr(app, "CODE_DIR", code)
+    monkeypatch.setattr(code_browser, "CODE_DIR", code)
     monkeypatch.setattr(app, "FRONTEND_DIST", dist)
     monkeypatch.delenv("SHOW_DRAFTS", raising=False)
     store = PublicStore(records, redirects)

@@ -1,9 +1,7 @@
 import asyncio
-import functools
 import json
 import logging
 import os
-import posixpath
 import re
 import threading
 import time
@@ -23,10 +21,6 @@ from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.security import HTTPBearer
 from pydantic import BaseModel, ConfigDict, PositiveInt, ValidationError
-from pygments import highlight as pygments_highlight
-from pygments.formatters import HtmlFormatter
-from pygments.lexers import TextLexer, get_lexer_for_filename
-from pygments.util import ClassNotFound
 
 from agent_commons import AgentCommonsStore, AgentPrincipal, DuplicateRegistration, InvalidProof as AgentInvalidProof, Throttled as AgentThrottled, public_agent, AGENT_SCOPES, CHALLENGE_SECONDS as AGENT_CHALLENGE_SECONDS, TOKEN_SECONDS as AGENT_TOKEN_SECONDS, WritesPaused
 from canvas import CanvasStore, authorize_canvas_write, png_bytes, snapshot_payload
@@ -41,15 +35,14 @@ from untrusted_markdown import UNAVAILABLE, UNAVAILABLE_HTML, extract_plain_text
 from time_format import compact_timestamp, full_timestamp, utc_datetime
 import posts
 import routes
+from code_browser import contained_file, get_project, router as code_router
 from file_posts import load_cached
 from post_markdown import caption_figures, md, render_post
 
 POSTS_DIR = Path(os.environ.get("POSTS_DIR", Path(__file__).parent.parent / "posts"))
 DRAFTS_DIR = Path(os.environ.get("DRAFTS_DIR", Path(__file__).parent.parent / "drafts"))
-CODE_DIR = Path(os.environ.get("CODE_DIR", Path(__file__).parent.parent / "code"))
 FRONTEND_DIST = Path(os.environ.get("FRONTEND_DIST", Path(__file__).parent.parent / "frontend" / "dist"))
 EXPECTED_SCHEMA_REVISIONS = load_schema_heads(Path(__file__).with_name("alembic.ini"))
-PROJECT = re.compile(r"[a-z0-9-]+")
 from auth import (
     CSRF_HEADER,
     RATE_LIMIT_KEY_ERROR,
@@ -1631,113 +1624,7 @@ def old_favicon():
 app.mount("/images", StaticFiles(directory=POSTS_DIR / "images", check_dir=False), name="images")
 
 
-def contained_file(root: Path, path: str) -> Path | None:
-    """The file at root/path, or None if it is missing or resolves (via .., an absolute path, or a symlink) outside root."""
-    root = root.resolve()
-    try:
-        requested = (root / path).resolve()
-        requested.relative_to(root)
-        return requested if requested.is_file() else None
-    except (OSError, ValueError):  # outside root, a NUL byte, or a name too long for the OS
-        return None
-
-
-def project_root(project: str) -> Path:
-    root = CODE_DIR / project
-    if not PROJECT.fullmatch(project) or not root.is_dir():
-        raise HTTPException(404, "project not found")
-    return root.resolve()
-
-
-def project_file(project: str, path: str) -> Path:
-    file = contained_file(project_root(project), path)
-    if not file:
-        raise HTTPException(404, "file not found")
-    return file
-
-
-def project_files(root: Path) -> list[str]:
-    return sorted(
-        rel for p in root.rglob("*")
-        if contained_file(root, rel := p.relative_to(root).as_posix())
-    )
-
-
-def rewrite_readme_link(project: str, url: str, prefix: str) -> str | None:
-    target = posixpath.normpath(posixpath.join(".", url))
-    if posixpath.isabs(target) or target == ".." or target.startswith("../"):
-        return None
-    return f"{prefix}/{project}/{target}"
-
-
-def _demote_readme_heading_tokens(tokens):
-    for token in tokens:
-        if token.type not in {"heading_open", "heading_close"}:
-            continue
-        source = token.tag[1]
-        token.tag = f"h{min(int(source) + 1, 6)}"
-        if token.type == "heading_open":
-            token.attrSet("class", f"readme-h{source}")
-
-
-def readme_html(project: str, root: Path) -> str | None:
-    readme = contained_file(root, "README.md")
-    if not readme:
-        return None
-    tokens = md.parse(readme.read_text(encoding="utf-8-sig"))
-    # The project name in the page crumbs is the page's one h1, so README headings sit one level below it.
-    _demote_readme_heading_tokens(tokens)
-    # Relative README links point into the snapshot: images load raw bytes, links open the code view.
-    for token in tokens:
-        for child in token.children or []:
-            attr = "src" if child.type == "image" else "href" if child.type == "link_open" else None
-            url = child.attrGet(attr) if attr else None
-            if url and not re.match(r"^([a-z][a-z0-9+.-]*:|/|#)", url, re.I):
-                prefix = "/code-raw" if attr == "src" else "/code"
-                rewritten = rewrite_readme_link(project, url, prefix)
-                if rewritten:
-                    child.attrSet(attr, rewritten)
-                else:
-                    child.attrs.pop(attr, None)
-    return md.renderer.render(tokens, md.options, {})
-
-
-@functools.lru_cache(maxsize=64)
-def _project_payload(project: str, root: Path, version: tuple[int, int]) -> dict:
-    return {"name": project, "files": project_files(root), "readme_html": readme_html(project, root)}
-
-
-@app.api_route("/api/code/{project}", methods=["GET", "HEAD"])
-def get_project(project: str) -> dict:
-    root = project_root(project)
-    # make code-sync renames a fresh directory into place, so the root's inode changes; snapshots are never edited by hand.
-    stat = root.stat()
-    return _project_payload(project, root, (stat.st_ino, stat.st_mtime_ns))
-
-
-@app.api_route("/api/code/{project}/file/{path:path}", methods=["GET", "HEAD"])
-def get_code_file(project: str, path: str):
-    file = project_file(project, path)
-    data = file.read_bytes()
-    try:
-        code = data.decode("utf-8")
-    except UnicodeDecodeError:
-        code = None
-    if code is None or "\0" in code:  # NUL: git's binary check, catches ASCII-only data files
-        return {"path": path, "binary": True}
-    try:
-        lexer = get_lexer_for_filename(file.name, code)
-    except ClassNotFound:
-        lexer = TextLexer()
-    # Pygments closes its spans at each line end, so every line can be wrapped for CSS line numbers.
-    lines = pygments_highlight(code, lexer, HtmlFormatter(nowrap=True)).splitlines()
-    return {"path": path, "html": "".join(f'<span class="line">{line}</span>\n' for line in lines)}
-
-
-@app.api_route("/code-raw/{project}/{path:path}", methods=["GET", "HEAD"])
-def get_code_raw(project: str, path: str):
-    # sandbox: a raw SVG or HTML file opened directly cannot run scripts on the site origin.
-    return FileResponse(project_file(project, path), headers={"Content-Security-Policy": "sandbox"})
+app.include_router(code_router)
 
 
 @app.api_route("/media/{asset_id}/{variant}", methods=["GET", "HEAD"])
