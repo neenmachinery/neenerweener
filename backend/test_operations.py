@@ -393,6 +393,7 @@ def test_security_headers():
     assert response.headers["Referrer-Policy"] == "strict-origin-when-cross-origin"
     assert response.headers["Permissions-Policy"] == "camera=(), geolocation=(), microphone=(), payment=(), usb=()"
     assert response.headers["X-Frame-Options"] == "DENY"
+    assert response.headers["Cross-Origin-Opener-Policy"] == "same-origin"
     assert response.headers["Strict-Transport-Security"] == "max-age=31536000; includeSubDomains"
     assert response.headers["Content-Security-Policy"] == ENFORCED_CSP
     assert response.headers["Reporting-Endpoints"] == 'csp="/api/csp-report"'
@@ -403,7 +404,29 @@ def test_security_headers_cover_page_and_error_responses():
     for path in ("/", "/definitely-not-found"):
         response = client.get(path)
         assert response.headers["X-Frame-Options"] == "DENY"
+        assert response.headers["Cross-Origin-Opener-Policy"] == "same-origin"
         assert response.headers["Strict-Transport-Security"] == "max-age=31536000; includeSubDomains"
+
+
+def test_cross_origin_opener_policy_on_static_and_server_error_responses(tmp_path, monkeypatch):
+    dist = tmp_path / "dist"
+    (dist / "assets").mkdir(parents=True)
+    (dist / "index.html").write_text("<html>app</html>")
+    (dist / "assets" / "x.js").write_text("console.log('x')")
+    monkeypatch.setattr(app, "FRONTEND_DIST", dist)
+
+    def broken():
+        raise RuntimeError("boom")
+
+    c = TestClient(app.app, raise_server_exceptions=False)
+    responses = {path: c.get(path) for path in ("/", "/definitely-not-found", "/assets/x.js")}
+    monkeypatch.setattr(app, "_list_posts_data", broken)
+    responses["/api/posts"] = c.get("/api/posts")
+    statuses = {"/": 200, "/definitely-not-found": 404, "/assets/x.js": 200, "/api/posts": 500}
+    for path, response in responses.items():
+        assert response.status_code == statuses[path], path
+        assert response.headers["Cross-Origin-Opener-Policy"] == "same-origin", path
+        assert response.headers["X-Frame-Options"] == "DENY", path
 
 
 def test_csp_blocks_inline_script_without_breaking_preload(monkeypatch, tmp_path):
