@@ -71,13 +71,15 @@ jobs:
             ssh-keygen -Y verify -f allowed_signers -I smoke -n ween-smoke -s message.sig < message
           '
       - name: Smoke test production image
+        shell: bash
         env:
           POSTGRES_CONTAINER: ${{ job.services.postgres.id }}
           SMOKE_PORT: '8123'
         run: |
           docker exec "$POSTGRES_CONTAINER" createdb -U postgres ween_smoke_test
           password_hash=$(docker run --rm --workdir /app/backend neenerweener:test \
-            .venv/bin/python -c 'import auth; print(auth._PASSWORD_HASHER.hash("smoke"))')
+            .venv/bin/python -c 'import auth; print(auth.hash_password("smoke"))')
+          trap 'echo "--- docker logs smoke"; docker logs smoke || true; docker rm --force smoke > /dev/null || true' EXIT
           docker run --detach --name smoke --network host \
             -e PORT="$SMOKE_PORT" \
             -e DATABASE_URL=postgresql://postgres:postgres@127.0.0.1:5432/ween_smoke_test \
@@ -85,7 +87,6 @@ jobs:
             -e ADMIN_PASSWORD_HASH="$password_hash" \
             -e RATE_LIMIT_KEY="$(openssl rand -hex 16)" \
             neenerweener:test
-          trap 'echo "--- docker logs smoke"; docker logs smoke; docker rm --force smoke > /dev/null' EXIT
           base="http://127.0.0.1:$SMOKE_PORT"
           for attempt in $(seq 60); do
             if curl --silent --fail --max-time 2 "$base/healthz"; then echo; break; fi
