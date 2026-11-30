@@ -268,6 +268,21 @@ def resolve(body: str, rows: Sequence[Annotation]) -> tuple[Resolution, ...]:
     return tuple(results)
 
 
+# Reader-only annotation markup from _annotation_suffix and close_rule: ref numbers,
+# sidenotes and narrow-screen notes. Note text is escaped, so it has no tags.
+_ANNOTATION_EXTRAS = re.compile(
+    r'<sup class="ann-ref-(?:wide|narrow)"[^>]*>.*?</sup>'
+    r'|<span class="sidenote"[^>]*><span class="n"[^>]*>[^<]*</span><span class="sidenote-text">[^<]*</span></span>'
+    r'|<details class="ann-note[^"]*"[^>]*>.*?</details>',
+    re.S,
+)
+
+
+def strip_annotation_markup(rendered: str) -> str:
+    """Rendered post html without the annotation refs and notes, keeping the marked text."""
+    return _ANNOTATION_EXTRAS.sub("", rendered)
+
+
 def _note_html(note: str) -> str:
     return html.escape(note, quote=True)
 

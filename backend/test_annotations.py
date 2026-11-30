@@ -546,3 +546,16 @@ def test_annotated_post_parses_the_body_at_most_twice(monkeypatch):
     monkeypatch.setattr(app, "post_catalog", _Catalog("text"))
     assert 'class="ann-note"' in app._get_post_data("sample")["html"]
     assert len(calls) == 2  # one parse to render with heading anchors, one inside resolve
+
+
+@pytest.mark.parametrize("body, selected, kind", [
+    ("para one two", "one", "paragraph"),
+    ("## heading\n\npara one two", "heading", "heading"),
+], ids=["paragraph", "heading"])
+@pytest.mark.parametrize("note", ["secret aside", "secret aside " * 40], ids=["sidenote", "long-note"])
+def test_post_description_leaves_out_annotation_markup(body, selected, kind, note):
+    from page_markup import summary
+
+    rendered = render_with_annotations(body, [Annotation(1, "sample", Selector(kind, 0, selected), note)]).html
+    assert "secret aside" in rendered
+    assert summary(rendered) == "para one two"
