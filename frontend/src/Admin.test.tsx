@@ -457,7 +457,7 @@ test("remove drops a row and revokes its preview", async () => {
 
 test("a 401 on upload keeps the row as upload failed; after logging in again it blocks post until removed", async () => {
   previews();
-  const fetch = vi.fn(async (url: string) => {
+  const fetch = vi.fn(async (url: string, _init?: RequestInit) => {
     if (url === "/api/admin/session") return ok(session);
     if (url === "/api/timeline") return ok({ entries: [], next_cursor: null, now });
     if (url === "/api/admin/media") return bad(401, "authentication required");
