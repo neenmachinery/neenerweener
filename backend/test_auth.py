@@ -14,6 +14,7 @@ from datetime import datetime, timedelta, timezone
 import app
 import pytest
 from auth import (
+    CLEANUP_BATCH,
     DEVELOPMENT_COOKIE,
     GLOBAL_FAILURE_LIMIT,
     IP_FAILURE_LIMIT,
@@ -25,6 +26,7 @@ from auth import (
     admin_sessions,
     hash_password,
     main,
+    token_digest,
 )
 from fastapi.testclient import TestClient
 from sqlalchemy import delete, event, insert, inspect, select, text, update
@@ -1018,6 +1020,107 @@ def test_session_publish_failure_rolls_back_failure_clear(configured_app):
         sessions = connection.execute(select(admin_sessions)).all()
     assert len(failures) == 2
     assert sessions == []
+
+
+def _seed_stale_and_live_rows(auth_store):
+    now = datetime.now(timezone.utc)
+    live_ip = rate_identity("198.51.100.41")
+    stale_ip = rate_identity("198.51.100.42")
+    with auth_store.engine.begin() as connection:
+        connection.execute(
+            admin_sessions.insert(),
+            [
+                {
+                    "token_digest": b"e" * 32,
+                    "csrf_digest": b"e" * 32,
+                    "expires_at": now - timedelta(minutes=1),
+                    "password_hash_identity": b"e" * 32,
+                },
+                {
+                    "token_digest": b"l" * 32,
+                    "csrf_digest": b"l" * 32,
+                    "expires_at": now + timedelta(hours=1),
+                    "password_hash_identity": b"l" * 32,
+                },
+            ],
+        )
+        connection.execute(
+            admin_login_failures.insert(),
+            [
+                {"bucket_key": stale_ip.ip, "bucket_type": "ip", "window_start": now - timedelta(minutes=16), "failure_count": 3},
+                {"bucket_key": live_ip.ip, "bucket_type": "ip", "window_start": now - timedelta(minutes=5), "failure_count": IP_FAILURE_LIMIT},
+                {"bucket_key": live_ip.global_, "bucket_type": "global", "window_start": now - timedelta(minutes=5), "failure_count": 7},
+            ],
+        )
+    return live_ip, stale_ip
+
+
+def _remaining_rows(auth_store):
+    with auth_store.engine.connect() as connection:
+        sessions = set(connection.execute(select(admin_sessions.c.token_digest)).scalars())
+        failures = {
+            (row["bucket_key"], row["bucket_type"]): row["failure_count"]
+            for row in connection.execute(select(admin_login_failures)).mappings()
+        }
+    return sessions, failures
+
+
+def test_record_failure_deletes_only_expired_sessions_and_ended_windows(configured_app):
+    _, auth_store, _ = configured_app
+    live_ip, stale_ip = _seed_stale_and_live_rows(auth_store)
+    other = rate_identity("198.51.100.43")
+    assert auth_store.record_failure(other) is None
+    sessions, failures = _remaining_rows(auth_store)
+    assert sessions == {b"l" * 32}
+    assert failures == {
+        (live_ip.ip, "ip"): IP_FAILURE_LIMIT,
+        (live_ip.global_, "global"): 8,
+        (other.ip, "ip"): 1,
+    }
+    assert (stale_ip.ip, "ip") not in failures
+    assert auth_store.retry_after(live_ip) is not None, "the in-window IP limit must still hold"
+    assert auth_store.record_failure(live_ip) is not None
+    assert auth_store.retry_after(stale_ip) is None
+
+
+def test_create_session_deletes_only_expired_sessions_and_ended_windows(configured_app):
+    _, auth_store, _ = configured_app
+    live_ip, stale_ip = _seed_stale_and_live_rows(auth_store)
+    token, _session = auth_store.create_session(os.environ["ADMIN_PASSWORD_HASH"], rate_identity("198.51.100.44"))
+    sessions, failures = _remaining_rows(auth_store)
+    assert sessions == {b"l" * 32, token_digest(token)}
+    # The successful login gives back one global reservation.
+    assert failures == {(live_ip.ip, "ip"): IP_FAILURE_LIMIT, (live_ip.global_, "global"): 6}
+    assert auth_store.retry_after(live_ip) is not None
+
+
+def test_cleanup_removes_a_bounded_batch_per_call(configured_app):
+    _, auth_store, _ = configured_app
+    old = datetime.now(timezone.utc) - timedelta(hours=1)
+    with auth_store.engine.begin() as connection:
+        connection.execute(
+            admin_sessions.insert(),
+            [
+                {"token_digest": index.to_bytes(32, "big"), "csrf_digest": b"c" * 32, "expires_at": old, "password_hash_identity": b"p" * 32}
+                for index in range(CLEANUP_BATCH + 50)
+            ],
+        )
+        connection.execute(
+            admin_login_failures.insert(),
+            [
+                {"bucket_key": index.to_bytes(32, "big"), "bucket_type": "ip", "window_start": old, "failure_count": 1}
+                for index in range(CLEANUP_BATCH + 50)
+            ],
+        )
+    identity = rate_identity("198.51.100.45")
+    assert auth_store.record_failure(identity) is None
+    sessions, failures = _remaining_rows(auth_store)
+    assert len(sessions) == 50
+    assert len(failures) == 50 + 2  # the new ip and global rows
+    assert auth_store.record_failure(identity) is None
+    sessions, failures = _remaining_rows(auth_store)
+    assert sessions == set()
+    assert set(failures) == {(identity.ip, "ip"), (identity.global_, "global")}
 
 
 def test_concurrent_failures_cannot_exceed_ip_allowance(configured_app):
