@@ -39,7 +39,7 @@ from sqlalchemy import (
 )
 from sqlalchemy.engine import Engine
 
-from client_identity import railway_client_ip
+from client_identity import railway_rate_ip
 from timeline import metadata, store_engine
 
 SESSION_HOURS = 12
@@ -187,7 +187,7 @@ class RateIdentity:
 
     @classmethod
     def from_headers(cls, secret: bytes, raw_headers: list[tuple[bytes, bytes]]) -> RateIdentity:
-        canonical_ip = railway_client_ip(raw_headers)
+        canonical_ip = railway_rate_ip(raw_headers)
         return cls(
             ip=_rate_bucket(secret, b"ip", canonical_ip.encode("ascii")) if canonical_ip else None,
             account=_rate_bucket(secret, b"account", b"admin"),

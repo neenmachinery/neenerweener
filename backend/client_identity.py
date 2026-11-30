@@ -22,6 +22,27 @@ def railway_client_ip(raw_headers: list[tuple[bytes, bytes]]) -> str | None:
     return ip
 
 
+def railway_rate_ip(raw_headers: list[tuple[bytes, bytes]]) -> str | None:
+    """Per-IP rate-limit identity of the request: `rate_limit_ip` of X-Real-IP, or None."""
+    ip = railway_client_ip(raw_headers)
+    return rate_limit_ip(ip) if ip is not None else None
+
+
+def rate_limit_ip(ip: str) -> str:
+    """Identity for per-IP rate limits: IPv4 as is, IPv6 as its /64 network.
+
+    One host or customer usually controls a whole IPv6 /64, so keying on the full
+    address would give it unlimited buckets. IPv4-mapped IPv6 (::ffff:a.b.c.d) maps to
+    the IPv4 address. Use only for rate limiting; it is not the client's address.
+    """
+    address = ipaddress.ip_address(ip)
+    if isinstance(address, ipaddress.IPv6Address):
+        if address.ipv4_mapped is not None:
+            return address.ipv4_mapped.compressed
+        return ipaddress.ip_network(f"{address.compressed}/64", strict=False).compressed
+    return address.compressed
+
+
 def _parse_real_ip(values: list[bytes]) -> str | None:
     if len(values) != 1:
         return None
