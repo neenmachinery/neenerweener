@@ -131,6 +131,29 @@ def test_http_registration_challenge_token_and_policy_end_to_end(agent_app):
         assert client.post(path, json={}).headers["cache-control"] == "no-store"
 
 
+def test_registration_and_token_hold_one_connection_at_a_time(agent_app):
+    # The stores share one bounded pool; a path that checks out a second connection while holding one
+    # (e.g. while it holds the auth advisory lock) can starve the whole pool.
+    from sqlalchemy import event
+
+    client, store, private, public = agent_app
+    held = []; peak = [0]
+
+    def checkout(*_args):
+        held.append(1); peak[0] = max(peak[0], len(held))
+
+    def checkin(*_args):
+        held.pop()
+
+    event.listen(store.engine, "checkout", checkout); event.listen(store.engine, "checkin", checkin)
+    try:
+        identity = register(client, private, public)
+        authenticate(client, store, private, identity["fingerprint"])
+    finally:
+        event.remove(store.engine, "checkout", checkout); event.remove(store.engine, "checkin", checkin)
+    assert peak[0] == 1
+
+
 def test_token_with_stale_scope_is_rejected(agent_app):
     client, store, _private, _public = agent_app
     identity = register(client, _private, _public, "stale_scope_agent")

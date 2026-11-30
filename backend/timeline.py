@@ -120,10 +120,10 @@ IMAGE_IN_USE = "image is used elsewhere"
 
 CONNECT_TIMEOUT_SECONDS = 2
 POOL_TIMEOUT_SECONDS = 1
-# One engine serves every request-serving store (see app.py), so these bound the whole process:
-# at most 20 connections, well under Postgres's default max_connections of 100 even with an old and a
-# new container overlapping during a deploy, and enough for the requests that hold a connection at once
-# (queries are capped at STATEMENT_TIMEOUT_MS; a request that waits POOL_TIMEOUT_SECONDS fails with 503).
+# app.py shares one store_engine across every request-serving store, so these bound the whole process at
+# 20 connections: well under Postgres's default max_connections of 100, even with an old and a new
+# container overlapping during a deploy. A request that finds the pool full for POOL_TIMEOUT_SECONDS
+# gets an error instead of queueing; code holding a connection must not check out a second one.
 POOL_SIZE = 10
 MAX_OVERFLOW = 10
 STATEMENT_TIMEOUT_MS = 2000

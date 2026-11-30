@@ -120,10 +120,7 @@ async def lifespan(_app):
     elif media_config.complete and media_store is None:
         media_store = await asyncio.to_thread(S3MediaStore, media_config)
     yield
-    for store in (
-        timeline_store, auth_store, machine_auth_store, agent_commons_store, canvas_store,
-        moderation_store, forum_store, annotation_store, post_store,
-    ):
+    for store in _db_stores():
         # A store on the shared engine must not dispose it under the others; it is disposed once below.
         if store is not None and (shared_engine is None or getattr(store, "engine", None) is not shared_engine):
             await asyncio.to_thread(store.close)
@@ -160,6 +157,16 @@ annotation_store: AnnotationStoreProtocol | None = (
 machine_auth_store: MachineAuthStore | None = (
     MachineAuthStore(os.environ["DATABASE_URL"], engine=shared_engine) if shared_engine is not None else None
 )
+
+
+def _db_stores() -> list:
+    """Every database-backed store, in shutdown order; each must be built on shared_engine."""
+    return [
+        timeline_store, auth_store, machine_auth_store, agent_commons_store, canvas_store,
+        moderation_store, forum_store, annotation_store, post_store,
+    ]
+
+
 post_catalog = PostCatalog(lambda: all_posts(), post_store)
 media_store: MediaStore | None = None  # set at startup when all MEDIA_* variables are present
 

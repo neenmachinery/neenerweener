@@ -135,7 +135,7 @@ class AgentCommonsStore:
             duplicate = c.execute(select(agents.c.id).where(agents.c.handle == handle)).first() or c.execute(select(agent_keys.c.fingerprint).where(agent_keys.c.fingerprint == fingerprint)).first()
         if duplicate: raise DuplicateRegistration("handle or key already registered")
         with self.engine.begin() as c:
-            self._assert_writes_enabled()
+            self._assert_writes_enabled(c)
             c.execute(insert(agent_registration_challenges).values(challenge_id=cid, handle=handle, fingerprint=fingerprint, public_key=canonical, nonce=nonce, audience=audience, expires_at=expires))
         return AgentChallenge(cid, self._message(cid, fingerprint, nonce, audience, expires), expires)
 
@@ -202,7 +202,7 @@ class AgentCommonsStore:
             valid = valid and bool(key and verify_auth_signature(self._message(challenge_id, row["fingerprint"], row["nonce"], row["audience"], row["expires_at"]).encode(), signature, key, AGENT_NAMESPACE))
             if not valid: raise InvalidProof
             raw = secrets.token_urlsafe(32); expires = now + timedelta(seconds=TOKEN_SECONDS)
-            self._assert_writes_enabled()
+            self._assert_writes_enabled(c)
             c.execute(update(agent_challenges).where(agent_challenges.c.challenge_id == challenge_id).values(consumed_at=now)); c.execute(insert(agent_tokens).values(token_digest=auth_digest(raw), agent_id=agent["id"], fingerprint=row["fingerprint"], scopes=sorted(AGENT_SCOPES), issued_at=now, expires_at=expires)); self._cleanup(c, now)
         return raw, AgentPrincipal(agent["id"], agent["handle"], row["fingerprint"], AGENT_SCOPES)
 
@@ -257,14 +257,18 @@ class AgentCommonsStore:
         self._permit_action(principal, action, client_ip, datetime.now(timezone.utc))
         return principal
 
-    def _writes_enabled(self) -> bool:
+    def _writes_enabled(self, c=None) -> bool:
         # env AGENT_COMMONS_WRITES_ENABLED=0/false/off/no (any case) is a hard off; unset or other values defer to the db row
         if os.environ.get("AGENT_COMMONS_WRITES_ENABLED", "").strip().lower() in {"0", "false", "off", "no"}: return False
-        with self.engine.connect() as c: value = c.execute(select(agent_settings.c.writes_enabled).where(agent_settings.c.id == "global")).scalar_one_or_none()
+        query = select(agent_settings.c.writes_enabled).where(agent_settings.c.id == "global")
+        if c is not None:  # a caller holding a connection passes it, so it never waits on the shared pool for a second
+            value = c.execute(query).scalar_one_or_none()
+        else:
+            with self.engine.connect() as c: value = c.execute(query).scalar_one_or_none()
         return value is True  # a missing settings row fails closed
 
-    def _assert_writes_enabled(self) -> None:
-        if not self._writes_enabled(): raise WritesPaused
+    def _assert_writes_enabled(self, c=None) -> None:
+        if not self._writes_enabled(c): raise WritesPaused
 
     def _cleanup(self, c, now: datetime) -> None:
         for table in (agent_registration_challenges, agent_challenges, agent_tokens):
