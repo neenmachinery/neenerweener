@@ -166,6 +166,26 @@ def test_soft_delete_and_revision_restore_make_post_a_draft(post_store):
     ]
 
 
+def test_slug_holders_describe_old_current_and_deleted_slugs(post_store):
+    renamed = post_store.create(title="renamed", slug="slug-a", body_markdown="body")
+    renamed = _update(post_store, renamed, slug="slug-b", status="live")
+    removed = post_store.create(title="removed", slug="slug-c", body_markdown="body")
+    post_store.delete(removed["id"], removed["version"])
+
+    assert post_store.slug_holders([]) == []
+    assert post_store.slug_holders(["slug-c", "slug-b", "slug-a", "unknown"]) == [
+        {"slug": "slug-a", "post_id": renamed["id"], "current_slug": "slug-b", "current": False, "status": "live", "deleted": False},
+        {"slug": "slug-b", "post_id": renamed["id"], "current_slug": "slug-b", "current": True, "status": "live", "deleted": False},
+        {"slug": "slug-c", "post_id": removed["id"], "current_slug": "slug-c", "current": True, "status": "draft", "deleted": True},
+    ]
+
+    post_store.delete(renamed["id"], renamed["version"])
+    assert [(holder["slug"], holder["deleted"]) for holder in post_store.slug_holders(["slug-a", "slug-b"])] == [
+        ("slug-a", True),
+        ("slug-b", True),
+    ]
+
+
 def test_public_reads_exclude_drafts_and_deleted_posts_and_resolve_redirects(post_store):
     draft = post_store.create(title="draft fixture", slug="draft-fixture", body_markdown="draft body")
     live = post_store.create(title="live fixture", slug="first-live", body_markdown="live body")

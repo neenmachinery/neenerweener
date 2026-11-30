@@ -29,7 +29,7 @@ from moderation import ModerationStore
 from operations import check_readiness, configure_logging, load_schema_heads
 from page_markup import fill_index, forum_markup, forum_thread_markup, home_markup, not_found_page, post_markup, site_footer, summary, timeline_markup
 import post_images
-from post_catalog import CatalogUnavailable, PostCatalog, PostRedirect
+from post_catalog import CatalogUnavailable, PostCatalog, PostRedirect, describe_conflict
 from untrusted_markdown import UNAVAILABLE, UNAVAILABLE_HTML, extract_plain_text, read_stored
 from time_format import utc_datetime
 import posts
@@ -171,11 +171,14 @@ media_store: MediaStore | None = None  # set at startup when all MEDIA_* variabl
 
 def require_post_catalog_ready() -> None:
     try:
-        conflicts = post_catalog.conflicts()
+        conflicts = post_catalog.conflict_details()
     except CatalogUnavailable as exc:
         raise RuntimeError("post catalog preflight failed: database unavailable") from exc
     if conflicts:
-        raise RuntimeError(f"post catalog preflight failed: conflicting slug {conflicts[0]}")
+        raise RuntimeError(
+            "post catalog preflight failed: file posts use slugs held by web posts (rename the file post): "
+            + "; ".join(describe_conflict(conflict) for conflict in conflicts)
+        )
 
 
 _decode = asyncio.Semaphore(1)  # one decode per process, so two large uploads cannot double peak RAM
@@ -1409,11 +1412,12 @@ async def readyz(request: Request):
     if request.app.state.media_config.partial:
         return JSONResponse({"status": "not_ready", "reason": "media configuration invalid"}, status_code=503)
     try:
-        conflicts = await asyncio.to_thread(post_catalog.conflicts)
+        conflicts = await asyncio.to_thread(post_catalog.conflict_details)
     except CatalogUnavailable:
         return JSONResponse({"status": "not_ready", "reason": "post catalog unavailable"}, status_code=503)
     if conflicts:
-        return JSONResponse({"status": "not_ready", "reason": f"post catalog conflict: {conflicts[0]}"}, status_code=503)
+        logger.warning("post catalog conflict: %s", "; ".join(describe_conflict(conflict) for conflict in conflicts))
+        return JSONResponse({"status": "not_ready", "reason": f"post catalog conflict: {conflicts[0]['slug']}"}, status_code=503)
     return {"status": "ok"}
 
 
