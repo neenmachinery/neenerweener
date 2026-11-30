@@ -16,10 +16,12 @@ afterEach(() => {
   root = undefined;
 });
 
-function mount(policy: "submit" | "load") {
+function mount(policy: "submit" | "load", probe: { busy?: boolean } = {}) {
   let run!: Run;
   function Probe() {
-    run = useRequest(policy).run;
+    const r = useRequest(policy);
+    run = r.run;
+    probe.busy = r.busy;
     return null;
   }
   const el = document.createElement("div");
@@ -65,4 +67,23 @@ test("a call whose fn rejects after unmount never settles", async () => {
   root = undefined;
   d.reject(new Error("chunk load failed"));
   expect(await outcome(call)).toBe("pending");
+});
+
+test("a current submit call whose fn rejects clears busy, and the next run calls its fn", async () => {
+  const probe: { busy?: boolean } = {};
+  const run = mount("submit", probe);
+  const d = deferred();
+  const call = run()(() => d.promise);
+  expect(probe.busy).toBe(true);
+  d.reject(new Error("chunk load failed"));
+  await act(async () => await expect(call).rejects.toThrow("chunk load failed"));
+  expect(probe.busy).toBe(false);
+  let called = false;
+  await act(async () => {
+    await run()(async () => {
+      called = true;
+      return "ok";
+    });
+  });
+  expect(called).toBe(true);
 });

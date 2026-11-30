@@ -423,6 +423,9 @@ function Preview({
   const [shell, setShell] = useState<{ doc: string; token: string } | null>(null);
   const [drawn, setDrawn] = useState(false);
   const [error, setError] = useState("");
+  // The frame's shell failed to load (its chunk gone after a deploy): a render never clears this, only a reload does.
+  const [shellFailed, setShellFailed] = useState(false);
+  const shownError = error || (shellFailed ? "something went wrong" : "");
   const [status, setStatus] = useState("");
   const frame = useRef<HTMLIFrameElement>(null);
   // The frame takes renderings once its controller says it is ready, and only in the document it first loaded: after
@@ -442,7 +445,13 @@ function Preview({
 
   useEffect(() => {
     let live = true;
-    previewShell().then((s) => live && setShell(s));
+    previewShell().then(
+      (s) => live && setShell(s),
+      (e) => {
+        console.error(e);
+        if (live) setShellFailed(true);
+      },
+    );
     return () => {
       live = false;
     };
@@ -458,7 +467,7 @@ function Preview({
       const p = await send<Rendered & { body_markdown?: string }>("POST", "/api/admin/posts/preview", { body_markdown: body, ...edit }, signal);
       if (!p.ok) return p;
       // previewHtml can load the math chunk; a failed load (old chunks gone after a deploy) shows as an error.
-      const shown = await previewHtml(p.data, local).catch(() => null);
+      const shown = await previewHtml(p.data, local).catch((e) => (console.error(e), null));
       return shown ? { ok: true as const, p: p.data, shown } : { ok: false as const, status: 0, message: "something went wrong" };
     });
     if (!r.ok) return r.status !== 401 && setError(r.message);
@@ -514,10 +523,10 @@ function Preview({
   return (
     <div className="preview" hidden={!shown}>
       {busy && !drawn && <p className="admin-state muted">loading</p>}
-      {error && (
+      {shownError && (
         <div className="admin-state admin-row">
           <p className="error" role="alert">
-            {error}
+            {shownError}
           </p>
           <Button onClick={() => render(body)} label="retry" />
         </div>
