@@ -130,7 +130,9 @@ def highlighted_lines(name: str, code: str) -> list[str]:
     if not text.endswith("\n"):
         text += "\n"
     # get_tokens would strip leading and trailing blank lines and turn a lone \r into a line break, so lex the text as is.
-    tokens = ((token, value) for _, token, value in lexer.get_tokens_unprocessed(text))
+    tokens = [(token, value) for _, token, value in lexer.get_tokens_unprocessed(text)]
+    if "".join(value for _, value in tokens) != text:  # a lexer that rewrites its input (RobotFramework splits on \x0c and U+2028)
+        tokens = [(token, value) for _, token, value in TextLexer().get_tokens_unprocessed(text)]
     out = io.StringIO()
     # Pygments closes its spans at each \n, so every line can be wrapped for CSS line numbers.
     HtmlFormatter(nowrap=True).format(tokens, out)

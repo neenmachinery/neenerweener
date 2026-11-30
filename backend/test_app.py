@@ -405,6 +405,8 @@ def code_lines(client, path: str) -> list[str]:
         ("cr.txt", b"a\rb\nc\n", ["a\rb", "c"]),
         ("open.py", b"\nx = 1", ["", "x = 1"]),
         ("empty.py", b"", [""]),
+        ("bom.py", "\ufeffx = 1\n".encode(), ["\ufeffx = 1"]),
+        ("suite.robot", "*** Test Cases ***\nA\x0cB\u2028C\rD\n    Log    x\n".encode(), ["*** Test Cases ***", "A\x0cB\u2028C\rD", "    Log    x"]),
     ],
 )
 def test_code_lines_match_the_raw_file(code_dir, name, data, expected):
