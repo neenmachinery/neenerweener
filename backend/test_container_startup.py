@@ -30,3 +30,28 @@ def test_image_context_leaves_out_env_files_and_tests():
     ignored = (ROOT / ".dockerignore").read_text().splitlines()
     for pattern in ("**/.env", "**/.env.*", "!**/.env.example", "backend/test_*.py", "backend/conftest.py"):
         assert pattern in ignored, pattern
+
+
+def test_image_context_leaves_out_drafts_and_caches():
+    ignored = (ROOT / ".dockerignore").read_text().splitlines()
+    for pattern in ("drafts/", ".git", "**/__pycache__", "**/.venv", "**/node_modules"):
+        assert pattern in ignored, pattern
+
+
+def test_dependencies_install_before_backend_code_is_copied():
+    # A backend .py change must not reinstall every dependency.
+    dockerfile = (ROOT / "Dockerfile").read_text()
+    lock_copy = dockerfile.index("COPY backend/pyproject.toml backend/uv.lock ./")
+    sync = dockerfile.index("RUN uv sync --frozen --no-dev --no-install-project")
+    code_copy = dockerfile.index("COPY backend/ /app/backend/")
+    assert lock_copy < sync < code_copy
+    assert "UV_NO_CACHE=1" in dockerfile
+    assert "UV_COMPILE_BYTECODE=1" in dockerfile
+
+
+def test_app_code_stays_root_owned():
+    # The runtime user must not be able to rewrite the app, and a recursive chown duplicates every file.
+    dockerfile = (ROOT / "Dockerfile").read_text()
+    assert "chown" not in dockerfile
+    user = dockerfile.index("USER app")
+    assert all(dockerfile.index(line) < user for line in ("COPY posts/", "COPY code/", "COPY --from=frontend"))
