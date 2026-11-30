@@ -82,8 +82,8 @@ Nothing loads a `.env` file; set variables in the shell or on Railway. `.env.exa
 
 ## CI
 
-- `.github/workflows/test.yml` runs on every PR and on push to `main`: Postgres 17 with `DATABASE_URL` set to a `ween_test` database, `alembic upgrade head`, `make test`, a `docker build`, and a check that the image has `ssh-keygen -Y verify`.
-- `.github/workflows/macos.yml` runs the SSHSIG tests (`backend/test_sshsig_portable.py`) and the CLI tests on macOS. On a PR it runs only with the `macos` label; it also runs nightly on `main`. Add the label when a change touches SSH signing or verification, the CLI, subprocesses, or other platform-specific behavior (signals, file locks, sockets, filesystem).
+- `.github/workflows/test.yml` runs on every PR and on push to `main`: Postgres 17 with `DATABASE_URL` set to a `ween_test` database, `alembic upgrade head`, `make test`, a `docker build`, an `ssh-keygen -Y sign` and `-Y verify` round trip in the image, and a smoke run of the image on a fresh `ween_smoke_test` database that must answer `/readyz` with 200.
+- `.github/workflows/macos.yml` runs the SSHSIG tests (`backend/test_sshsig_portable.py`) and the CLI tests on macOS. On a PR it runs only with the `macos` label; it also runs nightly on `main`. Both run on Intel (`macos-15-intel`); arm64 (`macos-15`) runs only from a manual run with the `arm64` input, because a queued arm64 job that no runner picks up fails the whole run. Add the label when a change touches SSH signing or verification, the CLI, subprocesses, or other platform-specific behavior (signals, file locks, sockets, filesystem).
 
 ## Deploy
 

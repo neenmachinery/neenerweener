@@ -1189,6 +1189,98 @@ def test_login_fails_closed_when_verify_slots_are_busy(configured_app, make_clie
     assert response.headers["retry-after"] == "1"
 
 
+def test_busy_verify_slot_timeouts_do_not_count_as_failures(configured_app, make_client, monkeypatch):
+    password, auth_store, _ = configured_app
+    slots = threading.BoundedSemaphore(1)
+    slots.acquire()
+    monkeypatch.setattr(app, "_LOGIN_VERIFY_SLOTS", slots)
+    monkeypatch.setattr(app, "LOGIN_VERIFY_WAIT_SECONDS", 0.01)
+    client = make_client(base_url="http://127.0.0.1")
+
+    def attempt(value):
+        return client.post(
+            "/api/admin/login",
+            headers={"Origin": "http://127.0.0.1", "X-Real-IP": "198.51.100.90"},
+            json={"password": value},
+        )
+
+    busy = [attempt(password) for _ in range(IP_FAILURE_LIMIT)]
+    assert [(response.status_code, response.headers.get("retry-after")) for response in busy] == [(429, "1")] * IP_FAILURE_LIMIT
+    with auth_store.engine.connect() as connection:
+        assert connection.execute(select(admin_login_failures)).mappings().all() == []
+    slots.release()
+
+    # A real wrong password still counts once verify runs.
+    assert attempt("wrong").status_code == 401
+    with auth_store.engine.connect() as connection:
+        rows = connection.execute(select(admin_login_failures)).mappings().all()
+    assert sorted((row["bucket_type"], row["failure_count"]) for row in rows) == [("global", 1), ("ip", 1)]
+
+    assert attempt(password).status_code == 204
+
+
+def test_slot_timeout_refund_keeps_earlier_failures(configured_app, make_client, monkeypatch):
+    for _ in range(IP_FAILURE_LIMIT - 1):
+        assert _wrong_login(make_client, "198.51.100.91").status_code == 401
+    slots = threading.BoundedSemaphore(1)
+    slots.acquire()
+    monkeypatch.setattr(app, "_LOGIN_VERIFY_SLOTS", slots)
+    monkeypatch.setattr(app, "LOGIN_VERIFY_WAIT_SECONDS", 0.01)
+    for _ in range(3):
+        assert _wrong_login(make_client, "198.51.100.91").status_code == 429
+    slots.release()
+    # The fifth real failure is still allowed to verify, and then the IP is locked.
+    assert _wrong_login(make_client, "198.51.100.91").status_code == 401
+    limited = _wrong_login(make_client, "198.51.100.91")
+    assert limited.status_code == 429
+    assert int(limited.headers["retry-after"]) > 1
+
+
+def _failure_counts(auth_store):
+    with auth_store.engine.connect() as connection:
+        rows = connection.execute(select(admin_login_failures)).mappings().all()
+    return sorted((row["bucket_type"], row["failure_count"]) for row in rows)
+
+
+def test_refund_after_window_rollover_keeps_the_newer_failure(configured_app):
+    _, auth_store, _ = configured_app
+    identity = rate_identity("198.51.100.92")
+    reservation = auth_store.reserve_failure(identity)
+    assert reservation.retry_after is None
+    with auth_store.engine.begin() as connection:
+        connection.execute(update(admin_login_failures).values(window_start=datetime.now(timezone.utc) - timedelta(minutes=16)))
+    assert auth_store.record_failure(identity) is None  # a real failure in a new window
+    auth_store.refund_failure(reservation)
+    assert _failure_counts(auth_store) == [("global", 1), ("ip", 1)]
+
+
+def test_refund_after_success_cleared_the_rows_keeps_the_newer_failure(configured_app):
+    _, auth_store, _ = configured_app
+    identity = rate_identity("198.51.100.93")
+    reservation = auth_store.reserve_failure(identity)
+    auth_store.create_session("hash", identity)  # clears ip, gives back the global reservation
+    assert _failure_counts(auth_store) == []
+    time.sleep(0.01)  # the next window must start at a later now()
+    assert auth_store.record_failure(identity) is None
+    auth_store.refund_failure(reservation)
+    assert _failure_counts(auth_store) == [("global", 1), ("ip", 1)]
+
+
+def test_refund_gives_back_one_failure_in_each_bucket(configured_app):
+    _, auth_store, _ = configured_app
+    for identity in (rate_identity("198.51.100.94"), rate_identity()):
+        with auth_store.engine.begin() as connection:
+            connection.execute(delete(admin_login_failures))
+        for _ in range(2):
+            assert auth_store.record_failure(identity) is None
+        before = _failure_counts(auth_store)
+        reservation = auth_store.reserve_failure(identity)
+        assert len(reservation.counted) == 2
+        auth_store.refund_failure(reservation)
+        assert _failure_counts(auth_store) == before
+    assert before == [("account", 2), ("global", 2)]  # the no-IP case
+
+
 def test_correct_login_after_wrong_ones_clears_reservations(configured_app, make_client):
     password, auth_store, _ = configured_app
     for _ in range(4):
@@ -1364,7 +1456,7 @@ def test_auth_schema_has_expected_primary_keys_and_indexes(database_url):
 def test_oversized_login_body_is_refused_before_rate_limit_or_argon2(configured_app, make_client, monkeypatch):
     _, auth_store, _ = configured_app
     reached = []
-    monkeypatch.setattr(auth_store, "record_failure", lambda *_args: reached.append("record_failure"))
+    monkeypatch.setattr(auth_store, "reserve_failure", lambda *_args: reached.append("reserve_failure"))
     monkeypatch.setattr(app, "verify_password", lambda *_args: reached.append("verify_password"))
     response = make_client(base_url="http://127.0.0.1").post(
         "/api/admin/login", headers={"Origin": "http://127.0.0.1"}, json={"password": "x" * 5000}
@@ -1428,7 +1520,7 @@ def test_login_with_wrong_origin_is_refused_without_reading_the_body(admin_env):
 def test_login_requires_json_content_type(configured_app, make_client, monkeypatch, headers):
     password, auth_store, _ = configured_app
     reached = []
-    monkeypatch.setattr(auth_store, "record_failure", lambda *_args: reached.append("record_failure"))
+    monkeypatch.setattr(auth_store, "reserve_failure", lambda *_args: reached.append("reserve_failure"))
     response = make_client(base_url="http://127.0.0.1").post(
         "/api/admin/login",
         headers={"Origin": "http://127.0.0.1", **headers},

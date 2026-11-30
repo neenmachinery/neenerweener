@@ -22,12 +22,14 @@ from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.security import HTTPBearer
 from pydantic import BaseModel, ConfigDict, PositiveInt, ValidationError
+from sqlalchemy.engine import Engine
 
 from agent_commons import AgentCommonsStore, AgentPrincipal, DuplicateRegistration, InvalidProof as AgentInvalidProof, Throttled as AgentThrottled, public_agent, AGENT_SCOPES, CHALLENGE_SECONDS as AGENT_CHALLENGE_SECONDS, TOKEN_SECONDS as AGENT_TOKEN_SECONDS, WritesPaused
 from canvas import CanvasStore, authorize_canvas_write, png_bytes, snapshot_payload
 from annotations import Annotation, AnnotationStore, AnnotationStoreProtocol, Resolution, Selector, render_file_post, render_with_annotations, resolve, selector_from_dom
 from forum import ForumStore, validate_answer
 from moderation import ModerationStore
+import operations
 from operations import check_readiness, configure_logging, load_schema_heads
 from page_markup import fill_index, home_markup, not_found_page, post_markup, site_footer, summary, timeline_markup
 import post_images
@@ -88,6 +90,7 @@ from timeline import (
     TimelineStore,
     TimelineStoreProtocol,
     serialize_entry,
+    store_engine,
     validate_timeline_create,
 )
 
@@ -126,24 +129,12 @@ async def lifespan(_app):
     yield
     if sweeper is not None:
         await sweeper.stop()
-    if timeline_store is not None:
-        await asyncio.to_thread(timeline_store.close)
-    if auth_store is not None:
-        await asyncio.to_thread(auth_store.close)
-    if machine_auth_store is not None:
-        await asyncio.to_thread(machine_auth_store.close)
-    if agent_commons_store is not None:
-        await asyncio.to_thread(agent_commons_store.close)
-    if canvas_store is not None:
-        await asyncio.to_thread(canvas_store.close)
-    if moderation_store is not None:
-        await asyncio.to_thread(moderation_store.close)
-    if forum_store is not None:
-        await asyncio.to_thread(forum_store.close)
-    if annotation_store is not None:
-        await asyncio.to_thread(annotation_store.close)
-    if post_store is not None:
-        await asyncio.to_thread(post_store.close)
+    for store in _db_stores():
+        # A store on the shared engine must not dispose it under the others; it is disposed once below.
+        if store is not None and (shared_engine is None or getattr(store, "engine", None) is not shared_engine):
+            await asyncio.to_thread(store.close)
+    if shared_engine is not None:
+        await asyncio.to_thread(shared_engine.dispose)
 
 
 app = FastAPI(lifespan=lifespan)
@@ -152,27 +143,39 @@ app.state.machine_auth_configured = False
 app.state.machine_auth_config = MachineAuthConfig({}, None, None, False)
 app.state.media_config = MediaConfig()
 configure_logging()
+# One bounded pool for every request-serving store; each store building its own would allow 9 x 15 connections.
+shared_engine: Engine | None = store_engine(os.environ["DATABASE_URL"]) if os.environ.get("DATABASE_URL") else None
 timeline_store: TimelineStoreProtocol | None = (
-    TimelineStore(os.environ["DATABASE_URL"]) if os.environ.get("DATABASE_URL") else None
+    TimelineStore(os.environ["DATABASE_URL"], engine=shared_engine) if shared_engine is not None else None
 )
 post_store: posts.PostStore | None = (
-    posts.PostStore(os.environ["DATABASE_URL"], reserved_slugs=lambda: _published_file_slugs())
-    if os.environ.get("DATABASE_URL")
+    posts.PostStore(os.environ["DATABASE_URL"], reserved_slugs=lambda: _published_file_slugs(), engine=shared_engine)
+    if shared_engine is not None
     else None
 )
-auth_store: AuthStore | None = AuthStore(os.environ["DATABASE_URL"]) if os.environ.get("DATABASE_URL") else None
+auth_store: AuthStore | None = AuthStore(os.environ["DATABASE_URL"], engine=shared_engine) if shared_engine is not None else None
 agent_commons_store: AgentCommonsStore | None = (
-    AgentCommonsStore(os.environ["DATABASE_URL"]) if os.environ.get("DATABASE_URL") else None
+    AgentCommonsStore(os.environ["DATABASE_URL"], engine=shared_engine) if shared_engine is not None else None
 )
-canvas_store: CanvasStore | None = (
-    CanvasStore(os.environ["DATABASE_URL"]) if os.environ.get("DATABASE_URL") else None
+canvas_store: CanvasStore | None = CanvasStore(os.environ["DATABASE_URL"], engine=shared_engine) if shared_engine is not None else None
+moderation_store: ModerationStore | None = ModerationStore(os.environ["DATABASE_URL"], engine=shared_engine) if shared_engine is not None else None
+forum_store: ForumStore | None = ForumStore(os.environ["DATABASE_URL"], engine=shared_engine) if shared_engine is not None else None
+annotation_store: AnnotationStoreProtocol | None = (
+    AnnotationStore(os.environ["DATABASE_URL"], engine=shared_engine) if shared_engine is not None else None
 )
-moderation_store: ModerationStore | None = ModerationStore(os.environ["DATABASE_URL"]) if os.environ.get("DATABASE_URL") else None
-forum_store: ForumStore | None = ForumStore(os.environ["DATABASE_URL"]) if os.environ.get("DATABASE_URL") else None
-annotation_store: AnnotationStoreProtocol | None = AnnotationStore(os.environ["DATABASE_URL"]) if os.environ.get("DATABASE_URL") else None
 machine_auth_store: MachineAuthStore | None = (
-    MachineAuthStore(os.environ["DATABASE_URL"]) if os.environ.get("DATABASE_URL") else None
+    MachineAuthStore(os.environ["DATABASE_URL"], engine=shared_engine) if shared_engine is not None else None
 )
+
+
+def _db_stores() -> list:
+    """Every database-backed store, in shutdown order; each must be built on shared_engine."""
+    return [
+        timeline_store, auth_store, machine_auth_store, agent_commons_store, canvas_store,
+        moderation_store, forum_store, annotation_store, post_store,
+    ]
+
+
 post_catalog = PostCatalog(lambda: all_posts(), post_store)
 media_store: MediaStore | None = None  # set at startup when all MEDIA_* variables are present
 
@@ -1006,10 +1009,11 @@ def admin_login(
         raise HTTPException(401, "invalid credentials")
     try:
         # Count the attempt as a failure before argon2, so parallel guesses cannot all pass the check; success clears it.
-        retry = auth_store.record_failure(identity)
-        if retry is not None:
-            raise HTTPException(429, "too many login attempts", headers={"Retry-After": str(retry)})
+        reservation = auth_store.reserve_failure(identity)
+        if reservation.retry_after is not None:
+            raise HTTPException(429, "too many login attempts", headers={"Retry-After": str(reservation.retry_after)})
         if not _LOGIN_VERIFY_SLOTS.acquire(timeout=LOGIN_VERIFY_WAIT_SECONDS):
+            auth_store.refund_failure(reservation)  # no password was tried
             raise HTTPException(429, "too many login attempts", headers={"Retry-After": "1"})
         try:
             verified = verify_password(payload.password, config.password_hash)
@@ -1425,8 +1429,10 @@ async def readyz(request: Request):
     if request.app.state.media_config.partial:
         return JSONResponse({"status": "not_ready", "reason": "media configuration invalid"}, status_code=503)
     try:
-        conflicts = await asyncio.to_thread(post_catalog.conflict_details)
-    except CatalogUnavailable:
+        conflicts = await asyncio.wait_for(
+            asyncio.to_thread(post_catalog.conflict_details), timeout=operations.READINESS_TIMEOUT_SECONDS
+        )
+    except (CatalogUnavailable, TimeoutError):
         return JSONResponse({"status": "not_ready", "reason": "post catalog unavailable"}, status_code=503)
     if conflicts:
         logger.warning("post catalog conflict: %s", "; ".join(describe_conflict(conflict) for conflict in conflicts))

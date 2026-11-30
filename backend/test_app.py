@@ -1,7 +1,10 @@
 import asyncio
 import json
 import logging
+import os
 import re
+import subprocess
+import sys
 import threading
 import time
 from datetime import datetime, timezone
@@ -111,7 +114,7 @@ def test_only_admin_page_has_no_javascript_notice(tmp_path, monkeypatch):
             visible = re.sub(r"<noscript>.*?</noscript>", "", page, flags=re.S)
             assert visible.count("<h1") == page.count("<h1") == 1
             assert '<article class="admin"><div class="admin-head"><h1>admin</h1></div>' in visible
-            assert '<footer><a href="/">neenerweener</a><a href="/timeline">timeline</a><a href="/feed.xml">rss</a></footer>' in visible
+            assert '<footer><nav aria-label="site"><a href="/">neenerweener</a><a href="/timeline">timeline</a><a href="/feed.xml">rss</a></nav></footer>' in visible
         for path in ("/", "/timeline", "/posts/hello"):
             page = client.get(path)
             assert page.status_code in (200, 503)  # 503: /timeline has no database in tests
@@ -148,6 +151,78 @@ def test_lifespan_closes_stores_sequentially_off_event_loop(monkeypatch):
 
     assert [name for name, _ in close_calls] == ["timeline", "auth", "posts"]
     assert all(thread_id != loop_thread for _, thread_id in close_calls)
+
+
+def test_stores_share_one_bounded_engine():
+    # Engines connect lazily, so an unreachable URL is enough to inspect the pool app.py builds.
+    script = """
+import app
+import gc
+from sqlalchemy.engine import Engine
+stores = app._db_stores()
+assert app.shared_engine is not None and len(stores) == 9 and None not in stores
+# A store in app.py built without engine= would bring a second pool (derived engines such as
+# execution_options() copies share the parent's pool).
+pools = {id(o.pool) for o in gc.get_objects() if isinstance(o, Engine)}
+assert pools == {id(app.shared_engine.pool)}, len(pools)
+assert all(store.engine is app.shared_engine for store in stores), [type(s).__name__ for s in stores if s.engine is not app.shared_engine]
+pool = app.shared_engine.pool
+# QueuePool has no public getter for max_overflow; _max_overflow is the value create_engine received.
+assert (pool.size(), pool._max_overflow, pool.timeout()) == (10, 10, 1), (pool.size(), pool._max_overflow, pool.timeout())
+assert pool.size() + pool._max_overflow < 100
+"""
+    env = {**os.environ, "DATABASE_URL": "postgresql://nobody@127.0.0.1:9/unused_test"}
+    result = subprocess.run([sys.executable, "-c", script], cwd=Path(__file__).parent, env=env, capture_output=True, text=True, timeout=60)
+    assert result.returncode == 0, result.stderr
+
+
+def test_lifespan_stops_sweeper_before_closing_private_stores_and_disposing_shared_engine_once(monkeypatch):
+    events = []
+
+    class Engine:
+        def dispose(self):
+            events.append("dispose shared")
+
+    shared = Engine()
+
+    class SharedStore:
+        engine = shared
+
+        def close(self):
+            raise AssertionError("a store on the shared engine must not dispose it")
+
+    class PrivateStore:
+        engine = object()
+
+        def close(self):
+            events.append("close private")
+
+    stores = [SharedStore() for _ in app._db_stores()]
+    stores[2] = PrivateStore()
+    media = object()
+
+    class Sweeper:
+        def __init__(self, assets, store):
+            assert assets is stores[0] and assets.engine is shared and store is media
+
+        def start(self):
+            events.append("start sweeper")
+
+        async def stop(self):
+            events.append("join sweeper")
+
+    monkeypatch.setattr(app, "shared_engine", shared)
+    monkeypatch.setattr(app, "_db_stores", lambda: stores)
+    monkeypatch.setattr(app, "timeline_store", stores[0])
+    monkeypatch.setattr(app, "media_store", media)
+    monkeypatch.setattr(app, "MediaSweeper", Sweeper)
+
+    async def run_lifespan():
+        async with app.lifespan(app.app):
+            pass
+
+    asyncio.run(run_lifespan())
+    assert events == ["start sweeper", "join sweeper", "close private", "dispose shared"]
 
 
 def test_spa_index_symlink_blocked(tmp_path, monkeypatch):
@@ -440,6 +515,58 @@ def test_code_raw_head(code_dir):
         assert head.headers["content-security-policy"] == "sandbox"
 
 
+@pytest.mark.parametrize(
+    "name, body, expected",
+    [
+        ("evil.js", b"alert(document.domain)\n", "text/plain; charset=utf-8"),
+        ("page.html", b"<script>alert(1)</script>\n", "text/plain; charset=utf-8"),
+        ("style.css", b"body{}\n", "text/plain; charset=utf-8"),
+        ("main.py", b"x = 1\n", "text/plain; charset=utf-8"),
+        ("pic.svg", b'<svg xmlns="http://www.w3.org/2000/svg"/>', "image/svg+xml"),
+        ("pic.PNG", PNG, "image/png"),
+        ("pic.jpeg", b"\xff\xd8\xff", "image/jpeg"),
+        ("pic.gif", b"GIF89a", "image/gif"),
+        ("pic.webp", b"RIFF\x00\x00\x00\x00WEBP", "image/webp"),
+        ("pic.avif", b"\x00\x00\x00\x1cftypavif", "image/avif"),
+        ("favicon.ico", b"\x00\x00\x01\x00", "image/x-icon"),
+        ("data.bin", b"\xff\xfe\x00", "application/octet-stream"),
+        ("labels.html", b"\x00\x00<script>", "application/octet-stream"),  # NUL: binary even if it decodes
+    ],
+)
+def test_code_raw_serves_only_images_with_their_own_type(code_dir, name, body, expected):
+    (code_dir / "demo" / name).write_bytes(body)
+    c = TestClient(app.app)
+    for response in (c.get(f"/code-raw/demo/{name}"), c.head(f"/code-raw/demo/{name}")):
+        assert response.status_code == 200
+        assert response.headers["content-type"] == expected
+        assert response.headers["x-content-type-options"] == "nosniff"
+        assert response.headers["content-security-policy"] == "sandbox"
+    assert c.get(f"/code-raw/demo/{name}").content == body
+
+
+def test_code_raw_symlinked_project_is_not_served(code_dir, tmp_path):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "secret.txt").write_text("outside secret")
+    (outside / "README.md").write_text("# outside\n")
+    (code_dir / "linkproj").symlink_to(outside)
+    (code_dir / "inner").symlink_to(code_dir / "demo")  # a link to a real project is still a link
+    c = TestClient(app.app)
+    for path in [
+        "/code-raw/linkproj/secret.txt",
+        "/api/code/linkproj",
+        "/api/code/linkproj/file/secret.txt",
+        "/code/linkproj",
+        "/code/linkproj/secret.txt",
+        "/code-raw/inner/main.py",
+        "/api/code/inner",
+    ]:
+        r = c.get(path)
+        assert r.status_code == 404, path
+        assert "outside secret" not in r.text, path
+    assert code_browser.project_names() == ["demo"]
+
+
 def test_readme_markdown_headings_are_demoted_with_source_classes(code_dir):
     readme = code_dir / "demo" / "README.md"
     readme.write_text("# one\n\n## two\n\n### three\n\n#### four\n\n##### five\n\n###### six\n")
@@ -692,7 +819,7 @@ def test_server_rendered_pages(tmp_path, monkeypatch):
     assert page.count("<title>") == 1
     assert '<meta property="og:description" content="First para here." />' in page
     assert '<div id="root"><main><article><div class="has-back post-head">' in page
-    assert '<footer><a href="/">neenerweener</a><a href="/timeline">timeline</a><a href="/feed.xml">rss</a></footer>' in page
+    assert '<footer><nav aria-label="site"><a href="/">neenerweener</a><a href="/timeline">timeline</a><a href="/feed.xml">rss</a></nav></footer>' in page
     assert '<a href="/?tag=a">#a</a>' in page
     preload = page.split('<script id="preload" type="application/json">')[1].split("</script>")[0]
     assert "<" not in preload  # post text cannot close the script tag
@@ -712,7 +839,7 @@ def test_server_rendered_pages(tmp_path, monkeypatch):
     assert '>jan 1<' in timeline
     # this store has no profile, so the page shows the migration's defaults instead of failing
     assert '<div class="avatar" aria-hidden="true">N</div><div class="entry-main"><header><span class="name">neenerweener</span><span class="when">' in timeline
-    assert '<footer><a href="/">neenerweener</a><a href="/timeline" aria-current="page">timeline</a><a href="/feed.xml">rss</a></footer>' in timeline
+    assert '<footer><nav aria-label="site"><a href="/">neenerweener</a><a href="/timeline" aria-current="page">timeline</a><a href="/feed.xml">rss</a></nav></footer>' in timeline
     assert "first &amp; &lt;safe&gt;" in timeline
     assert '"/api/timeline"' in timeline
     assert "<" not in timeline.split('<script id="preload" type="application/json">')[1].split("</script>")[0]
@@ -966,6 +1093,35 @@ def test_image_caption():
     html = app.render_post('![a plot](/images/p.png "the caption")\n\n![no title](/images/q.png)')
     assert '<figure><img src="/images/p.png" alt="a plot" title="the caption" /><figcaption>the caption</figcaption></figure>' in html
     assert '<p><img src="/images/q.png" alt="no title" /></p>' in html
+
+
+@pytest.mark.parametrize(("source", "alt"), [
+    ("Tom &amp; Jerry", "Tom &amp; Jerry"),
+    (r"a \* b", "a * b"),
+    ("5 &lt; 6", "5 &lt; 6"),
+    (r"x \[y\] &copy;", "x [y] ©"),
+    ("run `x & y` now", "run x &amp; y now"),
+    ("a\nb  \nc", "a b c"),
+    ("<b>$x&y$</b>", "&lt;b&gt;x&amp;y&lt;/b&gt;"),
+])
+def test_image_alt_keeps_inline_content(source, alt):
+    assert app.render_post(f"![{source}](/images/p.png)") == f'<p><img src="/images/p.png" alt="{alt}" /></p>\n'
+    assert app.render_post(f'![{source}](/images/p.png "cap")') == f'<figure><img src="/images/p.png" alt="{alt}" title="cap" /><figcaption>cap</figcaption></figure>\n'
+
+
+def test_image_alt_entities_outside_images_unchanged():
+    assert app.render_post("Tom &amp; Jerry \\* [a &lt; b](/x)") == '<p>Tom &amp; Jerry * <a href="/x">a &lt; b</a></p>\n'
+
+
+def test_data_title_is_not_a_caption():
+    assert app.render_post('<p><img src="/x" data-title="dt"></p>') == '<p><img src="/x" data-title="dt"></p>'
+    assert "<figcaption>t</figcaption>" in app.render_post('<p><img src="/x" data-title="dt" title="t"></p>')
+    assert app.render_post('<p><img title="t" src="/x"></p>') == '<figure><img title="t" src="/x"><figcaption>t</figcaption></figure>'
+    assert app.render_post('<p><img data-title="dt" src="/x"></p>') == '<p><img data-title="dt" src="/x"></p>'
+
+
+def test_linked_image_alt_keeps_entities_and_escapes():
+    assert app.render_post("[![Tom &amp; \\* &lt;](/images/p.png)](/x)") == '<p><a href="/x"><img src="/images/p.png" alt="Tom &amp; * &lt;" /></a></p>\n'
 
 
 def h1s(page: str) -> list[str]:
