@@ -8,9 +8,10 @@ const candidates = "h1,h2,h3,h4,h5,h6,p,li";
 const displayedBlockText = (contents: HTMLElement | DocumentFragment) => {
   const copy = contents.cloneNode(true) as ParentNode;
   copy.querySelectorAll(`${candidates},ol,ul,blockquote,pre,.ann-note,.ann-ref-wide,.ann-ref-narrow,.sidenote`).forEach((item) => item.remove());
+  copy.querySelectorAll<HTMLElement>("[data-rendered-text]").forEach((item) => item.replaceChildren(item.dataset.renderedText ?? ""));
   return copy.textContent ?? "";
 };
-const canonicalBlocks = (root: HTMLElement) => [...root.querySelectorAll<HTMLElement>(candidates)].filter((item) => {
+const displayedBlocks = (root: HTMLElement) => [...root.querySelectorAll<HTMLElement>(candidates)].filter((item) => {
   if (!displayedBlockText(item) || item.closest("pre,.ann-note,.annotation-editor")) return false;
   if (item.matches("li") && item.querySelector(":scope > p")) return false;
   return !item.matches("p") || !item.closest("li") || item.parentElement?.matches("li");
@@ -23,6 +24,8 @@ export function selectedAnchor(root: HTMLElement): AnnotationAnchor | null {
   const range = selection.getRangeAt(0);
   const startElement = range.startContainer.nodeType === Node.ELEMENT_NODE ? range.startContainer as Element : range.startContainer.parentElement;
   const endElement = range.endContainer.nodeType === Node.ELEMENT_NODE ? range.endContainer as Element : range.endContainer.parentElement;
+  // A boundary inside replaced DOM has no corresponding server-rendered offset.
+  if (startElement?.closest("[data-rendered-text]") || endElement?.closest("[data-rendered-text]")) return null;
   const startBlock = startElement?.closest(candidates) as HTMLElement | null;
   const endBlock = endElement?.closest(candidates) as HTMLElement | null;
   if (!startBlock || startBlock !== endBlock || !root.contains(startBlock) || startBlock.closest("pre,.ann-note,.annotation-editor") || !startBlock.textContent) return null;
@@ -31,7 +34,7 @@ export function selectedAnchor(root: HTMLElement): AnnotationAnchor | null {
   const endRange = document.createRange(); endRange.selectNodeContents(block); endRange.setEnd(range.endContainer, range.endOffset);
   const start = displayedBlockText(startRange.cloneContents()).length, end = displayedBlockText(endRange.cloneContents()).length;
   if (start >= end) return null;
-  const blocks = canonicalBlocks(root);
+  const blocks = displayedBlocks(root);
   return { block_text: displayedBlockText(block), start, end, block_kind: kindOf(block), block_index_hint: blocks.indexOf(block) };
 }
 

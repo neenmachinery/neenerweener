@@ -593,12 +593,15 @@ function PostPage({ slug }: { slug: string }) {
       // KaTeX is large, so only posts with math load it and its CSS.
       Promise.all([import("katex"), import("katex/dist/katex.min.css")]).then(
         ([{ default: katex }]) => {
-          math.forEach((el) =>
-            katex.render(el.textContent ?? "", el, {
+          math.forEach((el) => {
+            const source = el.textContent ?? "";
+            // Keep the server-rendered text available when KaTeX replaces the text nodes.
+            el.dataset.renderedText = source;
+            katex.render(source, el, {
               displayMode: el.classList.contains("block"),
               throwOnError: false,
-            }),
-          );
+            });
+          });
         },
       );
     }

@@ -62,6 +62,16 @@ it("measures parent list-item text without its nested list", () => {
   expect(selectedAnchor(root)).toEqual({ block_text: "inner text", start: 0, end: 5, block_kind: "list_item", block_index_hint: 1 });
 });
 
+it("measures server-rendered text beside a replaced inline subtree", () => {
+  const root = article('<p>before <span data-rendered-text="x &amp; y"><span>KaTeX output</span></span> after</p>');
+  const tail = root.querySelector("p")!.lastChild!;
+  select(tail, 1, tail, 6);
+  expect(selectedAnchor(root)).toMatchObject({ block_text: "before x & y after", start: 13, end: 18 });
+  const replaced = root.querySelector("[data-rendered-text] span")!.firstChild!;
+  select(replaced, 0, tail, 6);
+  expect(selectedAnchor(root)).toBeNull();
+});
+
 it("uses range offsets for the second repeated phrase", () => {
   const root = article("<p>same x same y</p>"); const text = root.querySelector("p")!.firstChild!; select(text, 7, text, 11);
   expect(selectedAnchor(root)).toMatchObject({ block_text: "same x same y", start: 7, end: 11 });

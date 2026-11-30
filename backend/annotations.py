@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import html
+from html.parser import HTMLParser
 import re
 from dataclasses import dataclass
 from datetime import datetime
@@ -12,6 +13,7 @@ from timeline import store_engine
 from markdown_it import MarkdownIt
 from mdit_py_plugins.dollarmath import dollarmath_plugin
 from anchors import add_heading_anchors
+from post_markdown import md
 from sqlalchemy.engine import Engine
 
 MAX_EXACT = 2000
@@ -112,6 +114,7 @@ class _Block:
     # one entry per canonical character: (inline child, raw character index), or None
     positions: list[tuple[object, int] | None]
     inline_token: object
+    token_index: int
 
 
 def _markdown() -> MarkdownIt:
@@ -163,6 +166,8 @@ def _inline_map(children) -> tuple[str, list[tuple[str, int]], list[tuple[object
         run.clear()
 
     for child in children:
+        if child.meta.get("heading_permalink"):
+            continue
         if child.type == "text":
             run.extend((char, child, i) for i, char in enumerate(child.content))
         elif child.type in {"softbreak", "hardbreak"}:
@@ -173,11 +178,6 @@ def _inline_map(children) -> tuple[str, list[tuple[str, int]], list[tuple[object
             flush()
     flush()
     return "".join(parts), segments, positions
-
-
-def _inline_segments(children) -> tuple[str, list[tuple[str, int]]]:
-    text, segments, _ = _inline_map(children)
-    return text, segments
 
 
 def _stack_change(token_type: str, stack: list[str]) -> bool:
@@ -200,14 +200,14 @@ def _block_kind(parent: str, stack: list[str]) -> str | None:
     return None
 
 
-def _block_from_token(token, parent, stack, index):
+def _block_from_token(token, parent, stack, index, token_index):
     if token.type != "inline" or not token.children or _contains_raw_html(token.children):
         return None
     kind = _block_kind(parent, stack)
     if kind is None:
         return None
     text, segments, positions = _inline_map(token.children)
-    return _Block(kind, index, text, segments, positions, token) if text else None
+    return _Block(kind, index, text, segments, positions, token, token_index) if text else None
 
 
 def _blocks(body: str, *, heading_anchors: bool = False, parser: MarkdownIt | None = None):
@@ -216,48 +216,116 @@ def _blocks(body: str, *, heading_anchors: bool = False, parser: MarkdownIt | No
     for pos, token in enumerate(tokens):
         if _stack_change(token.type, stack):
             continue
-        block = _block_from_token(token, tokens[pos - 1].type if pos else "", stack, index)
+        block = _block_from_token(token, tokens[pos - 1].type if pos else "", stack, index, pos)
         if block is not None:
             blocks.append(block)
             index += 1
     return tokens, blocks
 
 
-def _raw_map(text: str) -> tuple[str, list[int | None]]:
-    # Browser offsets count UTF-16 code units; a boundary inside a surrogate pair is invalid.
-    out: list[str] = []
-    boundaries: list[int | None] = [0]
-    pending = False
-    for char in text:
-        if char.isspace():
-            pending = bool(out)
-        else:
-            if pending:
-                out.append(" ")
-            boundaries[-1] = len(out)
-            if ord(char) > 0xFFFF:
-                boundaries.append(None)
-            out.append(char)
-            pending = False
-        boundaries.append(len(out))
-    return "".join(out), boundaries
+class _RenderedText(HTMLParser):
+    # Nested blocks are separate selection scopes, not part of a tight list item's text.
+    _nested = {"ol", "ul", "blockquote", "pre", "li", "p", "h1", "h2", "h3", "h4", "h5", "h6"}
+
+    def __init__(self):
+        super().__init__()
+        self.parts: list[str] = []
+        self.depth = 0
+
+    def handle_starttag(self, tag, attrs):
+        if tag in self._nested:
+            self.depth += 1
+
+    def handle_endtag(self, tag):
+        if tag in self._nested and self.depth:
+            self.depth -= 1
+
+    def handle_data(self, data):
+        if not self.depth:
+            self.parts.append(data)
+
+    @classmethod
+    def text(cls, markup: str) -> str:
+        parser = cls()
+        parser.feed(markup)
+        parser.close()
+        return "".join(parser.parts)
+
+
+def _displayed_block_map(tokens, block: _Block, env) -> tuple[str, list[int | None], set[int], set[int]]:
+    """Project rendered text onto canonical positions, indexed by browser UTF-16 units."""
+    children = block.inline_token.children
+    by_source = {
+        (id(source[0]), source[1]): pos
+        for pos, source in enumerate(block.positions) if source is not None
+    }
+    parts: list[str] = []
+    positions: list[int | None] = []
+    # None is unsupported; -1 is whitespace dropped during canonicalization.
+    # Empty unsupported children (e.g. img) occupy a boundary, not a text unit.
+    barriers, boundaries = set(), {0}
+    space = -1
+    autolink = False
+
+    def append_unit(char: str, position: int | None) -> None:
+        positions.extend([position] * (2 if ord(char) > 0xFFFF else 1))
+        boundaries.add(len(positions))
+
+    for i, child in enumerate(children):
+        if child.type in _FORMATTING:
+            if child.markup == "autolink":
+                autolink = child.type == "link_open"
+            continue
+        rule = md.renderer.rules.get(child.type, md.renderer.renderToken)
+        text = _RenderedText.text(rule(children, i, md.options, env))
+        parts.append(text)
+        eligible = child.type in {"text", "softbreak", "hardbreak"} and not autolink and not child.meta.get("heading_permalink")
+        if not eligible and not text:
+            barriers.add(len(positions))
+        for raw, char in enumerate(text):
+            position = None
+            if eligible:
+                position = by_source.get((id(child), raw if child.type == "text" else -1), space if char.isspace() else -1)
+            space = position if eligible and char.isspace() else -1
+            append_unit(char, position)
+        if not eligible:
+            space = -1
+
+    i = block.token_index
+    if tokens[i - 1].hidden:
+        # Keep the renderer's literal whitespace around excluded nested list subtrees.
+        end = next(j for j in range(i + 1, len(tokens)) if tokens[j].type == "list_item_close" and tokens[j].level < tokens[i].level)
+        tail = _RenderedText.text(md.renderer.render(tokens[i + 1:end], md.options, env))
+        parts.append(tail)
+        for char in tail:
+            append_unit(char, -1 if char.isspace() else None)
+    return "".join(parts), positions, barriers, boundaries
 
 
 def selector_from_dom(body: str, block_text: str, start: int, end: int, block_kind: str, block_index_hint: int) -> Selector:
     if not isinstance(block_text, str) or not isinstance(start, int) or not isinstance(end, int) or start < 0 or end <= start:
         raise ValueError("not-found")
-    _, blocks = _blocks(body)
-    raw, offsets = _raw_map(block_text)
-    candidates = [block for block in blocks if block.kind == block_kind and block.text == raw]
-    if not candidates:
-        raise ValueError("not-found")
-    block = next((item for item in candidates if item.index == block_index_hint), candidates[0])
-    if start >= len(offsets) or end >= len(offsets): raise ValueError("not-found")
-    left = offsets[start]
-    right = offsets[end]
-    if left is None or right is None or raw[left:right].strip() == "": raise ValueError("not-found")
-    exact = raw[left:right]
-    return Selector(block.kind, block.index, exact, block.text[max(0, left - MAX_CONTEXT):left], block.text[right:right + MAX_CONTEXT])
+    env = {"heading_anchors": True}
+    tokens, blocks = _blocks(body, heading_anchors=True, parser=md)
+    candidates = sorted((b for b in blocks if b.kind == block_kind), key=lambda b: b.index != block_index_hint)
+    for block in candidates:
+        displayed, positions, barriers, boundaries = _displayed_block_map(tokens, block, env)
+        if displayed != block_text:
+            continue
+        if start not in boundaries or end not in boundaries or any(start < i < end for i in barriers):
+            break
+        span = positions[start:end]
+        if None in span:
+            break
+        selected = [position for position in span if position != -1]
+        if not selected:
+            break
+        left, right = selected[0], selected[-1] + 1
+        exact = block.text[left:right]
+        if exact.strip():
+            return Selector(block.kind, block.index, exact, block.text[max(0, left - MAX_CONTEXT):left], block.text[right:right + MAX_CONTEXT])
+        break
+    raise ValueError("not-found")
 
 
 def _candidates(blocks, selector):
@@ -392,9 +460,9 @@ def _close_inline_link(pieces, deferred, numbers, rows, start):
     deferred.clear()
 
 
-def _inline_plan(token, block, ranges, numbers, rows):
+def _inline_plan(token, block, ranges, numbers, rows, renderer, options, env):
     by_source, pieces, deferred, link_depth, link_starts = _source_map(block), [], [], 0, []
-    for child in token.children or []:
+    for i, child in enumerate(token.children or []):
         if child.type == "link_open":
             link_depth += 1
             link_starts.append(len(pieces))
@@ -406,8 +474,10 @@ def _inline_plan(token, block, ranges, numbers, rows):
         elif child.type in {"softbreak", "hardbreak"}:
             active = _active_at(next(iter(by_source.get((id(child), -1), [])), None), ranges)
             if active is not None:
-                pieces.append(_token("html_inline", _annotation_markup(numbers[active], rows[active], " ", False, escaped=True)))
-            pieces.append(child)
+                rendered = renderer.rules[child.type](token.children, i, options, env)
+                pieces.append(_token("html_inline", _annotation_markup(numbers[active], rows[active], rendered, False, escaped=True)))
+            else:
+                pieces.append(child)
         elif child.type == "text":
             pieces.append(_text_fragments(child, by_source, ranges, numbers, rows, link_depth, deferred))
         else:
@@ -417,7 +487,7 @@ def _inline_plan(token, block, ranges, numbers, rows):
 
 
 def _render_annotated_inline(token, block, ranges, numbers, rows, renderer, options, env) -> str:
-    return renderer.renderInline(_inline_plan(token, block, ranges, numbers, rows), options, env)
+    return renderer.renderInline(_inline_plan(token, block, ranges, numbers, rows, renderer, options, env), options, env)
 
 
 def _annotation_context(resolutions, rows):

@@ -253,7 +253,7 @@ def test_annotation_marks_exact_text_after_mixed_block_kinds(body):
     parser = html5lib.HTMLParser(strict=False)
     parser.parseFragment(result.html)
     assert parser.errors == []
-    marked = [html_module.unescape(value) for value in re.findall(r"<mark>(.*?)</mark>", result.html)]
+    marked = [html_module.unescape(value) for value in re.findall(r"<mark>(.*?)</mark>", result.html, re.DOTALL)]
     assert marked == ["marked paragraph"]
     assert result.html.count('<span class="sidenote"') == 1
     assert result.html.count('<details class="ann-note"') == 1
@@ -289,8 +289,8 @@ def test_rendered_mark_fragments_match_every_canonical_segment(body):
             result = render_with_annotations(body, [row(1, exact)])
             if result.resolutions[0].status != "resolved":
                 continue
-            marked = "".join(html_module.unescape(value) for value in re.findall(r"<mark>(.*?)</mark>", result.html))
-            assert marked == exact
+            marked = "".join(html_module.unescape(value) for value in re.findall(r"<mark>(.*?)</mark>", result.html, re.DOTALL))
+            assert marked.replace("<br />", "").replace("\n", " ") == exact
 
 
 @pytest.fixture
@@ -477,20 +477,48 @@ def test_annotation_api_note_is_stored_exactly_as_sent(annotation_api):
         app.app.dependency_overrides.clear()
 
 
-def test_annotation_api_derives_selector_from_utf16_offsets(annotation_api, monkeypatch):
-    body = "😀 before selected 🚀 after"
+@pytest.mark.parametrize("body, displayed, offsets, kind, expected", [
+    pytest.param("plain text", "plain text", (6, 10), "paragraph", ("text", "plain ", ""), id="plain"),
+    pytest.param("*one* [two](x) three", "one two three", (0, 7), "paragraph", ("one two", "", " three"), id="emphasis-link"),
+    pytest.param("A &amp; &lt; &gt;&nbsp;B", "A & < >\xa0B", (2, 9), "paragraph", ("& < > B", "A ", ""), id="entities"),
+    pytest.param("😀 before selected 🚀 after", "😀 before selected 🚀 after", (10, 21), "paragraph", ("selected 🚀", "😀 before ", " after"), id="emoji"),
+    pytest.param("😀 before selected 🚀 after", "😀 before selected 🚀 after", (10, 20), "paragraph", None, id="split-surrogate"),
+    pytest.param("- outer selected\n  - inner text", "outer selected\n\n", (6, 14), "list_item", ("selected", "outer ", ""), id="nested-list-parent"),
+    pytest.param("before `code` after", "before code after", (0, 6), "paragraph", ("before", "", " after"), id="before-code"),
+    pytest.param("before `code` after", "before code after", (12, 17), "paragraph", ("after", "before ", ""), id="after-code"),
+    pytest.param("before `code` after", "before code after", (0, 10), "paragraph", None, id="touch-code"),
+    pytest.param("before <i>inline</i> after", "before inline after", (0, 6), "paragraph", None, id="inline-html"),
+    pytest.param("## before <i>inline</i>", "before inline#", (0, 6), "heading", None, id="heading-inline-html"),
+    pytest.param("## a heading", "a heading#", (2, 9), "heading", ("heading", "a ", ""), id="heading"),
+    pytest.param("same x same y", "same x same y", (7, 11), "paragraph", ("same", "same x ", " y"), id="second-occurrence"),
+    pytest.param("plain text", "old text", (0, 3), "paragraph", None, id="stale"),
+    pytest.param("plain text", "plain  text", (0, 5), "paragraph", None, id="stale-whitespace"),
+    pytest.param("one\ntwo", "one\ntwo", (0, 7), "paragraph", ("one two", "", ""), id="softbreak"),
+    pytest.param("one   two", "one   two", (0, 9), "paragraph", ("one two", "", ""), id="collapsed-spaces"),
+    pytest.param("one  \ntwo", "one\ntwo", (0, 7), "paragraph", ("one two", "", ""), id="hardbreak"),
+    pytest.param("before ![image](x) after", "before  after", (8, 13), "paragraph", ("after", "before ", ""), id="beside-image"),
+    pytest.param("before ![image](x) after", "before  after", (0, 13), "paragraph", None, id="cross-image"),
+    pytest.param("before $x & y$ after", "before x & y after", (13, 18), "paragraph", ("after", "before ", ""), id="beside-math"),
+    pytest.param("before <https://example.test> after", "before https://example.test after", (28, 33), "paragraph", ("after", "before https://example.test ", ""), id="beside-autolink"),
+    pytest.param("before <https://example.test> after", "before https://example.test after", (7, 27), "paragraph", None, id="touch-autolink"),
+])
+def test_annotation_api_maps_displayed_selection(annotation_api, monkeypatch, body, displayed, offsets, kind, expected):
     monkeypatch.setattr(app, "post_catalog", _Catalog(body))
-    anchor = {"block_text": body, "start": 10, "end": 21, "block_kind": "paragraph", "block_index_hint": 0}
+    start, end = offsets
+    anchor = {"block_text": displayed, "start": start, "end": end, "block_kind": kind, "block_index_hint": 0}
     with TestClient(app.app) as client:
         response = client.post("/api/admin/annotations", json={"post_slug": "sample", "anchor": anchor, "note_text": "note"})
-        assert response.status_code == 201
+    if expected is None:
+        assert response.status_code == 422, response.text
+        assert response.json() == {"detail": "selection is not annotatable"}
+        assert not annotation_api.rows
+    else:
+        assert response.status_code == 201, response.text
+        exact, prefix, suffix = expected
         assert response.json()["selector"] == {
-            "block_kind": "paragraph", "block_index": 0,
-            "exact": "selected 🚀", "prefix": "😀 before ", "suffix": " after",
+            "block_kind": kind, "block_index": 0, "exact": exact, "prefix": prefix, "suffix": suffix,
         }
-        # Offset 20 is inside the rocket's surrogate pair, not a character boundary.
-        split = client.post("/api/admin/annotations", json={"post_slug": "sample", "anchor": {**anchor, "end": 20}, "note_text": "note"})
-        assert split.status_code == 422
+        assert response.json()["status"] == "resolved"
 
 
 def test_annotation_api_missing_post_update_is_orphaned(monkeypatch):
