@@ -592,3 +592,48 @@ def test_throttled_registration_proof_returns_429(agent_app):
     responses = [client.post("/api/agents/auth/register", json={"challenge_id": str(uuid.uuid4()), "signature": WRONG_SIGNATURE}) for _ in range(6)]
     assert [response.status_code for response in responses] == [401] * 5 + [429]
     assert int(responses[-1].headers["retry-after"]) > 0
+
+
+MALFORMED_FINGERPRINTS = ["é", "SHA256:" + "é" * 43, "SHA256:" + "a" * 42, "SHA256:" + "a" * 44, "SHA256:" + "a" * 42 + "=", "SHA256:" + "a" * 43 + "\n", "sha256:" + "a" * 43, "", "SHA256:" + "a" * 42 + "-"]
+
+
+@pytest.mark.parametrize("fingerprint", MALFORMED_FINGERPRINTS)
+def test_agent_challenge_rejects_malformed_fingerprint_without_store(monkeypatch, fingerprint):
+    # Validation happens in the request model, before any store, lock or database work.
+    monkeypatch.setattr(app, "agent_commons_store", None)
+    response = TestClient(app.app).post("/api/agents/auth/challenge", json={"key_fingerprint": fingerprint})
+    assert (response.status_code, response.json()) == (422, {"detail": "invalid request"})
+
+
+@pytest.mark.parametrize("fingerprint", MALFORMED_FINGERPRINTS)
+def test_cli_challenge_rejects_malformed_fingerprint_without_store(monkeypatch, fingerprint):
+    monkeypatch.setattr(app, "machine_auth_store", None)
+    response = TestClient(app.app).post("/api/cli/auth/challenge", json={"key_fingerprint": fingerprint})
+    assert (response.status_code, response.json()) == (422, {"detail": "invalid request"})
+
+
+def test_key_fingerprint_rule_accepts_produced_fingerprints(tmp_path):
+    private = tmp_path / "key"
+    subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(private)], check=True)
+    _canonical, fingerprint = parse_agent_ed25519_public_key(private.with_suffix(".pub").read_text().strip())
+    assert machine_auth.valid_key_fingerprint(fingerprint)
+    assert not any(machine_auth.valid_key_fingerprint(value) for value in MALFORMED_FINGERPRINTS)
+
+
+def test_agent_store_challenge_rejects_malformed_fingerprint_before_locking():
+    store = AgentCommonsStore.__new__(AgentCommonsStore)
+    store._audience = lambda: "http://127.0.0.1"
+    store._secret = lambda: b"r" * 32
+    store.engine = None  # any database use would raise AttributeError
+    with pytest.raises(machine_auth.InvalidProof):
+        store.challenge("é", "127.0.0.1")
+
+
+def test_http_agent_challenge_non_ascii_fingerprint_is_rejected_and_records_nothing(agent_app):
+    client, store, _private, _public = agent_app
+    for _ in range(3):
+        response = client.post("/api/agents/auth/challenge", json={"key_fingerprint": "é"})
+        assert (response.status_code, response.json()) == (422, {"detail": "invalid request"})
+    with store.engine.connect() as connection:
+        assert connection.execute(select(machine_auth_events)).first() is None
+        assert connection.execute(select(agent_challenges)).first() is None

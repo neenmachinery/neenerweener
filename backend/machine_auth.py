@@ -17,7 +17,9 @@ import tempfile
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from typing import Any
+from typing import Annotated, Any
+
+from pydantic import AfterValidator
 
 from sqlalchemy import (
     BigInteger,
@@ -62,6 +64,22 @@ ARMORED_SIGNATURE = re.compile(
     r"(?:[A-Za-z0-9+/]+={0,2}\n)+"
     r"-----END SSH SIGNATURE-----\n\Z"
 )
+# The shape _ed25519_fingerprint produces: unpadded standard base64 of a SHA-256 digest.
+KEY_FINGERPRINT = re.compile(r"SHA256:[A-Za-z0-9+/]{43}")
+
+
+def valid_key_fingerprint(value: object) -> bool:
+    return isinstance(value, str) and KEY_FINGERPRINT.fullmatch(value) is not None
+
+
+def _check_key_fingerprint(value: str) -> str:
+    if not valid_key_fingerprint(value):
+        raise ValueError("invalid key fingerprint")
+    return value
+
+
+# Request field type: malformed fingerprints fail validation before any lock or database work.
+KeyFingerprint = Annotated[str, AfterValidator(_check_key_fingerprint)]
 
 machine_auth_challenges = Table(
     "machine_auth_challenges",
