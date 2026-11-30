@@ -79,25 +79,21 @@ class MediaConfig:
         return 0 < len(self.missing) < len(fields(self))
 
 
+# Attempts count the first try (botocore's `max_attempts` counts retries only).
+# read_timeout bounds each socket read, not a whole request, and an error while streaming the body
+# (`Body.read()`) is not retried. These are per-call limits, not a total deadline.
+# Uploads and deletes come from the admin and the sweep: patient.
+WRITE_TIMEOUTS = {"connect_timeout": 5, "read_timeout": 30, "total_max_attempts": 4}
+# `get` serves the public /media route on a threadpool worker, so a stalled bucket must give up soon:
+# a 3 s connect, 5 s without bytes on any read, one retry of the request.
+READ_TIMEOUTS = {"connect_timeout": 3, "read_timeout": 5, "total_max_attempts": 2}
+
+
 class S3MediaStore:
     def __init__(self, config: MediaConfig):
-        import boto3
-        from botocore.config import Config
-
         self.bucket = config.MEDIA_BUCKET
-        self.client = boto3.client(
-            "s3",
-            endpoint_url=config.MEDIA_ENDPOINT,
-            region_name=config.MEDIA_REGION,
-            aws_access_key_id=config.MEDIA_ACCESS_KEY_ID,
-            aws_secret_access_key=config.MEDIA_SECRET_ACCESS_KEY,
-            config=Config(
-                s3={"addressing_style": "virtual"},  # Railway buckets use virtual-hosted URLs
-                connect_timeout=5,
-                read_timeout=30,
-                retries={"max_attempts": 3, "mode": "standard"},
-            ),
-        )
+        self.client = _s3_client(config, **WRITE_TIMEOUTS)
+        self.read_client = _s3_client(config, **READ_TIMEOUTS)
 
     def put(self, key: str, data: bytes, content_type: str) -> None:
         self.client.put_object(Bucket=self.bucket, Key=key, Body=data, ContentType=content_type)
@@ -106,7 +102,7 @@ class S3MediaStore:
         from botocore.exceptions import ClientError
 
         try:
-            return self.client.get_object(Bucket=self.bucket, Key=key)["Body"].read()
+            return self.read_client.get_object(Bucket=self.bucket, Key=key)["Body"].read()
         except ClientError as exc:
             if exc.response.get("Error", {}).get("Code") in ("NoSuchKey", "404"):
                 raise MediaNotFound(key) from exc
@@ -114,6 +110,25 @@ class S3MediaStore:
 
     def delete(self, key: str) -> None:
         self.client.delete_object(Bucket=self.bucket, Key=key)
+
+
+def _s3_client(config: MediaConfig, *, connect_timeout: int, read_timeout: int, total_max_attempts: int):
+    import boto3
+    from botocore.config import Config
+
+    return boto3.client(
+        "s3",
+        endpoint_url=config.MEDIA_ENDPOINT,
+        region_name=config.MEDIA_REGION,
+        aws_access_key_id=config.MEDIA_ACCESS_KEY_ID,
+        aws_secret_access_key=config.MEDIA_SECRET_ACCESS_KEY,
+        config=Config(
+            s3={"addressing_style": "virtual"},  # Railway buckets use virtual-hosted URLs
+            connect_timeout=connect_timeout,
+            read_timeout=read_timeout,
+            retries={"total_max_attempts": total_max_attempts, "mode": "standard"},
+        ),
+    )
 
 
 class MemoryMediaStore:

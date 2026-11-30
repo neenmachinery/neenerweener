@@ -6,6 +6,7 @@ import re
 import threading
 import time
 import uuid
+import weakref
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -13,6 +14,7 @@ from pathlib import Path
 from urllib.parse import quote
 
 from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Query, Request, Response, Security
+from fastapi.concurrency import run_in_threadpool
 from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
@@ -58,6 +60,7 @@ from machine_auth import (
     NAMESPACE,
     TOKEN_SECONDS,
     InvalidProof,
+    KeyFingerprint,
     MachineAuthConfig,
     MachineAuthStore,
     Principal,
@@ -369,7 +372,7 @@ MAX_POST_JSON_BYTES = 2 * 1024 * 1024
 
 class ChallengeRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    key_fingerprint: str
+    key_fingerprint: KeyFingerprint
 
 
 class TokenRequest(BaseModel):
@@ -576,7 +579,7 @@ class AgentRegisterRequest(BaseModel):
     public_key: str
 
 class AgentChallengeRequest(BaseModel):
-    key_fingerprint: str
+    key_fingerprint: KeyFingerprint
 
 class AgentProofRequest(BaseModel):
     challenge_id: uuid.UUID
@@ -1454,7 +1457,7 @@ def _list_posts_data(tag: str | None = None, catalog: PostCatalog | None = None)
     return [{k: post[k] for k in ("slug", "date", "title", "excerpt", "tags", "draft")} for post in posts]
 
 
-def _get_post_data(slug: str) -> dict | PostRedirect | None:
+def _get_post_data(slug: str, *, page_request: Request | None = None) -> dict | PostRedirect | None:
     try:
         post = post_catalog.get_public(slug)
     except CatalogUnavailable as exc:
@@ -1473,6 +1476,8 @@ def _get_post_data(slug: str) -> dict | PostRedirect | None:
             rows = []
         if rows:
             rendered = caption_figures(render_with_annotations(slug, body, rows).html)
+            if page_request is not None and not post["excerpt"]:
+                page_request.state.post_description_html = render_post(body)
     if rendered is None:
         rendered = render_file_post(slug, body) if is_file_post else render_post(body)
     return {**post, "html": rendered}
@@ -1649,8 +1654,33 @@ app.mount("/images", StaticFiles(directory=POSTS_DIR / "images", check_dir=False
 app.include_router(code_router)
 
 
+# Public media reads run on the shared threadpool (40 workers); a bucket brownout must not take them all.
+# At most MEDIA_READ_CONCURRENCY reads hold a thread; the rest wait without a thread, and only a request
+# that waits longer than MEDIA_READ_WAIT_SECONDS gets a 503 (browsers do not retry a failed <img>).
+MEDIA_READ_CONCURRENCY = 16
+MEDIA_READ_WAIT_SECONDS = 1.5
+MEDIA_RETRY_AFTER = {"Retry-After": "5"}
+# asyncio primitives bind to the loop that first uses them; keep one semaphore per loop.
+_media_read_slots: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore]" = weakref.WeakKeyDictionary()
+
+
+def _media_slots() -> asyncio.Semaphore:
+    loop = asyncio.get_running_loop()
+    slots = _media_read_slots.get(loop)
+    if slots is None:
+        slots = _media_read_slots[loop] = asyncio.Semaphore(MEDIA_READ_CONCURRENCY)
+    return slots
+
+
+def _read_media(store: MediaStore, assets: TimelineStore, asset_id: uuid.UUID, name: str) -> bytes | None:
+    """Return the bytes, or None when the asset is not public; runs on a worker thread."""
+    if not assets.is_in_use(asset_id):
+        return None
+    return store.get(media_key(asset_id, name))
+
+
 @app.api_route("/media/{asset_id}/{variant}", methods=["GET", "HEAD"])
-def get_media(asset_id: str, variant: str, request: Request):
+async def get_media(asset_id: str, variant: str, request: Request):
     # One 404 for every miss (bad id, bad variant, unattached, deleted), so the route is no existence oracle.
     not_found = HTTPException(404, "not found")
     name = {f"{v}.webp": v for v in VARIANTS}.get(variant)
@@ -1663,17 +1693,23 @@ def get_media(asset_id: str, variant: str, request: Request):
     store, assets = media_store, timeline_store
     if store is None or assets is None:
         raise HTTPException(503, "media unavailable")
+    slots = _media_slots()
     try:
-        if not assets.is_in_use(parsed):
-            raise not_found
-        data = store.get(media_key(parsed, name))
-    except HTTPException:
-        raise
+        await asyncio.wait_for(slots.acquire(), MEDIA_READ_WAIT_SECONDS)
+    except TimeoutError:
+        logger.warning("media.serve.busy")
+        raise HTTPException(503, "media unavailable", headers=MEDIA_RETRY_AFTER) from None
+    try:
+        data = await run_in_threadpool(_read_media, store, assets, parsed, name)
     except MediaNotFound:
         raise not_found from None
     except Exception as exc:
         logger.warning("media.serve.unavailable: %s", type(exc).__name__)
-        raise HTTPException(503, "media unavailable") from exc
+        raise HTTPException(503, "media unavailable", headers=MEDIA_RETRY_AFTER) from exc
+    finally:
+        slots.release()
+    if data is None:
+        raise not_found
     headers = {"Cache-Control": "public, max-age=31536000, immutable", "Content-Length": str(len(data))}
     # shortcut: HEAD still reads the object to know its length; add a store head() if HEAD traffic matters.
     return Response(b"" if request.method == "HEAD" else data, media_type=CONTENT_TYPE, headers=headers)
@@ -1707,7 +1743,7 @@ def frontend(path: str, request: Request):
     match = routes.match(target)
     if match and match[0] == "post":
         try:
-            request.state.resolved_post = _get_post_data(match[1]["slug"])
+            request.state.resolved_post = _get_post_data(match[1]["slug"], page_request=request)
         except HTTPException as exc:
             # The post DB is down and the slug is not a file post: post_page_data shows the error page.
             request.state.resolved_post = exc
@@ -1784,7 +1820,8 @@ def post_page_data(request: Request, slug: str) -> tuple[dict, dict, str, int]:
         return not_found_page("post not found", back=True)
     if isinstance(post, HTTPException):
         return not_found_page(post.detail, back=True, status_code=post.status_code)
-    return {f"/api/posts/{slug}": post}, {"title": post["title"], "description": post["excerpt"] or summary(post["html"]), "published": post["date"]}, post_markup(post), 200
+    description = post["excerpt"] or summary(getattr(request.state, "post_description_html", post["html"]))
+    return {f"/api/posts/{slug}": post}, {"title": post["title"], "description": description, "published": post["date"]}, post_markup(post), 200
 
 
 def code_page_data(request: Request, project: str, path: str = "") -> tuple[dict, dict, str, int]:

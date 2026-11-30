@@ -55,3 +55,15 @@ def test_post_request_renders_stable_heading_ids(tmp_path, monkeypatch):
     anchor = heading.find("a")
     assert anchor.attrib == {"class": "anchor", "href": "#a-section", "aria-label": "link to section"}
     assert anchor.text == "#"
+
+
+def test_heading_ids_avoid_annotation_ids():
+    from annotations import Annotation, Selector, render_with_annotations
+
+    body = "## note 1\n\n## ann 1\n\n## note 1 narrow\n\n## note 12x\n\nmarked text"
+    html = render_with_annotations("sample", body, [Annotation(1, "sample", Selector("paragraph", 4, "marked"), "a note")]).html
+    fragment = html5lib.parseFragment(html, namespaceHTMLElements=False)
+    ids = [element.attrib["id"] for element in fragment.iter() if "id" in element.attrib]
+    assert {"ann-1", "note-1", "note-1-narrow"} <= set(ids)
+    assert len(ids) == len(set(ids))
+    assert [heading.attrib["id"] for heading in fragment.findall("h2")] == ["note-1-1", "ann-1-1", "note-1-narrow-1", "note-12x"]

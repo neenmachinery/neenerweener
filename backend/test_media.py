@@ -1,6 +1,7 @@
 import asyncio
 import concurrent.futures
 import io
+import json
 import logging
 import re
 import struct
@@ -783,20 +784,160 @@ def test_s3_store_maps_put_get_delete_to_the_bucket():
     from botocore.stub import Stubber
 
     store = S3MediaStore(MediaConfig(**MEDIA_ENV))
-    with Stubber(store.client) as stub:
-        stub.add_response(
+    with Stubber(store.client) as writes, Stubber(store.read_client) as reads:
+        writes.add_response(
             "put_object", {}, {"Bucket": "fake-bucket", "Key": "media/x/lg.webp", "Body": b"bytes", "ContentType": "image/webp"}
         )
-        stub.add_response(
+        reads.add_response(
             "get_object",
             {"Body": StreamingBody(io.BytesIO(b"bytes"), 5)},
             {"Bucket": "fake-bucket", "Key": "media/x/lg.webp"},
         )
-        stub.add_response("delete_object", {}, {"Bucket": "fake-bucket", "Key": "media/x/lg.webp"})
+        writes.add_response("delete_object", {}, {"Bucket": "fake-bucket", "Key": "media/x/lg.webp"})
         store.put("media/x/lg.webp", b"bytes", "image/webp")
         assert store.get("media/x/lg.webp") == b"bytes"
         store.delete("media/x/lg.webp")
-        stub.assert_no_pending_responses()
+        writes.assert_no_pending_responses()
+        reads.assert_no_pending_responses()
+
+
+def test_s3_reads_fail_fast_and_writes_stay_patient():
+    store = S3MediaStore(MediaConfig(**MEDIA_ENV))
+    reads, writes = store.read_client.meta.config, store.client.meta.config
+    assert (reads.connect_timeout, reads.read_timeout, reads.retries) == (3, 5, {"total_max_attempts": 2, "mode": "standard"})
+    assert (writes.connect_timeout, writes.read_timeout, writes.retries) == (5, 30, {"total_max_attempts": 4, "mode": "standard"})
+    for config in (reads, writes):
+        assert config.s3 == {"addressing_style": "virtual"}
+
+
+class InUseAssets(FakeAssets):
+    def is_in_use(self, asset_id):
+        return True
+
+
+@pytest.fixture
+def served(monkeypatch):
+    """The public media route over an in-memory bucket, without Postgres."""
+    store = MemoryMediaStore()
+    asset_id = uuid.uuid4()
+    store.put(f"media/{asset_id}/lg.webp", b"image", "image/webp")
+    monkeypatch.setattr(app, "media_store", store)
+    monkeypatch.setattr(app, "timeline_store", InUseAssets())
+    return TestClient(app.app), store, f"/media/{asset_id}/lg.webp"
+
+
+async def asgi_get(path):
+    """One GET straight through the ASGI app on the running loop, as uvicorn would call it."""
+    messages = []
+    scope = {
+        "type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": "GET", "scheme": "http",
+        "path": path, "raw_path": path.encode(), "query_string": b"", "root_path": "",
+        "headers": [(b"host", b"testserver")], "client": ("127.0.0.1", 1), "server": ("testserver", 80),
+    }
+
+    async def receive():
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def send(message):
+        messages.append(message)
+
+    await app.app(scope, receive, send)
+    start = next(m for m in messages if m["type"] == "http.response.start")
+    body = b"".join(m.get("body", b"") for m in messages if m["type"] == "http.response.body")
+    return start["status"], {k.decode().lower(): v.decode() for k, v in start["headers"]}, body
+
+
+def burst(paths):
+    async def run():
+        return await asyncio.gather(*(asgi_get(path) for path in paths))
+
+    return asyncio.run(run())
+
+
+def test_a_burst_over_the_cap_waits_for_a_slot_instead_of_failing(served, monkeypatch):
+    _client, store, path = served
+    active, peak, lock = [0], [0], threading.Lock()
+    real_get = store.get
+
+    def slow_get(key):
+        with lock:
+            active[0] += 1
+            peak[0] = max(peak[0], active[0])
+        time.sleep(0.05)
+        with lock:
+            active[0] -= 1
+        return real_get(key)
+
+    store.get = slow_get
+    responses = burst([path] * (app.MEDIA_READ_CONCURRENCY + 8))
+    assert [(status, body) for status, _headers, body in responses] == [(200, b"image")] * (app.MEDIA_READ_CONCURRENCY + 8)
+    assert peak[0] <= app.MEDIA_READ_CONCURRENCY
+
+
+def test_a_saturated_cap_fails_fast_with_503_and_retry_after(served, monkeypatch, caplog):
+    _client, store, path = served
+    monkeypatch.setattr(app, "MEDIA_READ_CONCURRENCY", 1)
+    monkeypatch.setattr(app, "MEDIA_READ_WAIT_SECONDS", 0.05)
+    entered, release = threading.Event(), threading.Event()
+    calls = []
+    real_get = store.get
+
+    def stuck_get(key):
+        calls.append(key)
+        entered.set()
+        release.wait(5)
+        return real_get(key)
+
+    store.get = stuck_get
+
+    async def run():
+        first = asyncio.create_task(asgi_get(path))
+        await asyncio.to_thread(entered.wait, 5)
+        started = time.monotonic()
+        busy = await asgi_get(path)
+        elapsed = time.monotonic() - started
+        release.set()
+        return await first, busy, elapsed
+
+    caplog.clear()
+    first, busy, elapsed = asyncio.run(run())
+    assert first[0] == 200
+    status, headers, body = busy
+    assert (status, json.loads(body)) == (503, {"detail": "media unavailable"})
+    assert headers["retry-after"] == "5"
+    assert headers["cache-control"] == "no-cache"
+    assert elapsed < 1
+    assert len(calls) == 1, "the rejected request never reached the bucket"
+    assert "media.serve.busy" in caplog.text
+
+
+def test_media_read_errors_are_503_with_retry_after_and_release_the_slot(served, monkeypatch, caplog):
+    from botocore.exceptions import ReadTimeoutError
+
+    _client, store, path = served
+    monkeypatch.setattr(app, "MEDIA_READ_CONCURRENCY", 1)
+    monkeypatch.setattr(app, "MEDIA_READ_WAIT_SECONDS", 0.05)
+    bucket = S3MediaStore(MediaConfig(**MEDIA_ENV))
+
+    def slow(**_kwargs):
+        raise ReadTimeoutError(endpoint_url="https://storage.invalid")
+
+    monkeypatch.setattr(bucket.read_client, "get_object", slow)
+    monkeypatch.setattr(app, "media_store", bucket)
+    caplog.clear()
+
+    async def sequence():
+        failed = [await asgi_get(path) for _ in range(2)]
+        app.media_store = store
+        return failed, await asgi_get(path)
+
+    failed, ok = asyncio.run(sequence())  # one loop, so the requests share one slot
+    for status, headers, body in failed:
+        assert (status, json.loads(body)) == (503, {"detail": "media unavailable"})
+        assert headers["retry-after"] == "5"
+    assert ok[0] == 200
+    assert "media.serve.unavailable: ReadTimeoutError" in caplog.text
+    assert "media.serve.busy" not in caplog.text, "a failed read gave its slot back"
 
 
 # Postgres-backed: real auth, rate limits, asset rows, and the sweep.
@@ -1058,6 +1199,21 @@ def attachable(store, created_at=None, detached_at=None, data=b"webp-bytes"):
         )
     for variant in ("lg", "sm"):
         store.put(f"media/{asset_id}/{variant}.webp", data + variant.encode(), "image/webp")
+    return asset_id
+
+
+def past_grace(store):
+    """An asset removed from its entry more than DETACHED_GRACE ago, not yet swept."""
+    now = datetime.now(UTC)
+    return attachable(store, created_at=now - timedelta(days=30), detached_at=now - timedelta(days=7, minutes=5))
+
+
+def claimed(store):
+    """An asset detached within the grace period but already claimed by the sweep."""
+    now = datetime.now(UTC)
+    asset_id = attachable(store, created_at=now - timedelta(days=30), detached_at=now - timedelta(hours=1))
+    with app.timeline_store.engine.begin() as connection:
+        connection.execute(insert(media_sweep_claims).values(asset_id=asset_id))
     return asset_id
 
 
@@ -1370,7 +1526,7 @@ def test_text_only_create_is_unchanged_for_the_released_cli(media_db):
 
 
 @pytest.mark.parametrize(
-    "case", ["five", "duplicate", "unknown", "attached", "detached", "too-old", "alt-too-long"]
+    "case", ["five", "duplicate", "unknown", "attached", "past-grace", "claimed", "too-old", "alt-too-long"]
 )
 def test_invalid_attachments_are_422_and_create_nothing(author, case):
     client, store = author
@@ -1385,7 +1541,8 @@ def test_invalid_attachments_are_422_and_create_nothing(author, case):
         "duplicate": [{"id": str(fresh)}, {"id": str(fresh)}],
         "unknown": [{"id": str(fresh)}, {"id": str(uuid.uuid4())}],
         "attached": [{"id": str(fresh)}, {"id": str(taken)}],
-        "detached": [{"id": str(attachable(store, detached_at=now))}],
+        "past-grace": [{"id": str(past_grace(store))}],
+        "claimed": [{"id": str(claimed(store))}],
         "too-old": [{"id": str(attachable(store, created_at=now - timedelta(hours=23, minutes=5)))}],
         "alt-too-long": [{"id": str(fresh), "alt": "a" * 1001}],
     }[case]
@@ -1475,7 +1632,7 @@ def test_edit_keeps_old_images_at_any_age(author):
 
 
 @pytest.mark.parametrize(
-    "case", ["foreign", "five", "duplicate", "unknown", "detached", "too-old", "alt-too-long"]
+    "case", ["foreign", "five", "duplicate", "unknown", "past-grace", "claimed", "too-old", "alt-too-long"]
 )
 def test_invalid_edit_attachments_are_422_and_change_nothing(author, case):
     client, store = author
@@ -1489,7 +1646,8 @@ def test_invalid_edit_attachments_are_422_and_change_nothing(author, case):
         "five": [attachable(store) for _ in range(4)],
         "duplicate": [kept],
         "unknown": [uuid.uuid4()],
-        "detached": [attachable(store, detached_at=now)],
+        "past-grace": [past_grace(store)],
+        "claimed": [claimed(store)],
         "too-old": [attachable(store, created_at=now - timedelta(hours=23, minutes=5))],
         "alt-too-long": [attachable(store)],
     }[case]
@@ -1497,6 +1655,131 @@ def test_invalid_edit_attachments_are_422_and_change_nothing(author, case):
     alt = "a" * 1001 if case == "alt-too-long" else "changed"
     response = patch(client, entry_id, [{"id": str(kept), "alt": alt}, *({"id": str(i)} for i in new)])
     assert (response.status_code, response.json()) == (422, {"detail": "invalid attachment"})
+    assert stored_state(entry_id) == before
+
+
+def detached_at(asset_id):
+    with app.timeline_store.engine.connect() as connection:
+        return connection.execute(
+            select(media_assets.c.detached_at).where(media_assets.c.id == asset_id)
+        ).scalar_one()
+
+
+def test_an_edit_can_reattach_an_image_it_removed_within_the_grace_period(author):
+    client, store = author
+    kept, removed = attachable(store), attachable(store)
+    entry_id = created_id(client, [{"id": str(kept), "alt": "k"}, {"id": str(removed), "alt": "r"}])
+    assert patch(client, entry_id, [{"id": str(kept), "alt": "k"}]).status_code == 200
+    assert detached_at(removed) is not None
+    with app.timeline_store.engine.begin() as connection:
+        connection.execute(
+            update(media_assets)
+            .values(created_at=datetime.now(UTC) - timedelta(days=30))
+            .where(media_assets.c.id == removed)
+        )
+        connection.execute(
+            update(media_assets)
+            .values(detached_at=datetime.now(UTC) - timedelta(days=6))
+            .where(media_assets.c.id == removed)
+        )
+
+    response = patch(client, entry_id, [{"id": str(kept), "alt": "k"}, {"id": str(removed), "alt": "back"}])
+
+    assert response.status_code == 200, response.json()
+    assert [(m["id"], m["alt"]) for m in response.json()["media"]] == [(str(kept), "k"), (str(removed), "back")]
+    assert detached_at(removed) is None
+    sweep(app.timeline_store, store)
+    assert f"media/{removed}/lg.webp" in store.objects
+
+
+def test_a_new_entry_can_reattach_an_image_from_a_deleted_entry_within_the_grace_period(author):
+    client, store = author
+    asset_id = attachable(store)
+    entry_id = created_id(client, [{"id": str(asset_id)}])
+    assert client.delete(f"/api/admin/timeline/{entry_id}").status_code == 204
+    assert detached_at(asset_id) is not None
+
+    response = create(client, [{"id": str(asset_id), "alt": "again"}])
+
+    assert response.status_code == 201, response.json()
+    assert response.json()["media"][0]["id"] == str(asset_id)
+    assert detached_at(asset_id) is None
+
+
+def test_an_image_detached_past_the_grace_period_or_claimed_is_not_reattached(author):
+    client, store = author
+    kept = attachable(store)
+    entry_id = created_id(client, [{"id": str(kept)}])
+    for asset_id in (past_grace(store), claimed(store)):
+        before = stored_state(entry_id)
+        edited = patch(client, entry_id, [{"id": str(kept)}, {"id": str(asset_id)}])
+        assert (edited.status_code, edited.json()) == (422, {"detail": "invalid attachment"})
+        assert stored_state(entry_id) == before
+        created = create(client, [{"id": str(asset_id)}])
+        assert (created.status_code, created.json()) == (422, {"detail": "invalid attachment"})
+        assert detached_at(asset_id) is not None
+
+
+def removed_near_grace_end(timeline, store):
+    """An entry and an image removed from it whose grace period ends in half a second."""
+    kept, removed = attachable(store), attachable(store)
+    entry = timeline.create("fixture", [(kept, ""), (removed, "")])
+    timeline.update(entry["id"], "fixture", [(kept, "")])
+    with timeline.engine.begin() as connection:
+        connection.execute(
+            update(media_assets)
+            .where(media_assets.c.id == removed)
+            .values(detached_at=datetime.now(UTC) - timedelta(days=7) + timedelta(seconds=0.5))
+        )
+    return entry["id"], kept, removed
+
+
+def test_a_reattaching_edit_holds_the_asset_against_the_sweep_past_the_grace_end(author, monkeypatch):
+    import timeline as timeline_module
+
+    _client, store = author
+    timeline: TimelineStore = app.timeline_store
+    entry_id, kept, removed = removed_near_grace_end(timeline, store)
+    inside, release = threading.Event(), threading.Event()
+    original_write = timeline_module._write_entry_media
+
+    def paused_write(connection, entry, attachments):
+        inside.set()
+        assert release.wait(10), "the test did not release the edit"
+        return original_write(connection, entry, attachments)
+
+    monkeypatch.setattr(timeline_module, "_write_entry_media", paused_write)
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+    try:
+        editing = pool.submit(timeline.update, entry_id, "fixture", [(kept, ""), (removed, "")])
+        assert inside.wait(5), "the edit did not pass the eligibility check"
+        time.sleep(0.6)  # the grace period has now ended for the sweep's clock
+        selected = timeline.expired_media_assets(20)
+        release.set()
+        edited = editing.result(timeout=5)
+    finally:
+        release.set()
+        pool.shutdown(wait=True)
+
+    assert removed not in selected, "the sweep claimed an asset the edit had locked and was re-attaching"
+    assert [m["id"] for m in edited["media"]] == [str(kept), str(removed)]
+    assert detached_at(removed) is None
+    assert removed not in timeline.expired_media_assets(20)
+    with timeline.engine.connect() as connection:
+        assert connection.execute(select(media_sweep_claims)).all() == []
+
+
+def test_an_edit_cannot_reattach_an_asset_the_sweep_claimed_first(author):
+    _client, store = author
+    timeline: TimelineStore = app.timeline_store
+    entry_id, kept, removed = removed_near_grace_end(timeline, store)
+    time.sleep(0.6)
+    assert removed in timeline.expired_media_assets(20)
+    before = stored_state(entry_id)
+
+    with pytest.raises(InvalidAttachment, match="being swept"):
+        timeline.update(entry_id, "fixture", [(kept, ""), (removed, "")])
+
     assert stored_state(entry_id) == before
 
 
@@ -1745,7 +2028,7 @@ def test_bucket_store_maps_no_such_key_to_404_and_other_errors_to_503(author, mo
     bucket = S3MediaStore(MediaConfig(**MEDIA_ENV))
     monkeypatch.setattr(app, "media_store", bucket)
     public = TestClient(app.app)
-    with Stubber(bucket.client) as stub:
+    with Stubber(bucket.read_client) as stub:
         stub.add_client_error("get_object", "NoSuchKey", http_status_code=404)
         stub.add_client_error("get_object", "AccessDenied", "fake-secret detail", http_status_code=403)
         missing = public.get(f"/media/{asset_id}/lg.webp")
