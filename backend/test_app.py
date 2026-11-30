@@ -553,8 +553,10 @@ def load_code_sync():
 def make_repo(path, files):
     path.mkdir()
     for name, content in files.items():
-        (path / name).write_bytes(content)
-    for cmd in (["init", "-q"], ["add", "."], ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "x"]):
+        file = path / name
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_bytes(content)
+    for cmd in (["init", "-q"], ["add", "-f", "."], ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "x"]):
         subprocess.run(["git", "-C", path, *cmd], check=True)
     return path
 
@@ -585,66 +587,98 @@ def test_code_sync(tmp_path):
     assert run_sync(tmp_path, leaky, "--name", "Bad_Name").returncode == 2
 
 
-@pytest.mark.parametrize("content", [
-    b'{"password": "hunter2hunter2hunter2"}\n',
-    b"AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY\n",
-    b"GITHUB_TOKEN=ghp_abcdefghijklmnopqrstuvwxyz0123456789\n",
-    b'apiKey = "AKIAIOSFODNN7EXAMPLE"\n',
-    b"aws = AKIAIOSFODNN7EXAMPLE\n",
-    b"slack: xoxb-1234567890-abcdefghij\n",
-    b"github_pat_11ABCDEFG0123456789abcdefgh\n",
-    b"-----BEGIN OPENSSH PRIVATE KEY-----\n",
-    "# caf\u00e9\npassword = 'hunter2hunter2hunter2'\n".encode("latin-1"),
-])
-def test_code_sync_refuses_secrets(tmp_path, content):
-    repo = make_repo(tmp_path / "leaky", {"conf.txt": b"ok\n" + content})
+# A fixed corpus for comparing whole-file refusal with origin/main. All values are fake.
+CODE_SYNC_SECRET_CASES = [
+    pytest.param("conf.txt", b'{"password": "fakefixturepassword"}', id="json-password"),
+    pytest.param("conf.txt", b"AWS_SECRET_ACCESS_KEY=" + b"Fixture/" * 5, id="aws-secret-assignment"),
+    pytest.param("conf.txt", b"aws = " + b"AKIA" + b"X" * 16, id="aws-access-id"),
+    pytest.param("conf.txt", b'apiKey = "fakefixtureapitoken"', id="camelcase-key"),
+    pytest.param("conf.txt", b"ghp_" + b"fake" * 9, id="github-token"),
+    pytest.param("conf.txt", b"github_pat_" + b"fake" * 9, id="github-pat"),
+    pytest.param("conf.txt", b"xoxb-" + b"fake-" * 4, id="slack-b"),
+    pytest.param("conf.txt", b"xoxc-" + b"fake-" * 4, id="slack-c"),
+    pytest.param("conf.txt", b"xoxd-" + b"fake-" * 4, id="slack-d"),
+    pytest.param("conf.txt", b"xoxz-" + b"fake-" * 4, id="slack-other"),
+    pytest.param("conf.txt", b"sk-" + b"fake" * 8, id="sk-token"),
+    pytest.param("conf.txt", b"task-sk-" + b"fake" * 8, id="legacy-sk-hyphen-boundary"),
+    pytest.param("conf.txt", b"sk_live_" + b"fake" * 8, id="stripe-secret"),
+    pytest.param("conf.txt", b"rk_live_" + b"fake" * 8, id="stripe-restricted"),
+    pytest.param("conf.txt", b"whsec_" + b"fake" * 8, id="stripe-webhook"),
+    pytest.param("conf.txt", b"hf_" + b"fake" * 8, id="hugging-face"),
+    pytest.param("conf.txt", b"AIza" + b"X" * 35, id="google-api"),
+    pytest.param("conf.txt", b"npm_" + b"fake" * 9, id="npm-token"),
+    pytest.param("conf.txt", b"glpat-" + b"fake" * 5, id="gitlab-token"),
+    pytest.param("conf.txt", b"eyJ" + b"x" * 16 + b".eyJ" + b"x" * 16 + b".fake", id="jwt"),
+    pytest.param("conf.txt", b"postgresql+driver://user:fakepass@example.invalid/db", id="credential-url"),
+    pytest.param("conf.txt", b"DATABASE_PASSWORD=correcthorsebatterystaple", id="letters-only"),
+    pytest.param("conf.txt", b'password = "correct horse battery staple"', id="quoted-password-spaces"),
+    pytest.param("conf.txt", b"client_secret: 'abc def ghi jkl mno'", id="quoted-client-secret-spaces"),
+    pytest.param("conf.txt", b'SECRET_KEY = "fake-fixture-key"', id="quoted-secret-key"),
+    pytest.param("conf.txt", b'token = "abc def ghi jkl"', id="quoted-token-spaces"),
+    pytest.param("conf.txt", b'api_key = "abc def ghi jkl"', id="quoted-api-key-spaces"),
+    pytest.param("conf.txt", b'secret = "<your secret here>"', id="legacy-placeholder"),
+    pytest.param("conf.txt", b'token = "fake fixture not closed', id="legacy-unclosed-quote"),
+    pytest.param("conf.txt", b"-----BEGIN OPENSSH PRIVATE KEY-----", id="private-key"),
+    pytest.param("conf.txt", b"-----begin openssh private key-----", id="lowercase-private-key"),
+    pytest.param("conf.txt", b"BEGIN " + b"A" * 60 + b" PRIVATE KEY", id="long-private-key-header"),
+    pytest.param("conf.txt", 'toKen\u00a0= "fake fixture token"'.encode(), id="legacy-unicode-regex"),
+    pytest.param("conf.txt", b"# caf\xe9\npassword = 'fakefixturepassword'", id="latin1-password"),
+    pytest.param("blob.bin", b"\xff\0ghp_" + b"fake" * 9, id="binary-token"),
+    pytest.param("bin.dat", b"\0password = 'fakefixturepassword'", id="nul-password"),
+    pytest.param(".env.example", b"DATABASE_PASSWORD=fakefixturepassword", id="unsafe-env-template"),
+]
+CODE_SYNC_SENSITIVE_NAMES = (
+    ".env", ".env.local", ".env.example.local", "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519",
+    "cert.pem", "signing.key", "client.p12", "client.pfx", "store.keystore", "store.jks",
+)
+
+
+@pytest.mark.parametrize("name, content", CODE_SYNC_SECRET_CASES)
+def test_code_sync_refuses_secrets(tmp_path, name, content):
+    repo = make_repo(tmp_path / "leaky", {name: b"ok\n" + content + b"\n"})
     r = run_sync(tmp_path, repo)
     assert r.returncode == 1, r.stdout + r.stderr
-    assert "conf.txt:" in r.stderr
-    secret = content.decode("latin-1").splitlines()[-1].split()[-1].strip("\"'}")
-    assert secret not in r.stdout + r.stderr  # file and line only, never the value
-    assert not (tmp_path / "code" / "leaky").exists()
+    assert r.stderr.splitlines() == [
+        "error: secret-looking lines, snapshot not written:",
+        f"{name}:{1 + len(content.splitlines())}",
+    ]
+    assert r.stdout == ""
+    assert [p.name for p in (tmp_path / "code").iterdir()] == []
 
 
-def test_code_sync_allows_secret_words_in_code(tmp_path):
-    repo = make_repo(tmp_path / "fine", {
+@pytest.mark.parametrize("name", CODE_SYNC_SENSITIVE_NAMES)
+def test_code_sync_refuses_sensitive_filenames(tmp_path, name):
+    path = f"nested/{name}"
+    repo = make_repo(tmp_path / "sensitive", {path: b"x = 1\n"})
+    r = run_sync(tmp_path, repo)
+    assert r.returncode == 1, r.stdout + r.stderr
+    assert path in r.stderr
+    assert [p.name for p in (tmp_path / "code").iterdir()] == []
+
+
+def test_code_sync_allows_safe_content_and_names(tmp_path):
+    files = {
         "a.py": b'password = ""\ntoken: str\ndef token(self):\n    return self.get_token_from_request(x)\n'
                 b'tokenizer = "bert-base-uncased"\nif token == "abcdefghijklmnopq":\n    pass\n',
-        "bin.dat": b"\0password = 'hunter2hunter2hunter2'\n",
-    })
+        "bin.dat": b"\0\xfffake fixture data\n",
+        "id_ed25519.pub": b"public key fixture\n",
+        ".env.example": b"DATABASE_PASSWORD=\n",
+        ".env.sample": b"DATABASE_PASSWORD=\n",
+        ".env.template": b"DATABASE_PASSWORD=\n",
+    }
+    repo = make_repo(tmp_path / "fine", files)
     r = run_sync(tmp_path, repo)
     assert r.returncode == 0, r.stderr
-    assert (tmp_path / "code" / "fine" / "a.py").exists()
+    assert {p.name: p.read_bytes() for p in (tmp_path / "code" / "fine").iterdir()} == files
 
 
 @pytest.mark.parametrize("line", [
-    'password = "correct horse battery staple"',
-    "client_secret: 'abc def ghi jkl mno'",
-    'SECRET_KEY = "django-insecure-abc123xyz"',
-    "STRIPE_SECRET_KEY=sk_live_abcdefghijklmnop",
-    'stripe_key = "rk_live_abcdefghijklmnop"',
-    "GITHUB_TOKEN=ghp_abcdefghijklmnopqrstuvwxyz0123456789",
-    'hf = "hf_abcdefghijklmnopqrstuvwxyz012345"',
-    "key=AIzaSyA1234567890abcdefghijklmnopqrstuv",
-    "db_password: s3cretpassw0rdvalue",
-    "//registry.npmjs.org/:_authToken=npm_abcdefghijklmnopqrstuvwxyz0123456789",
-    "GITLAB_TOKEN=glpat-abcdefghij0123456789",
-    "token=eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U",
-])
-def test_code_sync_secret_lines(line):
-    assert load_code_sync().is_secret(line)
-
-
-@pytest.mark.parametrize("line", [
-    "token = self.settings.token_v2",
-    "api_key = config.api_key_v2",
-    "token = next_token1234567890",
-    "pwd=/usr/lib/python3.12/site",
-    '<div class="task-sk-abcdefghijklmnopqrst">',
-    'password: "${DB_PASSWORD_VALUE}"',
-    'secret = "<your secret here>"',
-    "max_tokens = 100000000000000000",
-    "secretKey: process.env.SECRET_KEY",
+    b"token = self.settings.token_v2",
+    b"api_key = config.api_key_v2",
+    b"token = next_token1234567890",
+    b"pwd=/usr/lib/python3.12/site",
+    b"max_tokens = 100000000000000000",
+    b"secretKey: process.env.SECRET_KEY",
 ])
 def test_code_sync_code_lines(line):
     assert not load_code_sync().is_secret(line)
@@ -652,7 +686,8 @@ def test_code_sync_code_lines(line):
 
 def test_code_sync_scan_is_linear():
     is_secret = load_code_sync().is_secret
-    for line in ["a-" * 100_000, "a." * 100_000, "token=" * 35_000, 'password="' * 20_000, "BEGIN " * 50_000, "eyJ-" * 50_000]:
+    for line in [b"a-" * 100_000, b"a." * 100_000, b"token=" * 35_000, b'password="' * 20_000,
+                 b"BEGIN " * 50_000, b"eyJ-" * 50_000, b"://" + b"u" * 200_000]:
         start = time.perf_counter()
         is_secret(line)
         assert time.perf_counter() - start < 2, line[:12]  # was 14 s for 15 KB of kebab-case

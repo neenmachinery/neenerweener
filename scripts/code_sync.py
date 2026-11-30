@@ -20,20 +20,26 @@ NAME = re.compile(r"[a-z0-9-]+")
 PERSONAL = re.compile(
     r"github\.com/hwang2409|hwang2409|henryuni|henry wang|git@|[\w.+-]+@[\w-]+\.[a-z]{2,}\b", re.I
 )
-# Values whose shape alone gives them away. Every pattern starts at a fixed prefix and every
-# repetition is bounded or delimited, so a scan stays linear in the line length.
-TOKEN = (
-    r"(?-i:BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY)"
-    r"|(?<![\w-])sk-[\w-]{16,}"
-    r"|\b[sr]k_(?:live|test)_[A-Za-z0-9]{10,}"
-    r"|\bgh[pousr]_[A-Za-z0-9]{20,}|\bgithub_pat_\w{20,}"
-    r"|\b(?-i:(?:AKIA|ASIA)[0-9A-Z]{16})\b"
-    r"|\bxox[abprs]-[A-Za-z0-9-]{10,}"
-    r"|\bhf_[A-Za-z0-9]{30,}"
-    r"|\bnpm_[A-Za-z0-9]{36}"
-    r"|\bglpat-[\w-]{20}"
-    r"|\beyJ[\w-]{10,300}+\.eyJ"
-    r"|\b(?-i:AIza)[\w-]{35}"
+# Preserve main's Unicode matching. Try only the first BEGIN in each run of
+# letters/spaces: if it cannot reach PRIVATE KEY, a later BEGIN cannot either.
+LEGACY = re.compile(
+    r"\bsk-[\w-]{16}|(?<![A-Z ])(?>[A-Z ]*?BEGIN )[A-Z ]*PRIVATE KEY"
+    r"|(api_key|secret|token|password)\s*[:=]\s*[\"'][^\"']{12}", re.I
+)
+# Match ASCII signatures directly in raw bytes, including in binary files.
+TOKEN = re.compile(
+    rb"BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY"
+    rb"|\b(?:[sr]k_(?:live|test)_|whsec_)[A-Za-z0-9]{10,}"
+    rb"|\bgh[pousr]_[A-Za-z0-9]{20,}|\bgithub_pat_\w{20,}"
+    rb"|\b(?-i:(?:AKIA|ASIA)[0-9A-Z]{16})\b"
+    rb"|\bxox[a-z]-[A-Za-z0-9-]{10,}"
+    rb"|\bhf_[A-Za-z0-9]{30,}"
+    rb"|\bnpm_[A-Za-z0-9]{36}"
+    rb"|\bglpat-[\w-]{20}"
+    rb"|\beyJ[\w-]{10,300}+\.eyJ"
+    rb"|\b(?-i:AIza)[\w-]{35}"
+    rb"|://[^\s\x00:/@?#<>\"']++:[^\s\x00/@?#<>\"']++@[^\s\x00/@?#<>\"']",
+    re.I,
 )
 # Key names that end in a secret word, matched anywhere (any case, so apiKey, SECRET_KEY and
 # AWS_SECRET_ACCESS_KEY match; tokenizer and max_tokens do not, as the separator must follow).
@@ -41,36 +47,40 @@ KEY = (
     r"(?:(?:api|secret|private|access|auth|client|signing|encryption|master|stripe)[_-]?key"
     r"|secret|token|passw(?:or)?d|pwd|credentials?)"
 )
-# Spaces are allowed in the value only after these.
-SPACED_KEY = r"(?:secret|passw(?:or)?d)"
 # An optional closing quote, then := or => or : or = (not ==).
 SEP = r"[\"']?\s*(?::=|=>|[:=](?!=))\s*"
-NOT_PLACEHOLDER = r"(?![$<{%])"  # ${VAR}, <your key>, {{ var }}, %VAR%
-QUOTED = rf"[\"'`]{NOT_PLACEHOLDER}[^\"'`\s]{{12,512}}[\"'`]"
-QUOTED_SPACED = rf"[\"'`]{NOT_PLACEHOLDER}(?=[^\"'`]{{0,512}}\S\s+\S)[^\"'`\n]{{12,512}}[\"'`]"
-# Unquoted: a whole word of token characters (possessive, so no backtracking); is_secret() decides
-# whether it looks like code.
+QUOTED = r"[\"'`][^\"'`]{12,512}[\"'`]"
 BARE = r"(?P<bare>[\w/+=.-]{16,512}+)(?![\w/+=.(\[-])"
-TOKEN_RE = re.compile(TOKEN, re.I)
-KEY_VALUE = re.compile(rf"{SPACED_KEY}{SEP}{QUOTED_SPACED}|{KEY}{SEP}(?:{QUOTED}|{BARE})", re.I)
-DOTTED_NAME = re.compile(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+")  # self.settings.token_v2
+KEY_VALUE = re.compile(rf"{KEY}{SEP}(?:{QUOTED}|{BARE})".encode("ascii"), re.I)
+DOTTED_NAME = re.compile(rb"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+")  # self.settings.token_v2
+IDENTIFIER = re.compile(rb"[A-Za-z_]\w*")
 
 
-def is_secret(line: str) -> bool:
-    if TOKEN_RE.search(line):
+def is_secret(line: bytes) -> bool:
+    if TOKEN.search(line) or LEGACY.search(line.decode("utf-8", errors="replace")):
         return True
     for match in KEY_VALUE.finditer(line):
         value = match["bare"]
         if value is None:
             return True
         code_like = (
-            value.startswith(("/", "./", "~/"))  # a path
+            value.startswith((b"/", b"./", b"~/"))  # a path
             or DOTTED_NAME.fullmatch(value)  # attribute access
-            or (value.isidentifier() and "_" in value)  # a snake_case variable
+            or (b"_" in value and IDENTIFIER.fullmatch(value))  # a snake_case variable
         )
-        if not code_like and re.search(r"[A-Za-z]", value) and re.search(r"\d", value):
+        if not code_like and re.search(rb"[A-Za-z]", value):
             return True
     return False
+
+
+def is_sensitive_name(name: str) -> bool:
+    name = name.casefold()
+    return (
+        name == ".env"
+        or (name.startswith(".env.") and name not in {".env.example", ".env.sample", ".env.template"})
+        or name in {"id_rsa", "id_dsa", "id_ecdsa", "id_ed25519"}
+        or name.endswith((".pem", ".key", ".p12", ".pfx", ".keystore", ".jks"))
+    )
 
 
 def git(repo: Path, *args: str) -> bytes:
@@ -81,17 +91,12 @@ def scan(root: Path) -> list[str]:
     """Print personal-info matches as warnings; return secret matches."""
     secrets = []
     for path in sorted(p for p in root.rglob("*") if p.is_file() and not p.is_symlink()):
-        data = path.read_bytes()
-        if b"\0" in data:
-            continue  # NUL means binary; text files (UTF-8, Latin-1, ...) do not contain it
-        # Non-UTF-8 text (Latin-1 and the like) is still scanned; ASCII key names survive the replacement.
-        lines = data.decode("utf-8", errors="replace").splitlines()
-        for number, line in enumerate(lines, 1):
+        for number, line in enumerate(path.read_bytes().splitlines(), 1):
             where = f"{path.relative_to(root)}:{number}"
             if is_secret(line):
                 secrets.append(where)  # never print the line: it holds the secret
-            elif PERSONAL.search(line):
-                print(f"warning: personal info: {where}: {line.strip()[:160]}")
+            elif PERSONAL.search(line.decode("utf-8", errors="replace")):
+                print(f"warning: personal info: {where}")
     return secrets
 
 
@@ -116,6 +121,9 @@ def main() -> int:
     try:
         with tarfile.open(fileobj=io.BytesIO(archive)) as tar:
             for member in tar:
+                if is_sensitive_name(Path(member.name).name):
+                    print(f"error: sensitive filename, snapshot not written:\n{member.name}", file=sys.stderr)
+                    return 1
                 if member.isfile() and member.size > MAX_BYTES:
                     print(f"skipped: {member.name} ({member.size / MAX_BYTES:.1f} MB)")
                     continue
