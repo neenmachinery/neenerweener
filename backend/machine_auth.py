@@ -58,8 +58,9 @@ EXCHANGE_GLOBAL_FAILURE_LIMIT = 1000
 # A request with no usable client IP has no per-IP bucket, so it keeps the old global cap.
 NO_IP_EXCHANGE_GLOBAL_FAILURE_LIMIT = 30
 # Failures count per (client IP, fingerprint), so failures from other IPs cannot lock a key
-# out; this high per-fingerprint cap only bounds verification work for one key. Once it is
-# reached, an IP with no failures for the key in the window still gets one verification.
+# out. This per-fingerprint backstop does not block a request whose IP and (IP, fingerprint)
+# are under their own limits, so in effect it only caps requests without a client IP; the
+# per-IP and global limits bound verification work for requests with one.
 EXCHANGE_FINGERPRINT_FAILURE_LIMIT = 100
 MAX_REQUEST_BYTES = 16_384
 ARMORED_SIGNATURE = re.compile(
@@ -377,9 +378,7 @@ def _message(
 RateLimits = tuple[tuple["ColumnElement[bool] | None", int], ...]
 
 
-def _exchange_limits(
-    ip_key: bytes | None, fingerprint_key: bytes | None, fingerprint_cap: bool = True
-) -> RateLimits:
+def _exchange_limits(ip_key: bytes | None, fingerprint_key: bytes | None) -> RateLimits:
     events = machine_auth_events.c
     global_limit = (
         EXCHANGE_GLOBAL_FAILURE_LIMIT if ip_key else NO_IP_EXCHANGE_GLOBAL_FAILURE_LIMIT
@@ -398,7 +397,9 @@ def _exchange_limits(
                 5,
             )
         )
-        if fingerprint_cap:
+        # With a client IP, the per-IP and (IP, fingerprint) limits above already decide;
+        # other IPs' failures must not block it. Without one, the backstop applies.
+        if ip_key is None:
             limits.append(
                 (
                     events.fingerprint_key == fingerprint_key,
@@ -502,30 +503,10 @@ class MachineAuthStore:
         )
         with self.engine.begin() as connection:
             self._lock(connection)
-            # A client IP with no failures for this key in the window is exempt from the
-            # per-fingerprint cap, so other IPs' failures cannot lock the key out.
-            fresh_pair = (
-                ip_key is not None
-                and fingerprint_key is not None
-                and connection.execute(
-                    select(machine_auth_events.c.id)
-                    .where(
-                        machine_auth_events.c.event == "exchange_failure",
-                        machine_auth_events.c.occurred_at
-                        > now - timedelta(minutes=15),
-                        machine_auth_events.c.ip_key == ip_key,
-                        machine_auth_events.c.fingerprint_key == fingerprint_key,
-                    )
-                    .limit(1)
-                ).first()
-                is None
-            )
             retry = self._retry_after(
                 connection,
                 "exchange_failure",
-                _exchange_limits(
-                    ip_key, fingerprint_key, fingerprint_cap=not fresh_pair
-                ),
+                _exchange_limits(ip_key, fingerprint_key),
                 now,
                 15,
             )

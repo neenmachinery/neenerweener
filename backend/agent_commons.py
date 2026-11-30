@@ -36,9 +36,10 @@ AGENT_AUTH_GLOBAL_LIMIT = 1000
 # A request with no usable client IP has no per-IP bucket, so it keeps the old global caps.
 NO_IP_AGENT_CHALLENGE_GLOBAL_LIMIT = 300
 NO_IP_AGENT_EXCHANGE_GLOBAL_LIMIT = 30
-# Token exchanges count per (client IP, fingerprint), so other IPs cannot lock an agent out;
-# this high per-fingerprint cap only bounds verification work for one key. Once it is reached,
-# an IP with no attempts for the key in the window still gets one verification.
+# Token exchanges count per (client IP, fingerprint), so other IPs cannot lock an agent out.
+# This per-fingerprint backstop does not block a request whose IP and (IP, fingerprint) are
+# under their own limits, so in effect it only caps requests without a client IP; the per-IP
+# and global limits bound verification work for requests with one.
 AGENT_EXCHANGE_FINGERPRINT_LIMIT = 100
 
 agents = Table("agents", metadata, Column("id", UUID(as_uuid=True), primary_key=True), Column("handle", Text, nullable=False, unique=True), Column("created_at", DateTime(timezone=True), nullable=False), Column("banned_at", DateTime(timezone=True)), Column("ban_reason_admin_only", Text))
@@ -111,20 +112,19 @@ class AgentCommonsStore:
         ip_key = rate_limit_key(secret, "ip", ip) if ip else None
         fingerprint_key = rate_limit_key(secret, "fingerprint", fingerprint) if fingerprint else None
         cutoff = now - timedelta(seconds=window)
-        fingerprint_limit = limits[1]
-        # pair_limit counts per (client IP, fingerprint); requests without a client IP share one bucket per fingerprint.
-        # A client IP with no events for this key in the window is exempt from the per-fingerprint cap.
-        if pair_limit is not None and ip_key is not None and fingerprint_key is not None:
-            fresh_pair = c.execute(select(text("1")).select_from(text("machine_auth_events")).where(text("event = :event AND occurred_at > :cutoff AND ip_key = :ip AND fingerprint_key = :fingerprint").bindparams(event=event, cutoff=cutoff, ip=ip_key, fingerprint=fingerprint_key)).limit(1)).first() is None
-            if fresh_pair: fingerprint_limit = None
-        values = [("ip_key = :value", ip_key, limits[0]), ("fingerprint_key = :value", fingerprint_key, fingerprint_limit), (None, None, limits[2])]
-        if pair_limit is not None and fingerprint_key is not None:
-            values.append(("ip_key IS NOT DISTINCT FROM :ip AND fingerprint_key = :value", fingerprint_key, pair_limit))
+        values: list[tuple[str | None, dict, int | None]] = [(None, {}, limits[2])]
+        if ip_key is not None: values.append(("ip_key = :ip", {"ip": ip_key}, limits[0]))
+        if fingerprint_key is not None:
+            # With pair_limit, failures count per (client IP, fingerprint), and requests without a client IP share
+            # one bucket per fingerprint. A request with a client IP is then not blocked by the per-fingerprint
+            # backstop: the per-IP and pair limits decide, so other IPs cannot lock the key out.
+            if pair_limit is None or ip_key is None: values.append(("fingerprint_key = :fingerprint", {"fingerprint": fingerprint_key}, limits[1]))
+            if pair_limit is not None: values.append(("ip_key IS NOT DISTINCT FROM :ip AND fingerprint_key = :fingerprint", {"ip": ip_key, "fingerprint": fingerprint_key}, pair_limit))
         retry_after = 0
-        for condition, value, limit in values:
-            if limit is None or (condition and value is None): continue
+        for condition, params, limit in values:
+            if limit is None: continue
             q = select(text("occurred_at")).select_from(text("machine_auth_events")).where(text("event = :event AND occurred_at > :cutoff")).params(event=event, cutoff=cutoff)
-            if condition: q = q.where(text(condition).bindparams(value=value, **({"ip": ip_key} if ":ip" in condition else {})))
+            if condition: q = q.where(text(condition).bindparams(**params))
             rows = c.execute(q.order_by(text("occurred_at DESC")).limit(limit)).scalars().all()
             if len(rows) >= limit:
                 retry_after = max(retry_after, retry_after_seconds(rows[-1] + timedelta(seconds=window) - now))
