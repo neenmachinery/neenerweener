@@ -75,6 +75,7 @@ export function Editor({
   onCancel,
   cancelName,
   escapeOff = false,
+  locked = false,
   attachments,
   children,
 }: {
@@ -89,11 +90,13 @@ export function Editor({
   onCancel?: () => void;
   cancelName?: string;
   escapeOff?: boolean;
+  // The session ended: the text stays, read-only, and cannot be sent.
+  locked?: boolean;
   attachments?: ReactNode;
   children: ReactNode;
 }) {
   const n = length(text);
-  const submit = () => !busy && hasText(text) && onSubmit();
+  const submit = () => !busy && !locked && hasText(text) && onSubmit();
   return (
     <form
       className="editor"
@@ -101,14 +104,14 @@ export function Editor({
         e.preventDefault();
         submit();
       }}
-      onKeyDown={(e) => e.key === "Escape" && onCancel && !busy && !escapeOff && onCancel()}
+      onKeyDown={(e) => e.key === "Escape" && onCancel && !busy && !escapeOff && !locked && onCancel()}
     >
       <textarea
         ref={textarea}
         aria-label={name}
         value={text}
         // Keeps the text while a request runs, so a failure never loses it.
-        readOnly={busy}
+        readOnly={busy || locked}
         // The compose box after login, the edit box when it opens.
         autoFocus
         aria-invalid={n > LIMIT || !!error || undefined}
@@ -149,6 +152,7 @@ export function EntryRow({
   onSaved,
   onGone,
   expire,
+  expired = false,
 }: {
   entry: Entry;
   profile: Profile;
@@ -159,6 +163,8 @@ export function EntryRow({
   onSaved: (entry: Entry, message: string) => void;
   onGone: (id: number, message: string) => void;
   expire: () => void;
+  // After a 401: an open edit stays, locked, so its text is not lost; the other controls go.
+  expired?: boolean;
 }) {
   const [mode, setMode] = useState<"view" | "opening" | "edit" | "confirm" | "deleting">("view");
   // The private entry from GET, the start of the edit form.
@@ -239,6 +245,7 @@ export function EntryRow({
           <EditForm
             entry={opened}
             expire={expire}
+            locked={expired}
             saving={busy}
             error={error}
             onSave={save}
@@ -248,7 +255,7 @@ export function EntryRow({
       }
       actions={
         <>
-          {(mode === "view" || mode === "opening") && (
+          {!expired && (mode === "view" || mode === "opening") && (
             <span className="admin-actions">
               <Button
                 ref={editButton}
@@ -268,7 +275,7 @@ export function EntryRow({
               />
             </span>
           )}
-          {(mode === "confirm" || mode === "deleting") && (
+          {!expired && (mode === "confirm" || mode === "deleting") && (
             <span
               className="admin-actions"
               role="group"
@@ -306,6 +313,7 @@ export function EntryRow({
 function EditForm({
   entry,
   expire,
+  locked,
   saving,
   error,
   onSave,
@@ -313,6 +321,7 @@ function EditForm({
 }: {
   entry: AdminEntry;
   expire: () => void;
+  locked: boolean;
   saving: boolean;
   error: string;
   onSave: (edit: object) => void;
@@ -333,12 +342,13 @@ function EditForm({
       onCancel={onCancel}
       cancelName={`cancel edit entry ${entry.id}`}
       escapeOff={images.uploading}
-      attachments={<Attachments state={images} busy={saving} id={id} />}
+      locked={locked}
+      attachments={<Attachments state={images} busy={saving || locked} id={id} />}
     >
       <Button
         type="submit"
         busy={saving}
-        off={!hasText(text) || images.uploading}
+        off={!hasText(text) || images.uploading || locked}
         label="save"
         busyLabel="saving"
         name={`save entry ${entry.id}`}

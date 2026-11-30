@@ -166,7 +166,7 @@ function TimelinePage() {
   // The admin's edits and deletes, applied over every source, so load more never brings back an old version.
   const [updated, setUpdated] = useState<Record<number, Entry>>({});
   const [deleted, setDeleted] = useState<Set<number>>(new Set());
-  const [admin, expire] = useAdmin();
+  const [admin, expired, expire] = useAdmin();
   const [busy, setBusy] = useState(false);
   const [failed, setFailed] = useState(false);
   // What the always-mounted status region says, so screen readers hear loading, failure and progress.
@@ -257,7 +257,7 @@ function TimelinePage() {
   return (
     <article>
       {heading}
-      {admin && <admin.Composer profile={profile} onCreated={(e) => setCreated((prev) => [e, ...prev])} onExpired={expire} />}
+      {admin && <admin.Composer profile={profile} onCreated={(e) => setCreated((prev) => [e, ...prev])} onExpired={expire} expired={expired} />}
       {/* A page can be empty and still have older entries (the server skips bad rows); only the end is empty. */}
       {!entries.length && cursor === null && (
         <p className="muted" tabIndex={-1} ref={empty}>
@@ -288,6 +288,7 @@ function TimelinePage() {
                 setStatus(message);
               }}
               expire={expire}
+              expired={expired}
             />
           ) : (
             <TimelineEntry key={e.id} entry={e} profile={profile} now={now} className={className} />
@@ -459,17 +460,19 @@ export function EntryMedia({ media }: { media: Media[] }) {
   );
 }
 
-type ComposerProps = { profile: Profile; onCreated: (entry: Entry) => void; onExpired: () => void };
+type ComposerProps = { profile: Profile; onCreated: (entry: Entry) => void; onExpired: () => void; expired: boolean };
 // The admin parts of /timeline, all from lazy chunks: the composer, the per-entry controls, and their request.
 type AdminKit = { Composer: ComponentType<ComposerProps>; EntryRow: typeof EntryRow; send: Send };
 
 // The admin's composer and entry controls, or null. The server sends the same page to everyone; a non-secret
 // hint cookie (set at login) says whether to check the session, so visitors pay no request. Only a signed-in
 // session loads the admin chunks; the real auth is the session cookie and CSRF token on each request.
-// expire (any 401) drops them all; adminApi has cleared the hint by then.
-function useAdmin(): [AdminKit | null, () => void] {
+// expire (any 401) marks them expired; adminApi has cleared the hint by then. They stay mounted, so typed text is
+// kept: the composer and any open edit go read-only and say the session expired; the other controls go.
+function useAdmin(): [AdminKit | null, boolean, () => void] {
   const [kit, setKit] = useState<AdminKit | null>(null);
-  const expire = () => setKit(null);
+  const [expired, setExpired] = useState(false);
+  const expire = () => setExpired(true);
   useEffect(() => {
     if (!/(^|;\s*)admin_hint=1(;|$)/.test(document.cookie)) return;
     // Aborted on unmount and on the strict mode replay: an old check never writes the shared csrf token or hint.
@@ -481,7 +484,7 @@ function useAdmin(): [AdminKit | null, () => void] {
       .catch(() => {});
     return () => c.abort();
   }, []);
-  return [kit, expire];
+  return [kit, expired, expire];
 }
 
 function Back({ href }: { href: string }) {

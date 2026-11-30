@@ -206,6 +206,16 @@ async function until(check: () => boolean, what: string) {
   expect(check(), what).toBe(true);
 }
 const showsComposer = () => until(() => !!tweet(), "tweet button");
+// After a 401: the composer's alert says so and links to /admin in a new tab, so this page and its text stay.
+const notice = () => document.querySelector<HTMLElement>("#compose-error");
+function expectExpired() {
+  expect(notice()?.textContent).toBe("session expired, log in again");
+  const link = notice()?.querySelector("a");
+  expect(link?.getAttribute("href")).toBe("/admin");
+  expect(link?.getAttribute("target")).toBe("_blank");
+  expect(document.cookie).not.toContain("admin_hint");
+  expect(document.activeElement).not.toBe(document.body);
+}
 
 test("without the hint there is no session request and no composer chunk", { timeout: 5000 }, async () => {
   const calls = await openAdmin(false, signedIn);
@@ -383,14 +393,24 @@ test.each([
   expect(textarea()!.value).toBe(body);
 });
 
-test("a 401 on tweet removes the composer and the hint", { timeout: 5000 }, async () => {
-  await openAdmin(true, (url) => (url === "/api/admin/session" ? signedIn(url) : reply(401, { detail: "authentication required" })));
+test("a 401 on tweet keeps the text read-only and focused, says the session expired and sends nothing more", { timeout: 5000 }, async () => {
+  const calls = await openAdmin(true, (url) =>
+    url === "/api/admin/session" ? signedIn(url) : reply(401, { detail: "authentication required" }),
+  );
   await showsComposer();
   type("new");
+  act(() => textarea()!.focus());
   submit();
   await settle();
-  expect(textarea()).toBeNull();
-  expect(document.cookie).not.toContain("admin_hint");
+  expect(textarea()!.value).toBe("new");
+  expect(textarea()!.readOnly).toBe(true);
+  expectExpired();
+  expect(document.activeElement).toBe(textarea());
+  expect(tweet()!.getAttribute("aria-disabled")).toBe("true");
+  submit();
+  await settle();
+  expect(calls.filter(([url]) => url === "/api/admin/timeline")).toHaveLength(1);
+  expect(ids()).toEqual(["entry-4"]);
 });
 
 test("load more after a tweet uses the preload cursor, appends the older page and shows each entry once", { timeout: 5000 }, async () => {
@@ -515,7 +535,7 @@ test("a create failure shows the server's detail and keeps the text, the images 
   expect(ids()).toEqual(["entry-4"]);
 });
 
-test("an upload failure shows the server's detail; a 401 on upload removes the composer and the hint", { timeout: 5000 }, async () => {
+test("an upload failure shows the server's detail; a 401 on upload keeps the text read-only and says the session expired", { timeout: 5000 }, async () => {
   previews();
   let status = 413;
   await openAdmin(true, withMedia(undefined, () => reply(status, { detail: "image too large" })));
@@ -526,10 +546,16 @@ test("an upload failure shows the server's detail; a 401 on upload removes the c
   expect(document.querySelector("#compose-files-error")?.textContent).toBe("image too large");
   expect(rows()).toHaveLength(0);
   status = 401;
+  type("draft");
   pick([png("a")]);
   await settle();
-  expect(textarea()).toBeNull();
-  expect(document.cookie).not.toContain("admin_hint");
+  expect(textarea()!.value).toBe("draft");
+  expect(textarea()!.readOnly).toBe(true);
+  expectExpired();
+  // Focus was never in the form here, so it goes to the notice.
+  expect(document.activeElement).toBe(notice());
+  expect(document.querySelector<HTMLInputElement>("#compose-files")!.disabled).toBe(true);
+  expect(tweet()!.getAttribute("aria-disabled")).toBe("true");
 });
 
 // Edit and delete on each entry: the shared admin entry editor, after the same hint and session gate.
@@ -693,7 +719,7 @@ test("a delete failure stays armed and shows the server's detail", { timeout: 50
   expect(document.querySelector("#entry-4 .entry-main > p.error")?.textContent).toBe("unavailable, try again");
 });
 
-test("a 401 from an entry action removes every control, the composer and the hint", { timeout: 5000 }, async () => {
+test("a 401 from an entry action removes the entry controls, keeps the composer's text and moves focus to the notice", { timeout: 5000 }, async () => {
   await openAdmin(
     true,
     admin((url) => (url === "/api/admin/timeline/4" ? reply(401, { detail: "authentication required" }) : undefined)),
@@ -701,12 +727,53 @@ test("a 401 from an entry action removes every control, the composer and the hin
   );
   await showsControls();
   await showsComposer();
+  type("composer draft");
+  // A real click focuses the button; the 401 then removes it.
+  act(() => control("edit entry 4")!.focus());
   press("edit entry 4");
   await settle();
-  expect(document.querySelector("main button")).toBeNull();
-  expect(textarea()).toBeNull();
-  expect(document.cookie).not.toContain("admin_hint");
+  expect(document.querySelector(".timeline button")).toBeNull();
+  expect(textarea()!.value).toBe("composer draft");
+  expect(textarea()!.readOnly).toBe(true);
+  expectExpired();
+  expect(document.activeElement).toBe(notice());
   expect(ids()).toEqual(["entry-4", "entry-3"]);
+});
+
+test("a 401 on save keeps the open edit's text and alt read-only; nothing can be sent and the other controls go", { timeout: 5000 }, async () => {
+  const calls = await openAdmin(
+    true,
+    admin((_, init) => (init?.method === "PATCH" ? reply(401, { detail: "authentication required" }) : undefined)),
+    page([4, 3], null),
+  );
+  await showsControls();
+  await showsComposer();
+  type("composer draft");
+  press("edit entry 4");
+  await settle();
+  fill(editBox(4)!, "edited draft");
+  expect(document.activeElement).toBe(editBox(4));
+  press("save entry 4");
+  await settle();
+  expect(calls.filter(([, init]) => init?.method === "PATCH")).toHaveLength(1);
+  expect(editBox(4)?.value).toBe("edited draft");
+  expect(editBox(4)!.readOnly).toBe(true);
+  const altInput = document.querySelector<HTMLInputElement>("#entry-4 .attachment input")!;
+  expect(altInput.value).toBe("kept");
+  expect(altInput.readOnly).toBe(true);
+  expect(control("save entry 4")!.getAttribute("aria-disabled")).toBe("true");
+  expect(control("edit entry 3")).toBeNull();
+  expect(control("delete entry 3")).toBeNull();
+  expect(textarea()!.value).toBe("composer draft");
+  expectExpired();
+  expect(document.activeElement).toBe(editBox(4));
+  // Neither the save button, a submit, nor Escape sends or discards it.
+  press("save entry 4");
+  act(() => editBox(4)!.form!.dispatchEvent(new SubmitEvent("submit", { bubbles: true, cancelable: true })));
+  escape();
+  await settle();
+  expect(calls.filter(([, init]) => init?.method === "PATCH")).toHaveLength(1);
+  expect(editBox(4)?.value).toBe("edited draft");
 });
 
 test("load more after a delete and an edit shows no deleted entry, no duplicate and no old version", { timeout: 5000 }, async () => {
