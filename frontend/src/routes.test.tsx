@@ -53,7 +53,9 @@ test.each(pages.map((row) => [row.path, row] as const))("%s renders the server's
 test.each(pages.map((row) => [row.path, row] as const))("%s has one footer rss link", async (_, row) => {
   await render(row.path, { page: row.page, ...row.data }, row.fetched);
   expect(document.querySelectorAll("footer")).toHaveLength(1);
-  const footer = document.querySelector("main > footer")!;
+  // The site links are a navigation landmark, so screen readers can list and jump to them.
+  const footer = document.querySelector('main > footer > nav[aria-label="site"]')!;
+  expect(footer.parentElement!.children).toHaveLength(1);
   expect(footer.querySelectorAll('a[href="/feed.xml"]')).toHaveLength(1);
   expect(footer.querySelector('a[href="/canvas"], a[href="/forum"]')).toBeNull();
   expect(footer.querySelector('a[href="/feed.xml"]')!.outerHTML).toBe('<a href="/feed.xml">rss</a>');

@@ -34,7 +34,7 @@ def test_home_server_renders_posts_and_escapes_content(tmp_path, monkeypatch):
     assert 'an &lt;excerpt&gt; &amp; more' in markup
     assert 'href="/?tag=a"' in markup and 'href="/?tag=b"' in markup
     assert '<span class="draft muted">draft</span>' in markup
-    assert '<footer>' in markup
+    assert '<footer><nav aria-label="site">' in markup and '</nav></footer></main>' in markup
     assert 'a & <title>' not in markup and 'an <excerpt> & more' not in markup
 
 
