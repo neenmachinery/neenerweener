@@ -295,6 +295,8 @@ def test_every_store_engine_bounds_statements(module, name):
     try:
         with store.engine.connect() as connection:
             assert connection.execute(text('SHOW statement_timeout')).scalar() == '2s', f"{name} has no statement timeout"
+            dsn = connection.connection.dbapi_connection.info.dsn
+            assert "keepalives=1" in dsn and "keepalives_idle=10" in dsn, f"{name} has no TCP keepalives"
         assert store.engine.pool.timeout() == 1
     finally:
         store.engine.dispose()

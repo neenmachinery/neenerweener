@@ -26,6 +26,7 @@ from canvas import CanvasStore, authorize_canvas_write, png_bytes, snapshot_payl
 from annotations import Annotation, AnnotationStore, AnnotationStoreProtocol, Resolution, Selector, render_with_annotations, resolve, validate_selector
 from forum import ForumStore, validate_answer
 from moderation import ModerationStore
+import operations
 from operations import check_readiness, configure_logging, load_schema_heads
 from page_markup import fill_index, forum_markup, forum_thread_markup, home_markup, not_found_page, post_markup, site_footer, summary, timeline_markup
 import post_images
@@ -1409,8 +1410,10 @@ async def readyz(request: Request):
     if request.app.state.media_config.partial:
         return JSONResponse({"status": "not_ready", "reason": "media configuration invalid"}, status_code=503)
     try:
-        conflicts = await asyncio.to_thread(post_catalog.conflicts)
-    except CatalogUnavailable:
+        conflicts = await asyncio.wait_for(
+            asyncio.to_thread(post_catalog.conflicts), timeout=operations.READINESS_TIMEOUT_SECONDS
+        )
+    except (CatalogUnavailable, TimeoutError):
         return JSONResponse({"status": "not_ready", "reason": "post catalog unavailable"}, status_code=503)
     if conflicts:
         return JSONResponse({"status": "not_ready", "reason": f"post catalog conflict: {conflicts[0]}"}, status_code=503)

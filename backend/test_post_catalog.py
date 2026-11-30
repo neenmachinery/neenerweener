@@ -250,6 +250,37 @@ def test_readiness_reports_catalog_collision(monkeypatch):
     assert response.json() == {"status": "not_ready", "reason": "post catalog conflict: file-wins"}
 
 
+def test_readiness_times_out_a_hung_catalog_check(monkeypatch):
+    import threading
+    import time
+
+    import operations
+
+    release = threading.Event()
+
+    class Catalog:
+        def conflicts(self):
+            release.wait(5)
+            return []
+
+    async def ready(*_args):
+        return True, None
+
+    monkeypatch.setattr(app, "post_catalog", Catalog())
+    monkeypatch.setattr(app, "check_readiness", ready)
+    monkeypatch.setattr(operations, "READINESS_TIMEOUT_SECONDS", 0.05)
+    try:
+        with TestClient(app.app) as client:
+            started = time.monotonic()
+            response = client.get("/readyz")
+            elapsed = time.monotonic() - started
+    finally:
+        release.set()
+    assert response.status_code == 503
+    assert response.json() == {"status": "not_ready", "reason": "post catalog unavailable"}
+    assert elapsed < 2
+
+
 def test_deploy_preflight_reports_first_collision_and_database_failure(monkeypatch):
     class Catalog:
         def conflicts(self):
