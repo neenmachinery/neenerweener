@@ -12,7 +12,7 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 from fastapi.testclient import TestClient
-from PIL import ExifTags, Image, ImageCms, ImageFile
+from PIL import ExifTags, Image, ImageChops, ImageCms, ImageFile, ImageStat
 from sqlalchemy import delete, event, insert, select, text, update
 from sqlalchemy.exc import IntegrityError, OperationalError
 
@@ -27,7 +27,9 @@ from media import (
     MediaSweeper,
     MemoryMediaStore,
     S3MediaStore,
+    fit,
     process_avatar,
+    process_image,
     sweep,
     sweep_backlog,
 )
@@ -216,6 +218,154 @@ def test_small_images_are_not_upscaled(uploads):
     assert response.status_code == 201
     with Image.open(io.BytesIO(stored(store, response)["sm"])) as sm:
         assert sm.size == (30, 10)
+
+
+SRGB_ICC = ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB")).tobytes()
+
+
+def large_p_png_with_trns_and_icc(size):
+    image = Image.new("P", size, 1)
+    image.putpalette([0, 0, 0, 0, 200, 0] + [0] * 762)
+    image.paste(0, (0, 0, size[0] // 2, size[1]))
+    return encode(image, "PNG", transparency=0, icc_profile=SRGB_ICC)
+
+
+def large_rgba_png_with_icc(size):
+    image = Image.new("RGBA", size, (0, 200, 0, 255))
+    image.paste((0, 0, 0, 0), (0, 0, size[0] // 2, size[1]))
+    return encode(image, "PNG", icc_profile=SRGB_ICC)
+
+
+def large_lossless_webp(size):
+    image = Image.new("RGBA", size, (0, 200, 0, 255))
+    image.paste((0, 0, 0, 0), (0, 0, size[0] // 2, size[1]))
+    return encode(image, "WEBP", lossless=True, quality=0, method=0)
+
+
+def largest_image_made_by(monkeypatch, fn, *args):
+    """Run `fn` and return the pixel count of the largest image Pillow built through `Image._new`.
+
+    In Pillow 13 crop, convert, reduce, transpose, resize and ImageCms transforms go through `_new`; the
+    decode does not, and neither do in-place core operations such as `exif_transpose(in_place=True)`.
+    So this is a guard against the copies we know about, not a full memory measurement; callers also
+    assert a lower bound so that a spy which sees nothing fails instead of passing vacuously.
+    """
+    largest = [0]
+    real = Image.Image._new
+
+    def spy(self, im):
+        largest[0] = max(largest[0], im.size[0] * im.size[1])
+        return real(self, im)
+
+    monkeypatch.setattr(Image.Image, "_new", spy)
+    result = fn(*args)
+    monkeypatch.undo()
+    return largest[0], result
+
+
+@pytest.mark.parametrize(
+    "make",
+    [
+        pytest.param(large_p_png_with_trns_and_icc, id="p-png-trns-icc"),
+        pytest.param(large_rgba_png_with_icc, id="rgba-png-icc"),
+        pytest.param(large_lossless_webp, id="lossless-webp"),
+    ],
+)
+def test_large_uploads_are_shrunk_before_any_full_size_copy(monkeypatch, make):
+    size = (8000, 3000)
+    largest, result = largest_image_made_by(monkeypatch, process_image, make(size))
+
+    # Before the fix, convert/profileToProfile made full-size RGBA copies (24 Mpx here).
+    assert largest <= size[0] * size[1] // 6
+    assert largest >= (size[0] // 3) * (size[1] // 3)  # the spy saw at least the 3x-reduced image
+    assert (result.width, result.height) == (2048, 768)
+    with Image.open(io.BytesIO(result.lg)) as lg:
+        assert lg.mode == "RGBA" and lg.size == (2048, 768)
+        assert lg.getpixel((10, 10))[3] == 0
+        r, g, b, a = lg.getpixel((2000, 10))
+        assert a == 255 and abs(g - 200) <= 3 and r <= 3 and b <= 3
+
+
+def oriented_reference(image, orientation):
+    """The expected lg variant, computed the slow way on the full-size image."""
+    rotated = image.transpose(ORIENTATIONS[orientation])
+    return rotated.resize(fit(*rotated.size, 2048), Image.Resampling.LANCZOS)
+
+
+ORIENTATIONS = {
+    2: Image.Transpose.FLIP_LEFT_RIGHT,
+    3: Image.Transpose.ROTATE_180,
+    4: Image.Transpose.FLIP_TOP_BOTTOM,
+    5: Image.Transpose.TRANSPOSE,
+    6: Image.Transpose.ROTATE_270,
+    7: Image.Transpose.TRANSVERSE,
+    8: Image.Transpose.ROTATE_90,
+}
+
+
+@pytest.fixture(scope="module")
+def oriented_source():
+    # Odd size, so the 2x reduction ends in a partial pixel; distinct quadrants catch a wrong rotation.
+    image = Image.new("RGB", (4501, 2201), "blue")
+    image.paste("red", (0, 0, 1500, 1100))
+    image.paste("green", (1500, 0, 4501, 1100))
+    image.paste("white", (0, 1100, 1500, 2201))
+    return image
+
+
+@pytest.mark.parametrize("orientation", sorted(ORIENTATIONS))
+def test_large_oriented_png_matches_rotating_then_resizing(oriented_source, orientation):
+    """A correctness test: the memory guard above cannot see main's in-place exif_transpose copy."""
+    exif = Image.Exif()
+    exif[ExifTags.Base.Orientation] = orientation
+    result = process_image(encode(oriented_source, "PNG", exif=exif.tobytes()))
+    expected = oriented_reference(oriented_source, orientation)
+
+    assert (result.width, result.height) == expected.size
+    with Image.open(io.BytesIO(result.lg)) as lg:
+        assert lg.size == expected.size
+        difference = ImageStat.Stat(ImageChops.difference(lg.convert("RGB"), expected)).mean
+        assert max(difference) < 3, difference
+
+
+def decoded(result):
+    with Image.open(io.BytesIO(result.lg)) as lg:
+        return lg.convert("RGBA").getpixel((lg.width // 2, lg.height // 2))
+
+
+def test_16_bit_grey_png_keeps_its_tone():
+    data = encode(Image.new("I;16", (64, 32), 0x8080), "PNG")
+    with Image.open(io.BytesIO(data)) as check:
+        assert check.mode.startswith("I")
+    r, g, b, a = decoded(process_image(data))
+    assert all(abs(channel - 128) <= 2 for channel in (r, g, b)) and a == 255
+
+
+def test_16_bit_grey_png_keeps_its_transparent_value():
+    image = Image.new("I;16", (64, 32), 0x8080)
+    image.paste(Image.new("I;16", (32, 32), 1000), (0, 0))  # paste(int) byte-swaps I;16 values
+    result = process_image(encode(image, "PNG", transparency=1000))
+    with Image.open(io.BytesIO(result.lg)) as lg:
+        assert lg.mode == "RGBA"
+        assert lg.getpixel((5, 16))[3] == 0
+        assert lg.getpixel((60, 16))[3] == 255 and abs(lg.getpixel((60, 16))[0] - 128) <= 2
+
+
+def cmyk_jpeg_with_rgb_profile():
+    return encode(Image.new("CMYK", (40, 20), (0, 255, 255, 0)), "JPEG", quality=95, icc_profile=SRGB_ICC)
+
+
+@pytest.mark.parametrize(
+    ("data", "colour"),
+    [
+        pytest.param(lambda: encode(Image.new("RGB", (40, 20), "blue"), "PNG", icc_profile=b"junk" * 64), (0, 0, 255), id="garbage"),
+        pytest.param(lambda: encode(Image.new("L", (40, 20), 128), "PNG", icc_profile=SRGB_ICC), (128, 128, 128), id="grey-srgb"),
+        pytest.param(cmyk_jpeg_with_rgb_profile, (255, 0, 0), id="cmyk-rgb-profile"),
+    ],
+)
+def test_broken_or_mismatched_icc_profile_falls_back_to_plain_conversion(data, colour):
+    r, g, b, a = decoded(process_image(data()))
+    assert all(abs(got - want) <= 8 for got, want in zip((r, g, b), colour, strict=True)) and a == 255
 
 
 def animated_webp():

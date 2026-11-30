@@ -18,8 +18,18 @@ def row(number, exact, *, kind="paragraph", index=0, prefix="", suffix=""):
 
 
 def test_resolves_rendered_text_across_emphasis_and_links():
-    rendered = render_with_annotations("A **bold** and [linked](https://example.test).", [row(1, "bold and linked", prefix="A ", suffix=".")])
+    rendered = render_with_annotations("sample", "A **bold** and [linked](https://example.test).", [row(1, "bold and linked", prefix="A ", suffix=".")])
     assert rendered.resolutions[0].status == "resolved"
+
+
+def test_annotated_paragraph_preserves_ordinary_text_outside_mark():
+    body = "&amp; &lt; &gt; &amp;nbsp; selected &amp; &lt; &gt; &amp;nbsp;"
+    ordinary = html5lib.parseFragment(post_markdown.render_post(body))[0]
+    annotated = html5lib.parseFragment(render_with_annotations("sample", body, [row(1, "selected")]).html)[0]
+    annotation = annotated[0]
+    before, after = ordinary.text.split("selected")
+    assert (annotated.text, annotation.tail) == (before, after)
+    assert annotation[0].text == "selected"
 
 
 def test_resolves_lists_blockquotes_and_headings_but_not_table_cells():
@@ -30,14 +40,14 @@ def test_resolves_lists_blockquotes_and_headings_but_not_table_cells():
 
 @pytest.mark.parametrize("body", ["before `code`", "before ![image](x)", "before $x$"])
 def test_marker_follows_selection_before_inline_children(body):
-    rendered = render_with_annotations(body, [row(1, "before")]).html
+    rendered = render_with_annotations("sample", body, [row(1, "before")]).html
     assert 'aria-label="note 1"' in rendered
     assert 'id="note-1-narrow"' in rendered
 
 
 def test_link_annotations_are_valid_and_marker_is_after_link():
     for body, exact in [("[inside](https://example.test)", "inside"), ("before [inside](https://example.test) after", "before inside after"), ("before [inside](https://example.test) after", "inside"), ("[around inside text](https://example.test)", "around inside")]:
-        rendered = render_with_annotations(body, [row(1, exact)]).html
+        rendered = render_with_annotations("sample", body, [row(1, exact)]).html
         parser = html5lib.HTMLParser(strict=False)
         parser.parseFragment(rendered)
         assert parser.errors == []
@@ -59,7 +69,7 @@ def test_annotated_rendering_is_thread_local():
     parser.renderer.rules["paragraph_close"] = overlapping_close
     try:
         with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-            outputs = list(pool.map(lambda _: render_with_annotations(body, rows, parser).html, range(2)))
+            outputs = list(pool.map(lambda _: render_with_annotations("sample", body, rows, parser).html, range(2)))
     finally:
         parser.renderer.rules = original_rules
     assert parser.renderer.rules == original_rules
@@ -210,14 +220,14 @@ def test_validation_rejects_bad_selector_and_note():
 
 
 def test_resolved_note_is_rendered_for_readers():
-    result = render_with_annotations("text", [row(1, "text")])
+    result = render_with_annotations("sample", "text", [row(1, "text")])
     assert 'class="sidenote"' in result.html
     assert "a note" in result.html
 
 
 def test_annotation_after_table_marks_exact_text_and_keeps_details_out_of_table():
     body = "| left | right |\n| --- | --- |\n| cell | value |\n\nmarked paragraph"
-    result = render_with_annotations(body, [row(1, "marked paragraph")])
+    result = render_with_annotations("sample", body, [row(1, "marked paragraph")])
     parser = html5lib.HTMLParser(strict=False)
     parser.parseFragment(result.html)
     assert parser.errors == []
@@ -239,18 +249,18 @@ def test_annotation_marks_exact_text_after_mixed_block_kinds(body):
     import re
     import html as html_module
 
-    result = render_with_annotations(body, [row(1, "marked paragraph")])
+    result = render_with_annotations("sample", body, [row(1, "marked paragraph")])
     parser = html5lib.HTMLParser(strict=False)
     parser.parseFragment(result.html)
     assert parser.errors == []
-    marked = [html_module.unescape(value) for value in re.findall(r"<mark>(.*?)</mark>", result.html)]
+    marked = [html_module.unescape(value) for value in re.findall(r"<mark>(.*?)</mark>", result.html, re.DOTALL)]
     assert marked == ["marked paragraph"]
     assert result.html.count('<span class="sidenote"') == 1
     assert result.html.count('<details class="ann-note"') == 1
 
 
 def test_annotation_after_leading_code_marks_exact_selector():
-    result = render_with_annotations("`neenerweener` dumb spam account name", [row(1, "dumb spam account name")])
+    result = render_with_annotations("sample", "`neenerweener` dumb spam account name", [row(1, "dumb spam account name")])
     assert result.resolutions[0].status == "resolved"
     assert '<mark>dumb spam account name</mark>' in result.html
     assert result.html.index('class="ann-ref-wide"') > result.html.index('name</mark>')
@@ -276,11 +286,11 @@ def test_rendered_mark_fragments_match_every_canonical_segment(body):
     for segment, _ in blocks[0].segments:
         selections = {segment[left:right] for left in range(len(segment)) for right in range(left + 1, len(segment) + 1)}
         for exact in selections:
-            result = render_with_annotations(body, [row(1, exact)])
+            result = render_with_annotations("sample", body, [row(1, exact)])
             if result.resolutions[0].status != "resolved":
                 continue
-            marked = "".join(html_module.unescape(value) for value in re.findall(r"<mark>(.*?)</mark>", result.html))
-            assert marked == exact
+            marked = "".join(html_module.unescape(value) for value in re.findall(r"<mark>(.*?)</mark>", result.html, re.DOTALL))
+            assert marked.replace("<br />", "").replace("\n", " ") == exact
 
 
 @pytest.fixture
@@ -336,14 +346,32 @@ def test_postgres_repair_put_same_and_changed_slug(annotation_db, monkeypatch):
     app.app.dependency_overrides[app.require_browser_mutation] = lambda: app.Access(None)
     try:
         with TestClient(app.app) as client:
-            same = client.put(f"/api/admin/annotations/{created.id}/anchor", json={"post_slug":"sample", "selector":{"block_kind":"paragraph", "block_index":0, "exact":"text"}})
-            moved = client.put(f"/api/admin/annotations/{created.id}/anchor", json={"post_slug":"other", "selector":{"block_kind":"paragraph", "block_index":0, "exact":"text"}})
+            anchor = _text_anchor(client, "sample")
+            path = f"/api/admin/annotations/{created.id}/anchor"
+            same = client.put(path, json={"post_slug": "sample", "anchor": anchor})
+            before = annotation_db.list_admin()
+            wrong_post = client.put(path, json={"post_slug": "other", "anchor": anchor})
+            assert wrong_post.status_code == 422
+            assert annotation_db.list_admin() == before
+            moved = client.put(path, json={"post_slug": "other", "anchor": _text_anchor(client, "other")})
         assert same.status_code == 200
         assert moved.status_code == 200
         assert moved.json()["post_slug"] == "other"
         assert moved.json()["note_text"] == " note "
+        assert annotation_db.list_admin()[0].selector == Selector("paragraph", 0, "text")
     finally:
         app.app.dependency_overrides.clear()
+
+
+def test_postgres_create_and_repair_reject_resolution_to_another_block(annotation_db):
+    body = "first\n\nsecond"
+    selector = Selector("paragraph", 0, "second")
+    row = annotation_db.create("sample", Selector("paragraph", 0, "first"), "note", body)
+    with pytest.raises(ValueError, match="not-found"):
+        annotation_db.create("sample", selector, "note", body)
+    with pytest.raises(ValueError, match="not-found"):
+        annotation_db.repair(row.id, "sample", selector, body)
+    assert annotation_db.list_admin() == [row]
 
 
 def test_postgres_overlapping_creates_are_serialized(annotation_db):
@@ -427,7 +455,7 @@ def test_annotation_api_has_stable_domain_errors(monkeypatch, error, detail):
     app.app.dependency_overrides[app.require_browser_mutation] = lambda: app.Access(None)
     try:
         with TestClient(app.app) as client:
-            response = client.post("/api/admin/annotations", json={"post_slug":"sample", "selector":{"block_kind":"paragraph", "block_index":0, "exact":"text"}, "note_text":"note"})
+            response = client.post("/api/admin/annotations", json={"post_slug":"sample", "anchor":_text_anchor(client, "sample"), "note_text":"note"})
         assert response.status_code == 422
         assert response.json()["detail"] == detail
     finally:
@@ -460,11 +488,106 @@ def test_annotation_api_note_is_stored_exactly_as_sent(annotation_api):
     app.app.dependency_overrides[app.require_browser_mutation] = lambda: app.Access(None)
     try:
         with TestClient(app.app) as client:
-            response = client.post("/api/admin/annotations", json={"post_slug":"sample", "selector":{"block_kind":"paragraph", "block_index":0, "exact":"text"}, "note_text":"  exact  "})
+            response = client.post("/api/admin/annotations", json={"post_slug":"sample", "anchor":_text_anchor(client, "sample"), "note_text":"  exact  "})
         assert response.status_code == 201
         assert annotation_api.rows[0].note_text == "  exact  "
     finally:
         app.app.dependency_overrides.clear()
+
+
+def _rendered_block(client, slug, tag="p", occurrence=0):
+    response = client.get(f"/api/posts/{slug}")
+    assert response.status_code == 200, response.text
+    fragment = html5lib.parseFragment(response.json()["html"], namespaceHTMLElements=False)
+    return list(fragment.iter(tag))[occurrence]
+
+
+def _text_anchor(client, slug):
+    return {"block_text": "text", "start": 0, "end": 4, "block_kind": "paragraph",
+            "block_id": _rendered_block(client, slug).get("data-annotation-block")}
+
+
+@pytest.mark.parametrize("body, displayed, offsets, kind, expected, options", [
+    pytest.param("plain text", "plain text", (6, 10), "paragraph", ("text", "plain ", ""), {}, id="plain"),
+    pytest.param("*one* [two](x) three", "one two three", (0, 7), "paragraph", ("one two", "", " three"), {}, id="emphasis-link"),
+    pytest.param("A &amp; &lt; &gt;&nbsp;B", "A & < >\xa0B", (2, 9), "paragraph", ("& < > B", "A ", ""), {}, id="entities"),
+    pytest.param("😀 before selected 🚀 after", "😀 before selected 🚀 after", (10, 21), "paragraph", ("selected 🚀", "😀 before ", " after"), {}, id="emoji"),
+    pytest.param("😀 before selected 🚀 after", "😀 before selected 🚀 after", (10, 20), "paragraph", None, {}, id="split-surrogate"),
+    pytest.param("- outer selected\n  - inner text", "outer selected\n\n", (6, 14), "list_item", ("selected", "outer ", ""), {}, id="nested-list-parent"),
+    pytest.param("before `code` after", "before code after", (0, 6), "paragraph", ("before", "", " after"), {}, id="before-code"),
+    pytest.param("before `code` after", "before code after", (12, 17), "paragraph", ("after", "before ", ""), {}, id="after-code"),
+    pytest.param("before `code` after", "before code after", (0, 10), "paragraph", None, {}, id="touch-code"),
+    pytest.param("before <i>inline</i> after", "before inline after", (0, 6), "paragraph", None, {"unmarked": True}, id="inline-html"),
+    pytest.param("## before <i>inline</i>", "before inline#", (0, 6), "heading", None, {"tag": "h2", "unmarked": True}, id="heading-inline-html"),
+    pytest.param("## a heading", "a heading#", (2, 9), "heading", ("heading", "a ", ""), {"tag": "h2"}, id="heading"),
+    pytest.param("same x same y", "same x same y", (7, 11), "paragraph", ("same", "same x ", " y"), {}, id="second-occurrence"),
+    pytest.param("plain text", "old text", (0, 3), "paragraph", None, {}, id="stale"),
+    pytest.param("plain text", "plain  text", (0, 5), "paragraph", None, {}, id="stale-whitespace"),
+    pytest.param("one\ntwo", "one\ntwo", (0, 7), "paragraph", ("one two", "", ""), {}, id="softbreak"),
+    pytest.param("one   two", "one   two", (0, 9), "paragraph", ("one two", "", ""), {}, id="collapsed-spaces"),
+    pytest.param("one  \ntwo", "one\ntwo", (0, 7), "paragraph", ("one two", "", ""), {}, id="hardbreak"),
+    pytest.param("before ![image](x) after", "before  after", (8, 13), "paragraph", ("after", "before ", ""), {}, id="beside-image"),
+    pytest.param("before ![image](x) after", "before  after", (0, 13), "paragraph", None, {}, id="cross-image"),
+    pytest.param("before $x & y$ after", "before x & y after", (13, 18), "paragraph", ("after", "before ", ""), {}, id="beside-math"),
+    pytest.param("before <https://example.test> after", "before https://example.test after", (28, 33), "paragraph", ("after", "before https://example.test ", ""), {}, id="beside-autolink"),
+    pytest.param("before <https://example.test> after", "before https://example.test after", (7, 27), "paragraph", None, {}, id="touch-autolink"),
+    pytest.param("<https://example.test>", "https://example.test", (0, 5), "paragraph", None, {"unmarked": True}, id="autolink-only"),
+    pytest.param("<i>unannotatable</i>\n\nsame\n\nsa`m`e", "same", (0, 2), "paragraph", ("sa", "", " e"), {"occurrence": 2, "index": 1}, id="r4-collision"),
+    pytest.param("<div><p>same</p></div>\n\nsa`m`e", "same", (0, 2), "paragraph", ("sa", "", " e"), {"occurrence": 1}, id="raw-html-before"),
+    pytest.param("- tight item", "tight item", (6, 10), "list_item", ("item", "tight ", ""), {}, id="tight-list"),
+    pytest.param("- loose item\n\n  second paragraph", "second paragraph", (7, 16), "list_item", ("paragraph", "second ", ""), {"tag": "p", "occurrence": 1, "index": 1}, id="loose-list"),
+    pytest.param("- outer selected\n  - inner text", "inner text", (0, 5), "list_item", ("inner", "", " text"), {"occurrence": 1, "index": 1}, id="nested-list-child"),
+    pytest.param("- outer\n\n  - inner text\n\n    second paragraph", "inner text", (0, 5), "list_item", ("inner", "", " text"), {"tag": "p", "occurrence": 1, "index": 1}, id="nested-loose-list-child"),
+    pytest.param("sa`m`e", "same", (0, 2), "paragraph", None, {"change": "edit"}, id="stale-id-after-edit"),
+    pytest.param("plain text", "plain text", (0, 5), "paragraph", None, {"change": "forge"}, id="forged-id"),
+    pytest.param("plain text", "plain text", (0, 5), "heading", None, {"tag": "p"}, id="wrong-kind"),
+    pytest.param("plain text", "plain text", (0, 5), "paragraph", None, {"change": "omit"}, id="missing-id"),
+    pytest.param("first then second", "first then second", (11, 17), "paragraph", ("second", "first then ", ""), {"existing": True}, id="with-existing-annotation"),
+])
+def test_annotation_api_maps_displayed_selection(annotation_api, annotation_db, monkeypatch, body, displayed, offsets, kind, expected, options):
+    catalog = _Catalog(body)
+    monkeypatch.setattr(app, "post_catalog", catalog)
+    monkeypatch.setattr(app, "annotation_store", annotation_db)
+    if options.get("existing"):
+        annotation_db.create("sample", Selector("paragraph", 0, "first", suffix=" then second"), "existing note", body)
+    before = annotation_db.list_for_post("sample")
+    tag = options.get("tag", "li" if kind == "list_item" else "p")
+    start, end = offsets
+    change = options.get("change")
+    with TestClient(app.app) as client:
+        block = _rendered_block(client, "sample", tag, options.get("occurrence", 0))
+        if options.get("occurrence") and kind == "paragraph":
+            assert _rendered_block(client, "sample").get("data-annotation-block") is None
+        if options.get("existing"):
+            assert block.find(".//mark") is not None
+        block_id = block.get("data-annotation-block")
+        if options.get("unmarked"):
+            assert block_id is None
+        else:
+            assert block_id
+        anchor = {"block_text": displayed, "start": start, "end": end, "block_kind": kind, "block_id": block_id or ""}
+        if change == "edit":
+            catalog.body = "same\n\n" + body
+        elif change == "forge":
+            anchor["block_id"] += "-forged"
+        elif change == "omit":
+            del anchor["block_id"]
+        response = client.post("/api/admin/annotations", json={"post_slug": "sample", "anchor": anchor, "note_text": "note"})
+    after = annotation_db.list_for_post("sample")
+    if expected is None:
+        assert response.status_code == 422, response.text
+        if change != "omit":
+            assert response.json() == {"detail": "selection is not annotatable"}
+        assert after == before
+    else:
+        assert response.status_code == 201, response.text
+        exact, prefix, suffix = expected
+        index = options.get("index", 0)
+        assert after[:-1] == before
+        assert after[-1].selector == Selector(kind, index, exact, prefix, suffix)
+        match = resolve(body, after)[-1]
+        assert (match.status, match.block_index, match.start, match.end) == ("resolved", index, len(prefix), len(prefix) + len(exact))
+        assert response.json()["status"] == "resolved"
 
 
 def test_annotation_api_missing_post_update_is_orphaned(monkeypatch):
@@ -494,7 +617,7 @@ def test_annotation_api_repair_preserves_note_and_moves_slug(monkeypatch):
     app.app.dependency_overrides[app.require_browser_mutation] = lambda: app.Access(None)
     try:
         with TestClient(app.app) as client:
-            response = client.put("/api/admin/annotations/1/anchor", json={"post_slug":"sample", "selector":{"block_kind":"paragraph", "block_index":0, "exact":"text"}})
+            response = client.put("/api/admin/annotations/1/anchor", json={"post_slug":"sample", "anchor":_text_anchor(client, "sample")})
         assert response.status_code == 200
         assert response.json()["note_text"] == "kept note"
     finally:
@@ -511,20 +634,20 @@ def test_real_fixture_edit_preserves_and_orphans_annotations():
 def test_fallback_details_cover_heading_and_table_cell():
     body = "# heading\n\n| cell |\n| --- |\n| value |"
     rows = [row(1, "heading", kind="heading"), row(2, "value", kind="table_cell", index=2)]
-    rendered = render_with_annotations(body, rows).html
+    rendered = render_with_annotations("sample", body, rows).html
     assert rendered.count('class="ann-note"') == 1
     assert "</h1>\n<details" in rendered
 
 
 def test_document_order_controls_note_numbers_and_long_notes_stay_visible():
     rows = [row(9, "upper", index=1), Annotation(2, "sample", Selector("paragraph", 0, "lower"), "x" * 401)]
-    rendered = render_with_annotations("lower\n\nupper", rows).html
+    rendered = render_with_annotations("sample", "lower\n\nupper", rows).html
     assert rendered.index('aria-label="note 1"') < rendered.index('aria-label="note 2"')
     assert "class=\"ann-note ann-note-long\"" in rendered
 
 
 def test_note_newlines_are_preserved_in_both_copies():
-    rendered = render_with_annotations("text", [Annotation(1, "sample", Selector("paragraph", 0, "text"), "one  two\nthree")]).html
+    rendered = render_with_annotations("sample", "text", [Annotation(1, "sample", Selector("paragraph", 0, "text"), "one  two\nthree")]).html
     assert "one  two\nthree" in rendered
 
 
@@ -533,8 +656,10 @@ def test_unresolved_annotations_render_like_a_plain_post(body, monkeypatch):
     monkeypatch.setattr(app, "annotation_store", _FakeStore())
     app.annotation_store.rows = [row(1, "no such text anywhere")]
     monkeypatch.setattr(app, "post_catalog", _Catalog(body))
-    assert render_with_annotations(body, app.annotation_store.rows, app.md).html == app.md.render(body, {"heading_anchors": True})
-    assert app._get_post_data("sample")["html"] == app.render_post(body)
+    annotated = app._get_post_data("sample")["html"]
+    app.annotation_store.rows.clear()
+    assert annotated == app._get_post_data("sample")["html"]
+    assert 'data-annotation-block=' in annotated
 
 
 def test_annotated_post_parses_the_body_at_most_twice(monkeypatch):
