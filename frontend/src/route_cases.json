@@ -580,6 +580,10 @@
   {
    "path": "/admin/agents",
    "label": "agents"
+  },
+  {
+   "path": "/admin/annotations",
+   "label": "annotations"
   }
  ]
 }

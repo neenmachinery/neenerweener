@@ -154,6 +154,7 @@ def test_feed_no_excerpt_entry_is_rendered_html(tmp_path, monkeypatch):
     assert 'href="https://www.neenerweener.ca/posts/source#sec"' in html
     assert "](" not in html
     assert 'class="anchor"' not in html
+    assert "data-annotation-block" not in html
 
 
 def test_feed_excerpt_entry_unchanged(tmp_path, monkeypatch):

@@ -190,7 +190,7 @@ test("delete arms inline with id names, Escape disarms back to delete, one DELET
   await flush();
   expect(named("edit entry 42")?.textContent).toBe("editloading");
   const del = named("delete entry 42")!;
-  expect(del.textContent).toBe("deletedelete");
+  expect(del.textContent).toBe("delete");
   act(() => del.click());
   const group = named("delete entry 42?")!;
   expect(group.getAttribute("role")).toBe("group");
@@ -268,7 +268,7 @@ test("edit opens the private body with id names; Escape cancels to edit; a faile
   expect(box.value).toBe("private *markdown*");
   expect(document.activeElement).toBe(box);
   expect(named("save entry 42")?.textContent).toBe("savesaving");
-  expect(named("cancel edit entry 42")?.textContent).toBe("cancelcancel");
+  expect(named("cancel edit entry 42")?.textContent).toBe("cancel");
   key(box, "Escape");
   expect(document.querySelector("textarea[aria-label='edit entry 42']")).toBeNull();
   expect(document.activeElement).toBe(named("edit entry 42"));

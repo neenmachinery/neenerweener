@@ -2029,3 +2029,10 @@ article :is(h2, h3, h4, h5, h6) .anchor:focus-visible {
   .ann-ref-narrow { display: inline; }
   .sidenote { display: none; }
 }
+.annotation-slot { margin: .5rem 0 1rem; }
+.annotation-editor { padding: .75rem; border: 1px solid var(--line); border-radius: 6px; }
+.annotation-editor textarea { width: 100%; min-height: 5rem; }
+.annotation-editor > div { display: flex; gap: .5rem; margin-top: .5rem; }
+.annotation-admin { display: inline-flex; gap: .35rem; margin-left: .5rem; }
+.sidenote > .annotation-admin { grid-column: 2; margin: .35rem 0 0; }
+.ann-note > .annotation-admin { margin: .5rem 0 0; }
