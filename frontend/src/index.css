@@ -131,7 +131,8 @@ main > footer,
 }
 
 /* The footer's links are in a nav landmark, which lays them out in a row. */
-:is(main, .admin-content) > footer > nav {
+main > footer > nav,
+.admin-content > footer > nav {
   display: flex;
   flex-wrap: wrap;
   gap: 1.5rem;
