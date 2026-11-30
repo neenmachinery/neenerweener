@@ -29,18 +29,22 @@ md.core.ruler.after("inline", "heading_anchors", add_heading_anchors)
 
 
 def image_alt_text(state) -> None:
-    # Entities and backslash escapes stay text_special tokens inside images (text_join only reaches top-level
-    # children), and renderInlineAsText drops them, so alt="Tom &amp; Jerry" would lose the "&".
+    # renderInlineAsText skips several inline token types. Only normalize image children.
     def join(children) -> None:
         for child in children or []:
-            if child.type == "text_special":
+            if child.type in {"text_special", "code_inline", "html_inline", "math_inline"}:
                 child.type = "text"
+            elif child.type in {"hardbreak", "softbreak"}:
+                child.type = "text"
+                child.content = " "
             elif child.type == "image":
                 join(child.children)
 
     for token in state.tokens:
         if token.type == "inline":
-            join(token.children)
+            for child in token.children or []:
+                if child.type == "image":
+                    join(child.children)
 
 
 md.core.ruler.after("text_join", "image_alt_text", image_alt_text)

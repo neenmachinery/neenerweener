@@ -1,4 +1,5 @@
 import re
+from html import escape
 
 import pytest
 
@@ -151,28 +152,32 @@ def test_move_keeps_crlf_bytes_outside_the_image():
 def test_first_resize_writes_raw_html_and_later_ones_change_only_the_width():
     body = f'para\n\n![a "q" <b> *c*](/media/{A}/lg.webp)\n\nend\n'
     first = edit(post_images.resize, body, A, 640)
-    # The alt is what the renderer gave the Markdown image (markup inside alt is dropped), escaped.
-    assert first == f'para\n\n<img src="/media/{A}/lg.webp" alt="a &quot;q&quot;  c" width="640">\n\nend\n'
-    assert 'alt="a &quot;q&quot;  c"' in app.render_post(body)
+    # Resize uses the same escaped alt as the Markdown renderer.
+    assert first == f'para\n\n<img src="/media/{A}/lg.webp" alt="a &quot;q&quot; &lt;b&gt; c" width="640">\n\nend\n'
+    assert 'alt="a &quot;q&quot; &lt;b&gt; c"' in app.render_post(body)
     second = edit(post_images.resize, first, A, 320)
     assert second == first.replace('width="640"', 'width="320"')
     assert images(second)[A].width == 320
-    assert f'<img src="/media/{A}/lg.webp" alt="a &quot;q&quot;  c" width="320">' in app.render_post(second)
+    assert f'<img src="/media/{A}/lg.webp" alt="a &quot;q&quot; &lt;b&gt; c" width="320">' in app.render_post(second)
     # A hand-written <img> without a width gets one, and nothing else in it changes.
     hand = f"x\n\n<img alt='k' src='/media/{A}/lg.webp' />\n"
     assert edit(post_images.resize, hand, A, 50) == f"x\n\n<img alt='k' src='/media/{A}/lg.webp' width=\"50\" />\n"
 
 
-def test_resize_keeps_entities_and_escapes_in_alt():
-    body = f'![Tom &amp; Jerry \\* 5 &lt; 6](/media/{A}/lg.webp)\n'
-    rendered = 'alt="Tom &amp; Jerry * 5 &lt; 6"'
-    assert images(body)[A].alt == "Tom & Jerry * 5 < 6"
-    assert rendered in app.render_post(body)
+@pytest.mark.parametrize(("source", "alt"), [
+    (r"Tom &amp; Jerry \* 5 &lt; 6", "Tom & Jerry * 5 < 6"),
+    ("run `x & y` now", "run x & y now"),
+])
+def test_resize_keeps_inline_content_in_alt(source, alt):
+    body = f'![{source}](/media/{A}/lg.webp)\n'
+    rendered = f'alt="{escape(alt)}"'
     resized = edit(post_images.resize, body, A, 300)
     assert resized == f'<img src="/media/{A}/lg.webp" {rendered} width="300">\n'
+    assert images(body)[A].alt == alt
+    assert rendered in app.render_post(body)
     assert rendered in app.render_post(resized)
     moved = edit(post_images.move, f"x\n\n{body}", A, 0)
-    assert moved.startswith(body) and images(moved)[A].alt == "Tom & Jerry * 5 < 6"
+    assert moved.startswith(body) and images(moved)[A].alt == alt
     assert rendered in app.render_post(moved)
 
 

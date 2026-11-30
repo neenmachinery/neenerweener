@@ -917,8 +917,16 @@ def test_image_caption():
     assert '<p><img src="/images/q.png" alt="no title" /></p>' in html
 
 
-@pytest.mark.parametrize(("source", "alt"), [("Tom &amp; Jerry", "Tom &amp; Jerry"), (r"a \* b", "a * b"), ("5 &lt; 6", "5 &lt; 6"), (r"x \[y\] &copy;", "x [y] ©")])
-def test_image_alt_keeps_entities_and_escapes(source, alt):
+@pytest.mark.parametrize(("source", "alt"), [
+    ("Tom &amp; Jerry", "Tom &amp; Jerry"),
+    (r"a \* b", "a * b"),
+    ("5 &lt; 6", "5 &lt; 6"),
+    (r"x \[y\] &copy;", "x [y] ©"),
+    ("run `x & y` now", "run x &amp; y now"),
+    ("a\nb  \nc", "a b c"),
+    ("<b>$x&y$</b>", "&lt;b&gt;x&amp;y&lt;/b&gt;"),
+])
+def test_image_alt_keeps_inline_content(source, alt):
     assert app.render_post(f"![{source}](/images/p.png)") == f'<p><img src="/images/p.png" alt="{alt}" /></p>\n'
     assert app.render_post(f'![{source}](/images/p.png "cap")') == f'<figure><img src="/images/p.png" alt="{alt}" title="cap" /><figcaption>cap</figcaption></figure>\n'
 
