@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import io
 import logging
 import os
+import threading
 import uuid
 from dataclasses import dataclass, fields
+from collections.abc import Callable
 from typing import Protocol
 
 from PIL import Image, ImageCms, ImageOps
@@ -18,6 +21,10 @@ MAX_SIDE = 12_000
 LG_EDGE, LG_QUALITY = 2048, 82
 SM_EDGE, SM_QUALITY = 800, 80
 SWEEP_LIMIT = 20
+SWEEP_MAX_BATCHES = 10  # per periodic run, so a stuck bucket cannot keep one run going forever
+SWEEP_INTERVAL_SECONDS = 600
+SWEEP_FIRST_DELAY_SECONDS = 60
+SWEEP_STOP_TIMEOUT_SECONDS = 10
 FORMATS = ("JPEG", "PNG", "WEBP")
 VARIANTS = ("lg", "sm")
 CONTENT_TYPE = "image/webp"
@@ -213,13 +220,90 @@ def store_image(assets: MediaAssets, store: MediaStore, image: ProcessedImage) -
     return asset_id
 
 
-def sweep(assets: MediaAssets, store: MediaStore) -> None:
-    """Remove a bounded batch of expired assets: objects first, then the row."""
-    for asset_id in assets.expired_media_assets(SWEEP_LIMIT):
+def sweep(assets: MediaAssets, store: MediaStore) -> tuple[int, int]:
+    """Remove a bounded batch of expired assets: objects first, then the row.
+
+    Returns (selected, removed).
+    """
+    selected = assets.expired_media_assets(SWEEP_LIMIT)
+    removed = 0
+    for asset_id in selected:
         try:
             for variant in VARIANTS:
                 store.delete(media_key(asset_id, variant))
         except Exception as exc:
-            logger.warning("media.sweep.object_delete_failed: %s", type(exc).__name__)
+            logger.warning("media.sweep.object_delete_failed: %s %s", asset_id, type(exc).__name__)
             continue  # keep the row so the next sweep retries
         assets.delete_media_asset(asset_id)
+        removed += 1
+    return len(selected), removed
+
+
+def sweep_backlog(
+    assets: MediaAssets,
+    store: MediaStore,
+    max_batches: int = SWEEP_MAX_BATCHES,
+    stopping: Callable[[], bool] = lambda: False,
+) -> int:
+    """Sweep batches while they come back full and make progress, up to max_batches. Returns assets removed."""
+    total = 0
+    for _ in range(max_batches):
+        if stopping():
+            break
+        selected, removed = sweep(assets, store)
+        total += removed
+        if selected < SWEEP_LIMIT or removed == 0:
+            break
+    return total
+
+
+class MediaSweeper:
+    """Runs sweep_backlog in a worker thread every interval, from the app lifespan."""
+
+    def __init__(
+        self,
+        assets: MediaAssets,
+        store: MediaStore,
+        *,
+        interval: float = SWEEP_INTERVAL_SECONDS,
+        first_delay: float = SWEEP_FIRST_DELAY_SECONDS,
+        run: Callable[..., object] = sweep_backlog,
+    ):
+        self.assets, self.store = assets, store
+        self.interval, self.first_delay, self.run = interval, first_delay, run
+        self._wake = asyncio.Event()
+        self._stopping = threading.Event()  # read by the worker thread between batches
+        self._task: asyncio.Task | None = None
+
+    def start(self) -> None:
+        self._task = asyncio.create_task(self._loop(), name="media-sweeper")
+
+    async def _loop(self) -> None:
+        delay = self.first_delay
+        while True:
+            try:
+                await asyncio.wait_for(self._wake.wait(), delay)
+                return
+            except TimeoutError:
+                pass
+            delay = self.interval
+            try:
+                await asyncio.to_thread(self.run, self.assets, self.store, stopping=self._stopping.is_set)
+            except Exception as exc:
+                logger.warning("media.sweep.unavailable: %s", type(exc).__name__)
+
+    async def stop(self, timeout: float = SWEEP_STOP_TIMEOUT_SECONDS) -> None:
+        """Let an in-flight batch finish (up to timeout), then end the loop."""
+        if self._task is None:
+            return
+        self._stopping.set()
+        self._wake.set()
+        try:
+            await asyncio.wait_for(asyncio.shield(self._task), timeout)
+        except TimeoutError:
+            self._task.cancel()
+            try:
+                await self._task
+            except asyncio.CancelledError:
+                pass
+        self._task = None
