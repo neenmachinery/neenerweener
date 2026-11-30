@@ -386,6 +386,46 @@ def test_code_api(code_dir):
     assert c.get("/api/code/demo/file/missing.py").status_code == 404
 
 
+def code_lines(client, path: str) -> list[str]:
+    html = client.get(f"/api/code/demo/file/{path}").json()["html"]
+    lines = html.split("\n")
+    assert lines.pop() == ""
+    assert all(line.startswith('<span class="line">') and line.endswith("</span>") for line in lines)
+    return [re.sub(r"<[^>]*>", "", line).replace("&#13;", "\r") for line in lines]
+
+
+@pytest.mark.parametrize(
+    ("name", "data", "expected"),
+    [
+        ("lead.py", b"\n\n\nx = 1\n", ["", "", "", "x = 1"]),
+        ("trail.py", b"x = 1\n\n\n", ["x = 1", "", ""]),
+        ("lead.txt", b"\n\nplain\n\n", ["", "", "plain", ""]),
+        ("ff.py", "a = 1\x0c# b\u2028c\x0bd\x85e\ny = 2\n".encode(), ["a = 1\x0c# b\u2028c\x0bd\x85e", "y = 2"]),
+        ("crlf.py", b"s = '''a\r\nb'''\r\n\r\nz = 1\r\n", ["s = '''a", "b'''", "", "z = 1"]),
+        ("cr.txt", b"a\rb\nc\n", ["a\rb", "c"]),
+        ("open.py", b"\nx = 1", ["", "x = 1"]),
+        ("empty.py", b"", [""]),
+    ],
+)
+def test_code_lines_match_the_raw_file(code_dir, name, data, expected):
+    (code_dir / "demo" / name).write_bytes(data)
+    c = TestClient(app.app)
+    assert code_lines(c, name) == expected
+    raw = c.get(f"/code-raw/demo/{name}").content.decode()
+    assert raw.replace("\r\n", "\n").removesuffix("\n").split("\n") == expected
+
+
+def test_code_lines_close_spans_in_multiline_tokens(code_dir):
+    (code_dir / "demo" / "multi.py").write_text("s = '''a\x0cb\nc\u2028d\n'''  # x\x0cy\n", newline="")
+    html = TestClient(app.app).get("/api/code/demo/file/multi.py").json()["html"]
+    lines = html.split("\n")[:-1]
+    assert len(lines) == 3
+    for line in lines:  # the highlighting spans open and close inside each line
+        assert line.count("<span") == line.count("</span>")
+    assert '<span class="line"><span class="s1">c\u2028d</span></span>' == lines[1]
+    assert '<span class="c1"># x\x0cy</span>' in lines[2]
+
+
 def test_code_raw_head(code_dir):
     c = TestClient(app.app)
     for path in ("src/plot.png", "main.py"):
