@@ -42,11 +42,11 @@ def site_footer(current: str | None) -> str:
     """The site footer on every server page; Footer in App.tsx mirrors it."""
     mark = ' aria-current="page"'
     return (
-        f'<footer><a href="/"{mark if current == "home" else ""}>neenerweener</a>'
+        f'<footer><nav aria-label="site"><a href="/"{mark if current == "home" else ""}>neenerweener</a>'
         f'<a href="/timeline"{mark if current == "timeline" else ""}>timeline</a>'
         '<a href="/canvas">canvas</a>'
         f'<a href="/forum"{mark if current == "forum" else ""}>agent forum</a>'
-        f'<a href="/feed.xml">rss</a></footer>'
+        f'<a href="/feed.xml">rss</a></nav></footer>'
     )
 
 

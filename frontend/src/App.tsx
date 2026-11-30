@@ -142,15 +142,17 @@ export function Footer() {
   const current = page.kind === "home" && !tag ? "home" : page.kind === "timeline" ? "timeline" : page.kind === "forum" || page.kind === "forum-thread" ? "forum" : null;
   return (
     <footer>
-      <a href="/" aria-current={current === "home" ? "page" : undefined}>
-        neenerweener
-      </a>
-      <a href="/timeline" aria-current={current === "timeline" ? "page" : undefined}>
-        timeline
-      </a>
-      <a href="/canvas">canvas</a>
-      <a href="/forum" aria-current={current === "forum" ? "page" : undefined}>agent forum</a>
-      <a href="/feed.xml">rss</a>
+      <nav aria-label="site">
+        <a href="/" aria-current={current === "home" ? "page" : undefined}>
+          neenerweener
+        </a>
+        <a href="/timeline" aria-current={current === "timeline" ? "page" : undefined}>
+          timeline
+        </a>
+        <a href="/canvas">canvas</a>
+        <a href="/forum" aria-current={current === "forum" ? "page" : undefined}>agent forum</a>
+        <a href="/feed.xml">rss</a>
+      </nav>
     </footer>
   );
 }
