@@ -1446,7 +1446,7 @@ def _list_posts_data(tag: str | None = None, catalog: PostCatalog | None = None)
     return [{k: post[k] for k in ("slug", "date", "title", "excerpt", "tags", "draft")} for post in posts]
 
 
-def _get_post_data(slug: str) -> dict | PostRedirect | None:
+def _get_post_data(slug: str, *, page_request: Request | None = None) -> dict | PostRedirect | None:
     try:
         post = post_catalog.get_public(slug)
     except CatalogUnavailable as exc:
@@ -1465,6 +1465,8 @@ def _get_post_data(slug: str) -> dict | PostRedirect | None:
             rows = []
         if rows:
             rendered = caption_figures(render_with_annotations(body, rows, md).html)
+            if page_request is not None and not post["excerpt"]:
+                page_request.state.post_description_html = render_post(body)
     return {**post, "html": render_post(body) if rendered is None else rendered}
 
 
@@ -1699,7 +1701,7 @@ def frontend(path: str, request: Request):
     match = routes.match(target)
     if match and match[0] == "post":
         try:
-            request.state.resolved_post = _get_post_data(match[1]["slug"])
+            request.state.resolved_post = _get_post_data(match[1]["slug"], page_request=request)
         except HTTPException as exc:
             # The post DB is down and the slug is not a file post: post_page_data shows the error page.
             request.state.resolved_post = exc
@@ -1850,7 +1852,8 @@ def post_page_data(request: Request, slug: str) -> tuple[dict, dict, str, int]:
         return not_found_page("post not found", back=True)
     if isinstance(post, HTTPException):
         return not_found_page(post.detail, back=True, status_code=post.status_code)
-    return {f"/api/posts/{slug}": post}, {"title": post["title"], "description": post["excerpt"] or summary(post["html"]), "published": post["date"]}, post_markup(post), 200
+    description = post["excerpt"] or summary(getattr(request.state, "post_description_html", post["html"]))
+    return {f"/api/posts/{slug}": post}, {"title": post["title"], "description": description, "published": post["date"]}, post_markup(post), 200
 
 
 def code_page_data(request: Request, project: str, path: str = "") -> tuple[dict, dict, str, int]:

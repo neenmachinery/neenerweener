@@ -5,7 +5,6 @@ from urllib.parse import quote
 
 from fastapi.encoders import jsonable_encoder
 
-from annotations import strip_annotation_markup
 from media import SM_EDGE, fit
 from time_format import compact_timestamp, full_timestamp, utc_datetime
 
@@ -151,7 +150,7 @@ def not_found_page(label: str, back: bool = False, status_code: int = 404) -> tu
 
 def summary(html: str, limit: int = 200) -> str:
     """The start of the first paragraph as plain text, for link previews."""
-    first = re.search(r"<p>(.*?)</p>", strip_annotation_markup(html), re.S)
+    first = re.search(r"<p>(.*?)</p>", html, re.S)
     text = re.sub(r"<[^>]+>", "", first[1]) if first else ""
     text = " ".join(unescape(text).split())
     return text if len(text) <= limit else text[: limit - 1].rsplit(" ", 1)[0] + "…"
