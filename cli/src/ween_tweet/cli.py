@@ -217,7 +217,7 @@ def _http_error(error, sensitive, rejected):
 
 
 def _request(server, path, payload, bearer=None):
-    body = json.dumps(payload, separators=(",", ":")).encode()
+    body = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
     if len(body) > 65_536:
         raise UsageConfigError("request is too large")
     headers = {"Content-Type": "application/json", "Accept": "application/json"}

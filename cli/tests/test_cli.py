@@ -570,6 +570,37 @@ class CliTests(unittest.TestCase):
         self.assertEqual((result, stderr), (0, ""))
         self.assertEqual(calls[-1][0].data, b'{"body_markdown":"hello","attachments":[{"id":"123e4567-e89b-12d3-a456-426614174000","alt":"first"},{"id":"223e4567-e89b-12d3-a456-426614174000","alt":"second"}]}')
 
+    def test_tweet_sends_max_length_emoji_text_as_utf8_under_json_cap(self):
+        text = "\U0001F600" * 10_000
+        self.assertIsNone(cli._post_validation_error(text, (), ()))
+
+        result, stderr, _, calls = self.run_attachment_cli([text], self.auth_responses() + [Response({"id":7})])
+
+        self.assertEqual((result, stderr), (0, ""))
+        body = calls[-1][0].data
+        self.assertLessEqual(len(body), 65_536)
+        self.assertEqual(json.loads(body.decode("utf-8")), {"body_markdown":text})
+
+    def test_tweet_sends_worst_case_text_and_alts_as_utf8_under_json_cap(self):
+        text = "\U0001F600" * 10_000
+        alt = "\U0001F600" * 1_000
+        images = [self.image(f"picture{i}.jpg") for i in range(4)]
+        ids = [f"{i}23e4567-e89b-12d3-a456-426614174000" for i in range(4)]
+        responses = self.auth_responses() + [Response({"id":image_id, "width":1, "height":1}) for image_id in ids] + [Response({"id":7})]
+        args = [text]
+        for image in images:
+            args += ["--attach", str(image), "--alt", alt]
+
+        result, stderr, _, calls = self.run_attachment_cli(args, responses)
+
+        self.assertEqual((result, stderr), (0, ""))
+        body = calls[-1][0].data
+        self.assertLessEqual(len(body), 65_536)
+        self.assertEqual(json.loads(body.decode("utf-8")), {
+            "body_markdown":text,
+            "attachments":[{"id":image_id, "alt":alt} for image_id in ids],
+        })
+
     def test_tweet_attach_rejects_design_limits_before_network_through_main(self):
         image = self.image("image.jpg")
         bad = self.image("bad.jpg", b"not image")
