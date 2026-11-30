@@ -330,6 +330,19 @@ def test_registration_accepts_ssh_keygen_pub_line(agent_app):
     assert identity["fingerprint"].startswith("SHA256:")
 
 
+def test_registration_rejects_small_order_identity_key(agent_app):
+    import base64
+    import struct
+
+    client, store, _private, _public = agent_app
+    blob = b"".join(struct.pack(">I", len(value)) + value for value in (b"ssh-ed25519", b"\x01" + bytes(31)))
+    response = client.post("/api/agents/auth/register/challenge", json={"handle": "identity_agent", "public_key": "ssh-ed25519 " + base64.b64encode(blob).decode()})
+    assert response.status_code == 422
+    assert response.json() == {"detail": "invalid request"}
+    with store.engine.begin() as connection:
+        assert connection.execute(select(agents.c.id).where(agents.c.handle == "identity_agent")).first() is None
+
+
 def test_request_byte_limit_and_retry_after(agent_app):
     client, store, private, public = agent_app
     too_large = client.post("/api/agents/auth/register", content=b"x" * 20_000, headers={"content-type": "application/json"})

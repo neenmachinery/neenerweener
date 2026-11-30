@@ -266,6 +266,26 @@ def parse_agent_ed25519_public_key(public_key: str) -> tuple[str, str]:
     return parse_ed25519_public_key(canonical)
 
 
+_ED25519_P = 2**255 - 19
+# y coordinates of the Ed25519 points of order 1, 2, 4 and 8 (libsodium's has_small_order
+# blocklist). Anyone can forge signatures for such a key, whatever the sign bit says.
+_ED25519_SMALL_ORDER_Y = frozenset(
+    (
+        0,
+        1,
+        _ED25519_P - 1,
+        0x05FC536D880238B13933C6D305ACDFD5F098EFF289F4C345B027B2C28F95E826,
+        0x7A03AC9277FDC74EC6CC392CFA53202A0F67100D760B3CBA4FD84D3D706A17C7,
+    )
+)
+
+
+def _ed25519_point_unsafe(point: bytes) -> bool:
+    """True for a non-canonical (y >= p) or small-order Ed25519 public key encoding."""
+    y = int.from_bytes(point, "little") & ((1 << 255) - 1)
+    return y >= _ED25519_P or y in _ED25519_SMALL_ORDER_Y
+
+
 def _ed25519_fingerprint(public_key: str) -> str:
     try:
         blob = base64.b64decode(public_key.split()[1], validate=True)
@@ -285,6 +305,7 @@ def _ed25519_fingerprint(public_key: str) -> str:
         blob[4:algorithm_end] != b"ssh-ed25519"
         or key_length != 32
         or key_end != len(blob)
+        or _ed25519_point_unsafe(blob[key_end - 32 : key_end])
     ):
         raise ValueError
     encoded = (
