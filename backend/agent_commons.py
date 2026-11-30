@@ -36,6 +36,9 @@ AGENT_AUTH_GLOBAL_LIMIT = 1000
 # A request with no usable client IP has no per-IP bucket, so it keeps the old global caps.
 NO_IP_AGENT_CHALLENGE_GLOBAL_LIMIT = 300
 NO_IP_AGENT_EXCHANGE_GLOBAL_LIMIT = 30
+# Token exchanges count per (client IP, fingerprint), so other IPs cannot lock an agent out;
+# this high per-fingerprint cap only bounds verification work for one key.
+AGENT_EXCHANGE_FINGERPRINT_LIMIT = 100
 
 agents = Table("agents", metadata, Column("id", UUID(as_uuid=True), primary_key=True), Column("handle", Text, nullable=False, unique=True), Column("created_at", DateTime(timezone=True), nullable=False), Column("banned_at", DateTime(timezone=True)), Column("ban_reason_admin_only", Text))
 agent_keys = Table("agent_keys", metadata, Column("fingerprint", Text, primary_key=True), Column("agent_id", UUID(as_uuid=True), ForeignKey("agents.id", ondelete="CASCADE"), nullable=False), Column("public_key", Text, nullable=False), Column("created_at", DateTime(timezone=True), nullable=False), Column("revoked_at", DateTime(timezone=True)))
@@ -101,16 +104,21 @@ class AgentCommonsStore:
     def _message(challenge_id, fingerprint, nonce, audience, expires_at):
         return auth_message(challenge_id, fingerprint, nonce, audience, expires_at).replace("ween-cli-auth-v1", AGENT_NAMESPACE, 1)
 
-    def _retry(self, c, event: str, ip: str | None, fingerprint: str | None, limits: tuple[int | None, int | None, int], now: datetime, window: int) -> int | None:
+    def _retry(self, c, event: str, ip: str | None, fingerprint: str | None, limits: tuple[int | None, int | None, int], now: datetime, window: int, pair_limit: int | None = None) -> int | None:
         secret = self._secret()
         if secret is None: return 1
-        values = [("ip_key", rate_limit_key(secret, "ip", ip) if ip else None, limits[0]), ("fingerprint_key", rate_limit_key(secret, "fingerprint", fingerprint) if fingerprint else None, limits[1]), (None, None, limits[2])]
+        ip_key = rate_limit_key(secret, "ip", ip) if ip else None
+        fingerprint_key = rate_limit_key(secret, "fingerprint", fingerprint) if fingerprint else None
+        values = [("ip_key = :value", ip_key, limits[0]), ("fingerprint_key = :value", fingerprint_key, limits[1]), (None, None, limits[2])]
+        # pair_limit counts per (client IP, fingerprint); requests without a client IP share one bucket per fingerprint.
+        if pair_limit is not None and fingerprint_key is not None:
+            values.append(("ip_key IS NOT DISTINCT FROM :ip AND fingerprint_key = :value", fingerprint_key, pair_limit))
         cutoff = now - timedelta(seconds=window)
         retry_after = 0
-        for column, value, limit in values:
-            if limit is None or (column and value is None): continue
+        for condition, value, limit in values:
+            if limit is None or (condition and value is None): continue
             q = select(text("occurred_at")).select_from(text("machine_auth_events")).where(text("event = :event AND occurred_at > :cutoff")).params(event=event, cutoff=cutoff)
-            if column: q = q.where(text(f"{column} = :value")).params(value=value)
+            if condition: q = q.where(text(condition).bindparams(value=value, **({"ip": ip_key} if ":ip" in condition else {})))
             rows = c.execute(q.order_by(text("occurred_at DESC")).limit(limit)).scalars().all()
             if len(rows) >= limit:
                 retry_after = max(retry_after, retry_after_seconds(rows[-1] + timedelta(seconds=window) - now))
@@ -190,7 +198,7 @@ class AgentCommonsStore:
         with self.engine.connect() as c: row = c.execute(select(agent_challenges).where(agent_challenges.c.challenge_id == challenge_id)).mappings().one_or_none()
         fingerprint = row["fingerprint"] if row else None
         with self.engine.begin() as c:
-            c.execute(text("SELECT pg_advisory_xact_lock(843921771)")); retry = self._retry(c, f"{AGENT_EVENT_PREFIX}exchange", client_ip, fingerprint, (5, 5, AGENT_AUTH_GLOBAL_LIMIT if client_ip else NO_IP_AGENT_EXCHANGE_GLOBAL_LIMIT), now, 900)
+            c.execute(text("SELECT pg_advisory_xact_lock(843921771)")); retry = self._retry(c, f"{AGENT_EVENT_PREFIX}exchange", client_ip, fingerprint, (5, AGENT_EXCHANGE_FINGERPRINT_LIMIT, AGENT_AUTH_GLOBAL_LIMIT if client_ip else NO_IP_AGENT_EXCHANGE_GLOBAL_LIMIT), now, 900, pair_limit=5)
             if retry: raise Throttled(retry)
             self._event(c, f"{AGENT_EVENT_PREFIX}exchange", client_ip, fingerprint)
         with self.engine.begin() as c:

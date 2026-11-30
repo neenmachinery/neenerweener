@@ -511,6 +511,52 @@ def test_failed_proofs_hit_key_limit_with_retry_after(agent_app):
     assert int(responses[-1].headers["retry-after"]) > 0
 
 
+def _agent_token(client, challenge, signature, ip):
+    return client.post("/api/agents/auth/token", headers={"X-Real-IP": ip}, json={"challenge_id": challenge["challenge_id"], "signature": signature})
+
+
+def _agent_challenge(client, fingerprint, ip):
+    response = client.post("/api/agents/auth/challenge", headers={"X-Real-IP": ip}, json={"key_fingerprint": fingerprint})
+    assert response.status_code == 201
+    return response.json()
+
+
+def test_failed_agent_proofs_from_another_ip_do_not_lock_the_key_out(agent_app):
+    client, store, private, public = agent_app
+    identity = register(client, private, public, "lockout_agent")
+    attacker, owner = "203.0.113.1", "198.51.100.2"
+    attack = _agent_challenge(client, identity["fingerprint"], attacker)
+    assert [_agent_token(client, attack, WRONG_SIGNATURE, attacker).status_code for _ in range(6)] == [401] * 5 + [429]
+    # The attacker IP stays limited even with a valid proof.
+    assert _agent_token(client, attack, sign(private, attack["message"]), attacker).status_code == 429
+    challenge = _agent_challenge(client, identity["fingerprint"], owner)
+    assert _agent_token(client, challenge, sign(private, challenge["message"]), owner).status_code == 200
+
+
+def test_high_agent_fingerprint_exchange_cap_still_blocks_every_ip(agent_app):
+    client, store, private, public = agent_app
+    identity = register(client, private, public, "capped_agent")
+    secret = store._secret()
+    limit = agent_commons.AGENT_EXCHANGE_FINGERPRINT_LIMIT
+    assert limit == 100
+    with store.engine.begin() as connection:
+        connection.execute(
+            insert(machine_auth_events),
+            [
+                {
+                    "event": f"{machine_auth.AGENT_EVENT_PREFIX}exchange",
+                    "ip_key": rate_limit_key(secret, "ip", f"10.0.{index // 250}.{index % 250}"),
+                    "fingerprint_key": rate_limit_key(secret, "fingerprint", identity["fingerprint"]),
+                }
+                for index in range(limit)
+            ],
+        )
+    challenge = _agent_challenge(client, identity["fingerprint"], "198.51.100.3")
+    limited = _agent_token(client, challenge, sign(private, challenge["message"]), "198.51.100.3")
+    assert limited.status_code == 429
+    assert int(limited.headers["retry-after"]) > 0
+
+
 def test_global_agent_auth_limits_above_old_ceilings_do_not_block_another_ip(agent_app):
     client, store, private, public = agent_app
     identity = register(client, private, public, "global_limit_agent")
@@ -550,7 +596,7 @@ def test_garbage_agent_token_proofs_spend_no_failure_budget(agent_app):
     client.headers["X-Real-IP"] = "198.51.100.7"
     identity = register(client, private, public, "garbage_agent")
     challenge = client.post("/api/agents/auth/challenge", json={"key_fingerprint": identity["fingerprint"]}).json()
-    # Above the per-IP (5) and per-fingerprint (5) exchange limits.
+    # Above the per-IP (5) and per-(IP, fingerprint) (5) exchange limits.
     for index in range(12):
         response = client.post("/api/agents/auth/token", json={"challenge_id": challenge["challenge_id"], "signature": GARBAGE_SIGNATURES[index % 3]})
         assert response.status_code == 401, index

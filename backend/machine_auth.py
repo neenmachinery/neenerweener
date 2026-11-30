@@ -36,6 +36,7 @@ from sqlalchemy import (
     text,
     update,
 )
+from sqlalchemy.sql.elements import ColumnElement
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.engine import Engine
 
@@ -56,6 +57,9 @@ RATE_WINDOW_MINUTES = 15
 EXCHANGE_GLOBAL_FAILURE_LIMIT = 1000
 # A request with no usable client IP has no per-IP bucket, so it keeps the old global cap.
 NO_IP_EXCHANGE_GLOBAL_FAILURE_LIMIT = 30
+# Failures count per (client IP, fingerprint), so failures from other IPs cannot lock a key
+# out; this high per-fingerprint cap only bounds verification work for one key.
+EXCHANGE_FINGERPRINT_FAILURE_LIMIT = 100
 MAX_REQUEST_BYTES = 16_384
 ARMORED_SIGNATURE = re.compile(
     r"\A-----BEGIN SSH SIGNATURE-----\n"
@@ -369,17 +373,32 @@ def _message(
     )
 
 
-def _exchange_limits(
-    ip_key: bytes | None, fingerprint_key: bytes | None
-) -> tuple[tuple[str | None, bytes | None, int], ...]:
+RateLimits = tuple[tuple["ColumnElement[bool] | None", int], ...]
+
+
+def _exchange_limits(ip_key: bytes | None, fingerprint_key: bytes | None) -> RateLimits:
+    events = machine_auth_events.c
     global_limit = (
         EXCHANGE_GLOBAL_FAILURE_LIMIT if ip_key else NO_IP_EXCHANGE_GLOBAL_FAILURE_LIMIT
     )
-    return (
-        ("ip_key", ip_key, 5),
-        ("fingerprint_key", fingerprint_key, 5),
-        (None, None, global_limit),
-    )
+    limits: list[tuple[ColumnElement[bool] | None, int]] = [(None, global_limit)]
+    if ip_key is not None:
+        limits.append((events.ip_key == ip_key, 5))
+    if fingerprint_key is not None:
+        # Requests without a client IP share one bucket per fingerprint.
+        limits.append(
+            (
+                and_(
+                    events.ip_key.is_not_distinct_from(ip_key),
+                    events.fingerprint_key == fingerprint_key,
+                ),
+                5,
+            )
+        )
+        limits.append(
+            (events.fingerprint_key == fingerprint_key, EXCHANGE_FINGERPRINT_FAILURE_LIMIT)
+        )
+    return tuple(limits)
 
 
 class MachineAuthStore:
@@ -406,7 +425,12 @@ class MachineAuthStore:
             retry = self._retry_after(
                 connection,
                 "challenge",
-                (("ip_key", ip_key, 30), (None, None, 300)),
+                (
+                    ((machine_auth_events.c.ip_key == ip_key, 30),)
+                    if ip_key is not None
+                    else ()
+                )
+                + ((None, 300),),
                 now,
                 15,
             )
@@ -590,7 +614,7 @@ class MachineAuthStore:
             retry = self._retry_after(
                 connection,
                 event,
-                (("fingerprint_key", fingerprint_key, limit),),
+                ((machine_auth_events.c.fingerprint_key == fingerprint_key, limit),),
                 now,
                 60,
             )
@@ -611,21 +635,19 @@ class MachineAuthStore:
     def _retry_after(
         connection,
         event: str,
-        limits: tuple[tuple[str | None, bytes | None, int], ...],
+        limits: RateLimits,
         now: datetime,
         window_minutes: int,
     ) -> int | None:
         cutoff = now - timedelta(minutes=window_minutes)
         relevant: datetime | None = None
-        for column, value, limit in limits:
-            if column is not None and value is None:
-                continue
+        for condition, limit in limits:
             query = select(machine_auth_events.c.occurred_at).where(
                 machine_auth_events.c.event == event,
                 machine_auth_events.c.occurred_at > cutoff,
             )
-            if column:
-                query = query.where(getattr(machine_auth_events.c, column) == value)
+            if condition is not None:
+                query = query.where(condition)
             rows = (
                 connection.execute(
                     query.order_by(machine_auth_events.c.occurred_at.desc()).limit(
