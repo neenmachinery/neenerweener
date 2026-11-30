@@ -33,11 +33,29 @@ def contained_file(root: Path, path: str) -> Path | None:
         return None
 
 
-def project_root(project: str) -> Path:
+def is_project(project: str) -> bool:
+    """Whether CODE_DIR/project is a real project directory: a valid name, not a symlink, directly inside CODE_DIR."""
+    if not PROJECT.fullmatch(project):
+        return False
     root = CODE_DIR / project
-    if not PROJECT.fullmatch(project) or not root.is_dir():
+    try:
+        return not root.is_symlink() and root.is_dir() and root.resolve().parent == CODE_DIR.resolve()
+    except OSError:
+        return False
+
+
+def project_names() -> list[str]:
+    try:
+        entries = list(CODE_DIR.iterdir()) if CODE_DIR.is_dir() else []
+    except OSError:
+        return []
+    return sorted(path.name for path in entries if is_project(path.name))
+
+
+def project_root(project: str) -> Path:
+    if not is_project(project):
         raise HTTPException(404, "project not found")
-    return root.resolve()
+    return (CODE_DIR / project).resolve()
 
 
 def project_file(project: str, path: str) -> Path:
@@ -125,7 +143,37 @@ def get_code_file(project: str, path: str):
     return {"path": path, "html": "".join(f'<span class="line">{line}</span>\n' for line in lines)}
 
 
+# Only images keep their own type. Anything else served with a guessed type (text/html, text/javascript, ...)
+# could be loaded as a script or page on the site origin, e.g. by README raw HTML.
+RAW_IMAGE_TYPES = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".gif": "image/gif",
+    ".webp": "image/webp",
+    ".avif": "image/avif",
+    ".ico": "image/x-icon",
+    ".svg": "image/svg+xml",
+}
+
+
+def raw_media_type(file: Path) -> str:
+    image = RAW_IMAGE_TYPES.get(file.suffix.lower())
+    if image:
+        return image
+    try:
+        text = file.read_bytes().decode("utf-8")
+    except UnicodeDecodeError:
+        return "application/octet-stream"
+    return "application/octet-stream" if "\0" in text else "text/plain; charset=utf-8"
+
+
 @router.api_route("/code-raw/{project}/{path:path}", methods=["GET", "HEAD"])
 def get_code_raw(project: str, path: str):
-    # sandbox: a raw SVG or HTML file opened directly cannot run scripts on the site origin.
-    return FileResponse(project_file(project, path), headers={"Content-Security-Policy": "sandbox"})
+    file = project_file(project, path)
+    # sandbox: a raw SVG opened directly cannot run scripts on the site origin; nosniff keeps the types above binding.
+    return FileResponse(
+        file,
+        media_type=raw_media_type(file),
+        headers={"Content-Security-Policy": "sandbox", "X-Content-Type-Options": "nosniff"},
+    )

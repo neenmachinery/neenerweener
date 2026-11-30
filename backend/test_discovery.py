@@ -276,3 +276,21 @@ def test_sitemap_without_code_dir(tmp_path, monkeypatch):
     assert "/code/" not in sitemap.text
     assert client.get("/api/code/demo").status_code == 404
     assert client.get("/code-raw/demo/a.py").status_code == 404
+
+
+def test_sitemap_skips_symlinked_projects(tmp_path, monkeypatch):
+    (tmp_path / "posts").mkdir()
+    code = tmp_path / "code"
+    (code / "real").mkdir(parents=True)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (code / "linkproj").symlink_to(outside)
+    (code / "inner").symlink_to(code / "real")
+    monkeypatch.setattr(app, "POSTS_DIR", tmp_path / "posts")
+    monkeypatch.setattr(code_browser, "CODE_DIR", code)
+    monkeypatch.setenv("CANONICAL_ORIGIN", "https://www.neenerweener.ca")
+    client = TestClient(app.app, raise_server_exceptions=False)
+    sitemap = client.get("/sitemap.xml")
+    assert sitemap.status_code == 200
+    assert "/code/real<" in sitemap.text
+    assert "linkproj" not in sitemap.text and "/code/inner" not in sitemap.text

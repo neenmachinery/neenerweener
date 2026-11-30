@@ -152,7 +152,6 @@ def sitemap(request: Request) -> Response:
         raise app._catalog_unavailable(exc) from exc
     for post in posts:
         add(f"/posts/{post['slug']}", post["date"])
-    projects = code_browser.CODE_DIR.iterdir() if code_browser.CODE_DIR.is_dir() else ()
-    for project in sorted(path.name for path in projects if path.is_dir() and code_browser.PROJECT.fullmatch(path.name)):
+    for project in code_browser.project_names():
         add(f"/code/{project}")
     return xml_response(request, root, "application/xml; charset=utf-8")
