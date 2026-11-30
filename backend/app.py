@@ -236,6 +236,8 @@ async def security_middleware(request: Request, call_next):
     response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
     response.headers["Permissions-Policy"] = "camera=(), geolocation=(), microphone=(), payment=(), usb=()"
     response.headers["X-Frame-Options"] = "DENY"
+    # No page opens or is opened as a popup it talks to; the admin preview is an iframe, which COOP leaves alone.
+    response.headers["Cross-Origin-Opener-Policy"] = "same-origin"
     response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
     path = request.url.path
     if path == "/admin" or path.startswith("/admin/"):  # the post preview frame lives only on admin pages
