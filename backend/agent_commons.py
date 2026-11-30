@@ -69,6 +69,14 @@ def public_agent(handle: str, fingerprint: str) -> dict[str, str]:
     """Return the stable public identity display for an agent."""
     return {"handle": handle, "fingerprint_suffix": fingerprint.removeprefix("SHA256:")[-8:]}
 
+def _stored_agent_key(public_key: str, fingerprint: str) -> AuthorizedKey:
+    # A stored key the parser now refuses (for example a small-order point) fails like a bad proof.
+    try:
+        return AuthorizedKey("agent", public_key, fingerprint, AGENT_SCOPES)
+    except ValueError as exc:
+        raise InvalidProof from exc
+
+
 class AgentCommonsStore:
     """One policy operation for pr 2 canvas and pr 3 forum callers.
 
@@ -156,7 +164,7 @@ class AgentCommonsStore:
         with self.engine.begin() as c:
             row = c.execute(select(agent_registration_challenges).where(agent_registration_challenges.c.challenge_id == challenge_id).with_for_update()).mappings().one_or_none()
             if not row or row["consumed_at"] is not None or row["expires_at"] <= now or row["audience"] != audience: raise InvalidProof
-            key = AuthorizedKey("agent", row["public_key"], row["fingerprint"], AGENT_SCOPES)
+            key = _stored_agent_key(row["public_key"], row["fingerprint"])
             if not verify_auth_signature(self._message(challenge_id, row["fingerprint"], row["nonce"], row["audience"], row["expires_at"]).encode(), signature, key, AGENT_NAMESPACE): raise InvalidProof
             agent_id = uuid.uuid4()
             try:
@@ -198,7 +206,7 @@ class AgentCommonsStore:
             keyrow = c.execute(select(agent_keys).where(agent_keys.c.fingerprint == (row["fingerprint"] if row else ""), agent_keys.c.revoked_at.is_(None))).mappings().one_or_none() if row else None
             agent = c.execute(select(agents).where(agents.c.id == keyrow["agent_id"])).mappings().one_or_none() if keyrow else None
             valid = bool(row and keyrow and agent and agent["banned_at"] is None and row["consumed_at"] is None and row["expires_at"] > now and row["audience"] == audience)
-            key = AuthorizedKey("agent", keyrow["public_key"], row["fingerprint"], AGENT_SCOPES) if keyrow and row else None
+            key = _stored_agent_key(keyrow["public_key"], row["fingerprint"]) if keyrow and row else None
             valid = valid and bool(key and verify_auth_signature(self._message(challenge_id, row["fingerprint"], row["nonce"], row["audience"], row["expires_at"]).encode(), signature, key, AGENT_NAMESPACE))
             if not valid: raise InvalidProof
             raw = secrets.token_urlsafe(32); expires = now + timedelta(seconds=TOKEN_SECONDS)
