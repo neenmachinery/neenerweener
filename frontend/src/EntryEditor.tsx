@@ -106,13 +106,14 @@ export function Editor({
         e.preventDefault();
         submit();
       }}
-      // Escape in an alt text field never closes the form; a changed form asks first.
+      // Escape in an alt text field or during IME composition never closes the form; a changed form asks first.
       onKeyDown={(e) =>
         e.key === "Escape" &&
         onCancel &&
         !busy &&
         !escapeOff &&
-        !(e.target instanceof HTMLInputElement) &&
+        !e.nativeEvent.isComposing &&
+        !(e.target instanceof HTMLInputElement && e.target.type !== "file") &&
         (!dirty || confirm(DISCARD)) &&
         onCancel()
       }
@@ -335,8 +336,10 @@ function EditForm({
   const [text, setText] = useState(entry.body_markdown);
   const images = useAttachments(expire, entry.media);
   const id = `edit-${entry.id}`;
+  // CRLF and LF count as the same text (CLI entries can have CRLF; a textarea edits in LF).
+  const lf = (s: string) => s.replace(/\r\n/g, "\n");
   const dirty =
-    text !== entry.body_markdown ||
+    lf(text) !== lf(entry.body_markdown) ||
     images.items.length !== entry.media.length ||
     images.items.some((item, i) => item.id !== entry.media[i].id || item.alt !== entry.media[i].alt);
   return (

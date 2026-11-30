@@ -660,8 +660,30 @@ test("Escape in an alt text field keeps the edit; Escape with no changes closes 
   escape();
   expect(editBox(4)).not.toBeNull();
   expect(ask).not.toHaveBeenCalled();
-  // Back to what was opened: Escape in the text closes without asking.
+  // Back to what was opened: Escape during IME composition does nothing, then Escape in the text closes without asking.
   alt(0, "kept");
+  act(() => editBox(4)!.focus());
+  act(() => editBox(4)!.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, isComposing: true })));
+  expect(editBox(4)).not.toBeNull();
+  escape();
+  expect(editBox(4)).toBeNull();
+  expect(ask).not.toHaveBeenCalled();
+});
+
+test("an entry saved with CRLF line breaks is not changed until edited", { timeout: 5000 }, async () => {
+  const ask = vi.fn((_message?: string) => true);
+  vi.stubGlobal("confirm", ask);
+  await openAdmin(
+    true,
+    admin((url, init) =>
+      url === "/api/admin/timeline/4" && init?.method === "GET" ? reply(200, entry(4, "<p>a b</p>", { body_markdown: "a\r\nb", media: [] })) : undefined,
+    ),
+  );
+  await showsControls();
+  press("edit entry 4");
+  await settle();
+  // The same text as a browser textarea reports it, with LF line breaks.
+  fill(editBox(4)!, "a\nb");
   act(() => editBox(4)!.focus());
   escape();
   expect(editBox(4)).toBeNull();
@@ -687,9 +709,16 @@ test("Escape on a changed edit asks first and closes only when confirmed", { tim
   escape();
   expect(ask).toHaveBeenCalledTimes(2);
   expect(editBox(4)).not.toBeNull();
-  ask.mockReturnValue(true);
+  // The "attach images" file input is not an alt text field: Escape there asks too.
+  const files = document.querySelector<HTMLInputElement>("#edit-4-files")!;
+  act(() => files.focus());
+  expect(document.activeElement).toBe(files);
   escape();
   expect(ask).toHaveBeenCalledTimes(3);
+  expect(editBox(4)).not.toBeNull();
+  ask.mockReturnValue(true);
+  escape();
+  expect(ask).toHaveBeenCalledTimes(4);
   expect(editBox(4)).toBeNull();
   expect(document.activeElement).toBe(control("edit entry 4"));
   expect(calls.filter(([, init]) => init?.method === "PATCH")).toHaveLength(0);
