@@ -869,6 +869,21 @@ def attachable(store, created_at=None, detached_at=None, data=b"webp-bytes"):
     return asset_id
 
 
+def past_grace(store):
+    """An asset removed from its entry more than DETACHED_GRACE ago, not yet swept."""
+    now = datetime.now(UTC)
+    return attachable(store, created_at=now - timedelta(days=30), detached_at=now - timedelta(days=7, minutes=5))
+
+
+def claimed(store):
+    """An asset detached within the grace period but already claimed by the sweep."""
+    now = datetime.now(UTC)
+    asset_id = attachable(store, created_at=now - timedelta(days=30), detached_at=now - timedelta(hours=1))
+    with app.timeline_store.engine.begin() as connection:
+        connection.execute(insert(media_sweep_claims).values(asset_id=asset_id))
+    return asset_id
+
+
 def concurrent_store_calls(*calls):
     barrier = threading.Barrier(len(calls))
 
@@ -1178,7 +1193,7 @@ def test_text_only_create_is_unchanged_for_the_released_cli(media_db):
 
 
 @pytest.mark.parametrize(
-    "case", ["five", "duplicate", "unknown", "attached", "detached", "too-old", "alt-too-long"]
+    "case", ["five", "duplicate", "unknown", "attached", "past-grace", "claimed", "too-old", "alt-too-long"]
 )
 def test_invalid_attachments_are_422_and_create_nothing(author, case):
     client, store = author
@@ -1193,7 +1208,8 @@ def test_invalid_attachments_are_422_and_create_nothing(author, case):
         "duplicate": [{"id": str(fresh)}, {"id": str(fresh)}],
         "unknown": [{"id": str(fresh)}, {"id": str(uuid.uuid4())}],
         "attached": [{"id": str(fresh)}, {"id": str(taken)}],
-        "detached": [{"id": str(attachable(store, detached_at=now))}],
+        "past-grace": [{"id": str(past_grace(store))}],
+        "claimed": [{"id": str(claimed(store))}],
         "too-old": [{"id": str(attachable(store, created_at=now - timedelta(hours=23, minutes=5)))}],
         "alt-too-long": [{"id": str(fresh), "alt": "a" * 1001}],
     }[case]
@@ -1283,7 +1299,7 @@ def test_edit_keeps_old_images_at_any_age(author):
 
 
 @pytest.mark.parametrize(
-    "case", ["foreign", "five", "duplicate", "unknown", "detached", "too-old", "alt-too-long"]
+    "case", ["foreign", "five", "duplicate", "unknown", "past-grace", "claimed", "too-old", "alt-too-long"]
 )
 def test_invalid_edit_attachments_are_422_and_change_nothing(author, case):
     client, store = author
@@ -1297,7 +1313,8 @@ def test_invalid_edit_attachments_are_422_and_change_nothing(author, case):
         "five": [attachable(store) for _ in range(4)],
         "duplicate": [kept],
         "unknown": [uuid.uuid4()],
-        "detached": [attachable(store, detached_at=now)],
+        "past-grace": [past_grace(store)],
+        "claimed": [claimed(store)],
         "too-old": [attachable(store, created_at=now - timedelta(hours=23, minutes=5))],
         "alt-too-long": [attachable(store)],
     }[case]
@@ -1305,6 +1322,131 @@ def test_invalid_edit_attachments_are_422_and_change_nothing(author, case):
     alt = "a" * 1001 if case == "alt-too-long" else "changed"
     response = patch(client, entry_id, [{"id": str(kept), "alt": alt}, *({"id": str(i)} for i in new)])
     assert (response.status_code, response.json()) == (422, {"detail": "invalid attachment"})
+    assert stored_state(entry_id) == before
+
+
+def detached_at(asset_id):
+    with app.timeline_store.engine.connect() as connection:
+        return connection.execute(
+            select(media_assets.c.detached_at).where(media_assets.c.id == asset_id)
+        ).scalar_one()
+
+
+def test_an_edit_can_reattach_an_image_it_removed_within_the_grace_period(author):
+    client, store = author
+    kept, removed = attachable(store), attachable(store)
+    entry_id = created_id(client, [{"id": str(kept), "alt": "k"}, {"id": str(removed), "alt": "r"}])
+    assert patch(client, entry_id, [{"id": str(kept), "alt": "k"}]).status_code == 200
+    assert detached_at(removed) is not None
+    with app.timeline_store.engine.begin() as connection:
+        connection.execute(
+            update(media_assets)
+            .values(created_at=datetime.now(UTC) - timedelta(days=30))
+            .where(media_assets.c.id == removed)
+        )
+        connection.execute(
+            update(media_assets)
+            .values(detached_at=datetime.now(UTC) - timedelta(days=6))
+            .where(media_assets.c.id == removed)
+        )
+
+    response = patch(client, entry_id, [{"id": str(kept), "alt": "k"}, {"id": str(removed), "alt": "back"}])
+
+    assert response.status_code == 200, response.json()
+    assert [(m["id"], m["alt"]) for m in response.json()["media"]] == [(str(kept), "k"), (str(removed), "back")]
+    assert detached_at(removed) is None
+    sweep(app.timeline_store, store)
+    assert f"media/{removed}/lg.webp" in store.objects
+
+
+def test_a_new_entry_can_reattach_an_image_from_a_deleted_entry_within_the_grace_period(author):
+    client, store = author
+    asset_id = attachable(store)
+    entry_id = created_id(client, [{"id": str(asset_id)}])
+    assert client.delete(f"/api/admin/timeline/{entry_id}").status_code == 204
+    assert detached_at(asset_id) is not None
+
+    response = create(client, [{"id": str(asset_id), "alt": "again"}])
+
+    assert response.status_code == 201, response.json()
+    assert response.json()["media"][0]["id"] == str(asset_id)
+    assert detached_at(asset_id) is None
+
+
+def test_an_image_detached_past_the_grace_period_or_claimed_is_not_reattached(author):
+    client, store = author
+    kept = attachable(store)
+    entry_id = created_id(client, [{"id": str(kept)}])
+    for asset_id in (past_grace(store), claimed(store)):
+        before = stored_state(entry_id)
+        edited = patch(client, entry_id, [{"id": str(kept)}, {"id": str(asset_id)}])
+        assert (edited.status_code, edited.json()) == (422, {"detail": "invalid attachment"})
+        assert stored_state(entry_id) == before
+        created = create(client, [{"id": str(asset_id)}])
+        assert (created.status_code, created.json()) == (422, {"detail": "invalid attachment"})
+        assert detached_at(asset_id) is not None
+
+
+def removed_near_grace_end(timeline, store):
+    """An entry and an image removed from it whose grace period ends in half a second."""
+    kept, removed = attachable(store), attachable(store)
+    entry = timeline.create("fixture", [(kept, ""), (removed, "")])
+    timeline.update(entry["id"], "fixture", [(kept, "")])
+    with timeline.engine.begin() as connection:
+        connection.execute(
+            update(media_assets)
+            .where(media_assets.c.id == removed)
+            .values(detached_at=datetime.now(UTC) - timedelta(days=7) + timedelta(seconds=0.5))
+        )
+    return entry["id"], kept, removed
+
+
+def test_a_reattaching_edit_holds_the_asset_against_the_sweep_past_the_grace_end(author, monkeypatch):
+    import timeline as timeline_module
+
+    _client, store = author
+    timeline: TimelineStore = app.timeline_store
+    entry_id, kept, removed = removed_near_grace_end(timeline, store)
+    inside, release = threading.Event(), threading.Event()
+    original_write = timeline_module._write_entry_media
+
+    def paused_write(connection, entry, attachments):
+        inside.set()
+        assert release.wait(10), "the test did not release the edit"
+        return original_write(connection, entry, attachments)
+
+    monkeypatch.setattr(timeline_module, "_write_entry_media", paused_write)
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+    try:
+        editing = pool.submit(timeline.update, entry_id, "fixture", [(kept, ""), (removed, "")])
+        assert inside.wait(5), "the edit did not pass the eligibility check"
+        time.sleep(0.6)  # the grace period has now ended for the sweep's clock
+        selected = timeline.expired_media_assets(20)
+        release.set()
+        edited = editing.result(timeout=5)
+    finally:
+        release.set()
+        pool.shutdown(wait=True)
+
+    assert removed not in selected, "the sweep claimed an asset the edit had locked and was re-attaching"
+    assert [m["id"] for m in edited["media"]] == [str(kept), str(removed)]
+    assert detached_at(removed) is None
+    assert removed not in timeline.expired_media_assets(20)
+    with timeline.engine.connect() as connection:
+        assert connection.execute(select(media_sweep_claims)).all() == []
+
+
+def test_an_edit_cannot_reattach_an_asset_the_sweep_claimed_first(author):
+    _client, store = author
+    timeline: TimelineStore = app.timeline_store
+    entry_id, kept, removed = removed_near_grace_end(timeline, store)
+    time.sleep(0.6)
+    assert removed in timeline.expired_media_assets(20)
+    before = stored_state(entry_id)
+
+    with pytest.raises(InvalidAttachment, match="being swept"):
+        timeline.update(entry_id, "fixture", [(kept, ""), (removed, "")])
+
     assert stored_state(entry_id) == before
 
 
