@@ -456,7 +456,10 @@ function Preview({
       setError("");
       setStatus("");
       const p = await send<Rendered & { body_markdown?: string }>("POST", "/api/admin/posts/preview", { body_markdown: body, ...edit }, signal);
-      return p.ok ? { ok: true as const, p: p.data, shown: await previewHtml(p.data, local) } : p;
+      if (!p.ok) return p;
+      // previewHtml can load the math chunk; a failed load (old chunks gone after a deploy) shows as an error.
+      const shown = await previewHtml(p.data, local).catch(() => null);
+      return shown ? { ok: true as const, p: p.data, shown } : { ok: false as const, status: 0, message: "something went wrong" };
     });
     if (!r.ok) return r.status !== 401 && setError(r.message);
     // The text changed while the edit was on its way (typing, a pasted image), or a save started: drop the edit and
