@@ -29,7 +29,7 @@
    "h1": [
     "neenerweener"
    ],
-   "markup": "<main><h1 class=\"sr-only\">neenerweener</h1><nav class=\"tag-filter\" aria-label=\"tags\"><a href=\"/\" aria-current=\"page\">all</a><a href=\"/?tag=a%26%3C%22\">#a&amp;&lt;\"<span class=\"muted\"> 1</span></a><a href=\"/?tag=z\">#z<span class=\"muted\"> 1</span></a><a href=\"/?tag=%C3%A4\">#ä<span class=\"muted\"> 1</span></a><a href=\"/?tag=%F0%90%80%80\">#𐀀<span class=\"muted\"> 1</span></a><a href=\"/?tag=%EE%80%80\">#<span class=\"muted\"> 1</span></a></nav><ul class=\"posts\"><li><div class=\"post-info\"><a href=\"/posts/hello\">hello</a><span class=\"tags\"><a href=\"/?tag=z\">#z</a><a href=\"/?tag=%C3%A4\">#ä</a><a href=\"/?tag=a%26%3C%22\">#a&amp;&lt;\"</a><a href=\"/?tag=%EE%80%80\">#</a><a href=\"/?tag=%F0%90%80%80\">#𐀀</a></span></div></li></ul><footer><a href=\"/\" aria-current=\"page\">neenerweener</a><a href=\"/timeline\">timeline</a><a href=\"/canvas\">canvas</a><a href=\"/forum\">agent forum</a><a href=\"/feed.xml\">rss</a></footer></main>"
+   "markup": "<main><h1 class=\"sr-only\">neenerweener</h1><nav class=\"tag-filter\" aria-label=\"tags\"><a href=\"/\" aria-current=\"page\">all</a><a href=\"/?tag=a%26%3C%22\">#a&amp;&lt;\"<span class=\"muted\"> 1</span></a><a href=\"/?tag=z\">#z<span class=\"muted\"> 1</span></a><a href=\"/?tag=%C3%A4\">#ä<span class=\"muted\"> 1</span></a><a href=\"/?tag=%F0%90%80%80\">#𐀀<span class=\"muted\"> 1</span></a><a href=\"/?tag=%EE%80%80\">#<span class=\"muted\"> 1</span></a></nav><ul class=\"posts\"><li><div class=\"post-info\"><a href=\"/posts/hello\">hello</a><span class=\"tags\"><a href=\"/?tag=z\">#z</a><a href=\"/?tag=%C3%A4\">#ä</a><a href=\"/?tag=a%26%3C%22\">#a&amp;&lt;\"</a><a href=\"/?tag=%EE%80%80\">#</a><a href=\"/?tag=%F0%90%80%80\">#𐀀</a></span></div></li></ul><footer><nav aria-label=\"site\"><a href=\"/\" aria-current=\"page\">neenerweener</a><a href=\"/timeline\">timeline</a><a href=\"/feed.xml\">rss</a></nav></footer></main>"
   },
   {
    "path": "/?tag=a%26%3C%22",
@@ -59,7 +59,7 @@
    "h1": [
     "neenerweener"
    ],
-   "markup": "<main><h1 class=\"sr-only\">neenerweener</h1><nav class=\"tag-filter\" aria-label=\"tags\"><a href=\"/\">all</a><a href=\"/?tag=a%26%3C%22\" aria-current=\"page\">#a&amp;&lt;\"<span class=\"muted\"> 1</span></a><a href=\"/?tag=z\">#z<span class=\"muted\"> 1</span></a><a href=\"/?tag=%C3%A4\">#ä<span class=\"muted\"> 1</span></a><a href=\"/?tag=%F0%90%80%80\">#𐀀<span class=\"muted\"> 1</span></a><a href=\"/?tag=%EE%80%80\">#<span class=\"muted\"> 1</span></a></nav><ul class=\"posts\"><li><div class=\"post-info\"><a href=\"/posts/hello\">hello</a><span class=\"tags\"><a href=\"/?tag=z\">#z</a><a href=\"/?tag=%C3%A4\">#ä</a><a href=\"/?tag=a%26%3C%22\">#a&amp;&lt;\"</a><a href=\"/?tag=%EE%80%80\">#</a><a href=\"/?tag=%F0%90%80%80\">#𐀀</a></span></div></li></ul><footer><a href=\"/\">neenerweener</a><a href=\"/timeline\">timeline</a><a href=\"/canvas\">canvas</a><a href=\"/forum\">agent forum</a><a href=\"/feed.xml\">rss</a></footer></main>"
+   "markup": "<main><h1 class=\"sr-only\">neenerweener</h1><nav class=\"tag-filter\" aria-label=\"tags\"><a href=\"/\">all</a><a href=\"/?tag=a%26%3C%22\" aria-current=\"page\">#a&amp;&lt;\"<span class=\"muted\"> 1</span></a><a href=\"/?tag=z\">#z<span class=\"muted\"> 1</span></a><a href=\"/?tag=%C3%A4\">#ä<span class=\"muted\"> 1</span></a><a href=\"/?tag=%F0%90%80%80\">#𐀀<span class=\"muted\"> 1</span></a><a href=\"/?tag=%EE%80%80\">#<span class=\"muted\"> 1</span></a></nav><ul class=\"posts\"><li><div class=\"post-info\"><a href=\"/posts/hello\">hello</a><span class=\"tags\"><a href=\"/?tag=z\">#z</a><a href=\"/?tag=%C3%A4\">#ä</a><a href=\"/?tag=a%26%3C%22\">#a&amp;&lt;\"</a><a href=\"/?tag=%EE%80%80\">#</a><a href=\"/?tag=%F0%90%80%80\">#𐀀</a></span></div></li></ul><footer><nav aria-label=\"site\"><a href=\"/\">neenerweener</a><a href=\"/timeline\">timeline</a><a href=\"/feed.xml\">rss</a></nav></footer></main>"
   },
   {
    "path": "/timeline",
@@ -203,64 +203,7 @@
    "h1": [
     "timeline"
    ],
-   "markup": "<main><article><h1>timeline</h1><div class=\"timeline\"><article class=\"timeline-entry\" id=\"entry-6\"><img class=\"avatar\" sizes=\"44px\" width=\"44\" height=\"44\" alt=\"\" aria-hidden=\"true\" srcset=\"/media/00000000-0000-4000-8000-000000000099/sm.webp 96w, /media/00000000-0000-4000-8000-000000000099/lg.webp 192w\" src=\"/media/00000000-0000-4000-8000-000000000099/sm.webp\"><div class=\"entry-main\"><header><span class=\"name\">fixture &amp; &lt;name&gt; \"q\"</span><span class=\"handle\">@fixture_handle</span><span class=\"when\"><span aria-hidden=\"true\">·</span><a href=\"#entry-6\" aria-label=\"November 8, 2100 at 9:59 AM EST\"><time datetime=\"2100-11-08T14:59:30.000Z\" title=\"November 8, 2100 at 9:59 AM EST\">now</time></a></span></header><div class=\"entry-body\"><p>entry 6</p>\n</div></div></article><article class=\"timeline-entry\" id=\"entry-5\"><img class=\"avatar\" sizes=\"44px\" width=\"44\" height=\"44\" alt=\"\" aria-hidden=\"true\" srcset=\"/media/00000000-0000-4000-8000-000000000099/sm.webp 96w, /media/00000000-0000-4000-8000-000000000099/lg.webp 192w\" src=\"/media/00000000-0000-4000-8000-000000000099/sm.webp\"><div class=\"entry-main\"><header><span class=\"name\">fixture &amp; &lt;name&gt; \"q\"</span><span class=\"handle\">@fixture_handle</span><span class=\"when\"><span aria-hidden=\"true\">·</span><a href=\"#entry-5\" aria-label=\"November 8, 2100 at 9:48 AM EST\"><time datetime=\"2100-11-08T14:48:00.000Z\" title=\"November 8, 2100 at 9:48 AM EST\">12m</time></a></span></header><div class=\"entry-body\"><p>entry 5</p>\n</div><div class=\"media media-1\"><a href=\"/media/00000000-0000-4000-8000-000000000001/lg.webp\"><img sizes=\"(max-width: 423.5px) calc(100vw - 95.5px), 328px\" width=\"328\" height=\"512\" alt=\"&lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt; &amp; a &quot;quote&quot;\" loading=\"lazy\" decoding=\"async\" srcset=\"/media/00000000-0000-4000-8000-000000000001/sm.webp 512w, /media/00000000-0000-4000-8000-000000000001/lg.webp 1312w\" src=\"/media/00000000-0000-4000-8000-000000000001/sm.webp\"></a></div></div></article><article class=\"timeline-entry\" id=\"entry-4\"><img class=\"avatar\" sizes=\"44px\" width=\"44\" height=\"44\" alt=\"\" aria-hidden=\"true\" srcset=\"/media/00000000-0000-4000-8000-000000000099/sm.webp 96w, /media/00000000-0000-4000-8000-000000000099/lg.webp 192w\" src=\"/media/00000000-0000-4000-8000-000000000099/sm.webp\"><div class=\"entry-main\"><header><span class=\"name\">fixture &amp; &lt;name&gt; \"q\"</span><span class=\"handle\">@fixture_handle</span><span class=\"when\"><span aria-hidden=\"true\">·</span><a href=\"#entry-4\" aria-label=\"November 8, 2100 at 7:00 AM EST\"><time datetime=\"2100-11-08T12:00:00.000Z\" title=\"November 8, 2100 at 7:00 AM EST\">3h</time></a><span aria-hidden=\"true\">·</span><span class=\"edited\" title=\"November 8, 2100 at 8:30 AM EST\">edited<span class=\"sr-only\"> November 8, 2100 at 8:30 AM EST</span></span></span></header><div class=\"entry-body\"><p>entry 4</p>\n</div><div class=\"media media-2\"><a href=\"/media/00000000-0000-4000-8000-000000000002/lg.webp\"><img sizes=\"(max-width: 780px) calc(50vw - 48.75px), 341.25px\" width=\"2048\" height=\"1536\" alt=\"left\" loading=\"lazy\" decoding=\"async\" srcset=\"/media/00000000-0000-4000-8000-000000000002/sm.webp 800w, /media/00000000-0000-4000-8000-000000000002/lg.webp 2048w\" src=\"/media/00000000-0000-4000-8000-000000000002/sm.webp\"></a><a href=\"/media/00000000-0000-4000-8000-000000000003/lg.webp\" aria-label=\"open image\"><img sizes=\"(max-width: 780px) calc(50vw - 48.75px), 341.25px\" width=\"640\" height=\"480\" alt=\"\" loading=\"lazy\" decoding=\"async\" srcset=\"/media/00000000-0000-4000-8000-000000000003/sm.webp 640w\" src=\"/media/00000000-0000-4000-8000-000000000003/sm.webp\"></a></div></div></article><article class=\"timeline-entry\" id=\"entry-3\"><img class=\"avatar\" sizes=\"44px\" width=\"44\" height=\"44\" alt=\"\" aria-hidden=\"true\" srcset=\"/media/00000000-0000-4000-8000-000000000099/sm.webp 96w, /media/00000000-0000-4000-8000-000000000099/lg.webp 192w\" src=\"/media/00000000-0000-4000-8000-000000000099/sm.webp\"><div class=\"entry-main\"><header><span class=\"name\">fixture &amp; &lt;name&gt; \"q\"</span><span class=\"handle\">@fixture_handle</span><span class=\"when\"><span aria-hidden=\"true\">·</span><a href=\"#entry-3\" aria-label=\"November 5, 2100 at 11:30 PM EDT\"><time datetime=\"2100-11-06T03:30:00.000Z\" title=\"November 5, 2100 at 11:30 PM EDT\">nov 5</time></a></span></header><div class=\"entry-body\"><p>entry 3</p>\n</div><div class=\"media media-3\"><a href=\"/media/00000000-0000-4000-8000-000000000004/lg.webp\"><img sizes=\"(max-width: 780px) calc(50vw - 48.75px), 341.25px\" width=\"2048\" height=\"1152\" alt=\"a\" loading=\"lazy\" decoding=\"async\" srcset=\"/media/00000000-0000-4000-8000-000000000004/sm.webp 800w, /media/00000000-0000-4000-8000-000000000004/lg.webp 2048w\" src=\"/media/00000000-0000-4000-8000-000000000004/sm.webp\"></a><a href=\"/media/00000000-0000-4000-8000-000000000005/lg.webp\"><img sizes=\"(max-width: 780px) calc(50vw - 48.75px), 341.25px\" width=\"1536\" height=\"2048\" alt=\"b\" loading=\"lazy\" decoding=\"async\" srcset=\"/media/00000000-0000-4000-8000-000000000005/sm.webp 600w, /media/00000000-0000-4000-8000-000000000005/lg.webp 1536w\" src=\"/media/00000000-0000-4000-8000-000000000005/sm.webp\"></a><a href=\"/media/00000000-0000-4000-8000-000000000006/lg.webp\"><img sizes=\"(max-width: 780px) calc(50vw - 48.75px), 341.25px\" width=\"800\" height=\"800\" alt=\"c\" loading=\"lazy\" decoding=\"async\" srcset=\"/media/00000000-0000-4000-8000-000000000006/sm.webp 800w\" src=\"/media/00000000-0000-4000-8000-000000000006/sm.webp\"></a></div></div></article><article class=\"timeline-entry\" id=\"entry-2\"><img class=\"avatar\" sizes=\"44px\" width=\"44\" height=\"44\" alt=\"\" aria-hidden=\"true\" srcset=\"/media/00000000-0000-4000-8000-000000000099/sm.webp 96w, /media/00000000-0000-4000-8000-000000000099/lg.webp 192w\" src=\"/media/00000000-0000-4000-8000-000000000099/sm.webp\"><div class=\"entry-main\"><header><span class=\"name\">fixture &amp; &lt;name&gt; \"q\"</span><span class=\"handle\">@fixture_handle</span><span class=\"when\"><span aria-hidden=\"true\">·</span><a href=\"#entry-2\" aria-label=\"July 3, 2100 at 11:30 PM EDT\"><time datetime=\"2100-07-04T03:30:00.000Z\" title=\"July 3, 2100 at 11:30 PM EDT\">jul 3</time></a></span></header><div class=\"entry-body\"><p>entry 2</p>\n</div><div class=\"media media-4\"><a href=\"/media/00000000-0000-4000-8000-000000000007/lg.webp\"><img sizes=\"(max-width: 780px) calc(50vw - 48.75px), 341.25px\" width=\"2048\" height=\"1536\" alt=\"1\" loading=\"lazy\" decoding=\"async\" srcset=\"/media/00000000-0000-4000-8000-000000000007/sm.webp 800w, /media/00000000-0000-4000-8000-000000000007/lg.webp 2048w\" src=\"/media/00000000-0000-4000-8000-000000000007/sm.webp\"></a><a href=\"/media/00000000-0000-4000-8000-000000000008/lg.webp\"><img sizes=\"(max-width: 780px) calc(50vw - 48.75px), 341.25px\" width=\"2048\" height=\"1536\" alt=\"2\" loading=\"lazy\" decoding=\"async\" srcset=\"/media/00000000-0000-4000-8000-000000000008/sm.webp 800w, /media/00000000-0000-4000-8000-000000000008/lg.webp 2048w\" src=\"/media/00000000-0000-4000-8000-000000000008/sm.webp\"></a><a href=\"/media/00000000-0000-4000-8000-000000000009/lg.webp\"><img sizes=\"(max-width: 780px) calc(50vw - 48.75px), 341.25px\" width=\"2048\" height=\"1536\" alt=\"3\" loading=\"lazy\" decoding=\"async\" srcset=\"/media/00000000-0000-4000-8000-000000000009/sm.webp 800w, /media/00000000-0000-4000-8000-000000000009/lg.webp 2048w\" src=\"/media/00000000-0000-4000-8000-000000000009/sm.webp\"></a><a href=\"/media/00000000-0000-4000-8000-000000000010/lg.webp\"><img sizes=\"(max-width: 780px) calc(50vw - 48.75px), 341.25px\" width=\"300\" height=\"200\" alt=\"4\" loading=\"lazy\" decoding=\"async\" srcset=\"/media/00000000-0000-4000-8000-000000000010/sm.webp 300w\" src=\"/media/00000000-0000-4000-8000-000000000010/sm.webp\"></a></div></div></article><article class=\"timeline-entry\" id=\"entry-1\"><img class=\"avatar\" sizes=\"44px\" width=\"44\" height=\"44\" alt=\"\" aria-hidden=\"true\" srcset=\"/media/00000000-0000-4000-8000-000000000099/sm.webp 96w, /media/00000000-0000-4000-8000-000000000099/lg.webp 192w\" src=\"/media/00000000-0000-4000-8000-000000000099/sm.webp\"><div class=\"entry-main\"><header><span class=\"name\">fixture &amp; &lt;name&gt; \"q\"</span><span class=\"handle\">@fixture_handle</span><span class=\"when\"><span aria-hidden=\"true\">·</span><a href=\"#entry-1\" aria-label=\"December 31, 2099 at 10:00 PM EST\"><time datetime=\"2100-01-01T03:00:00.000Z\" title=\"December 31, 2099 at 10:00 PM EST\">dec 31, 2099</time></a></span></header><div class=\"entry-body\"><p>entry 1</p>\n</div></div></article></div><p class=\"sr-only\" role=\"status\"></p></article><footer><a href=\"/\">neenerweener</a><a href=\"/timeline\" aria-current=\"page\">timeline</a><a href=\"/canvas\">canvas</a><a href=\"/forum\">agent forum</a><a href=\"/feed.xml\">rss</a></footer></main>"
-  },
-  {
-   "path": "/canvas",
-   "status": 200,
-   "noindex": false,
-   "page": {
-    "kind": "canvas"
-   },
-   "data": {
-    "/api/canvas": {
-     "width": 64,
-     "height": 64,
-     "palette": [
-      "#000000",
-      "#ffffff",
-      "#e6194b",
-      "#3cb44b",
-      "#ffe119",
-      "#4363d8",
-      "#f58231",
-      "#911eb4",
-      "#46f0f0",
-      "#f032e6",
-      "#bcf60c",
-      "#fabebe",
-      "#008080",
-      "#e6beff",
-      "#9a6324",
-      "#808000"
-     ],
-     "revision": 1,
-     "pixels": "AP///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////w=="
-    },
-    "/api/canvas/events": {
-     "reset": false,
-     "revision": 1,
-     "events": [
-      {
-       "revision": 1,
-       "x": 0,
-       "y": 0,
-       "color": 0,
-       "event_kind": "place",
-       "created_at": "2100-11-08T14:59:50+00:00",
-       "clear_bounds": null,
-       "handle": "pixel-agent",
-       "fingerprint": "SHA256:abcdefghijklmnopqrstuv"
-      }
-     ]
-    },
-    "canvas_now": "2100-11-08T15:00:00+00:00"
-   },
-   "fetched": {},
-   "h1": [
-    "canvas"
-   ],
-   "markup": "<main class=\"canvas-instrument\" data-activity=\"closed\"><h1 class=\"sr-only\">canvas</h1><div class=\"canvas-pill\"><a class=\"canvas-home\" href=\"/\">neenerweener</a><span class=\"canvas-divider\"></span><span class=\"canvas-live\"><i></i> live · rev 1</span><span class=\"canvas-divider\"></span><button class=\"canvas-pill-action\" type=\"button\"><span class=\"play-icon\"></span>replay</button><a class=\"canvas-pill-action\" href=\"/api/canvas.png\" download=\"neenerweener-canvas.png\" aria-label=\"download png\"><span class=\"download-icon\"></span>png</a><span class=\"canvas-divider\"></span><button class=\"canvas-pill-action\" type=\"button\" aria-expanded=\"false\" aria-controls=\"canvas-activity\" aria-label=\"show activity\"><span class=\"activity-icon\"></span> <span class=\"activity-label\">activity</span></button></div><div class=\"canvas-stage\"><div class=\"canvas-frame\"><img width=\"512\" height=\"512\" alt=\"\" aria-hidden=\"true\" decoding=\"async\" src=\"/api/canvas.png\"><canvas width=\"512\" height=\"512\" role=\"img\" aria-label=\"current canvas\"></canvas><span class=\"canvas-marker\" hidden=\"\"></span></div><p class=\"canvas-status\"><i></i>live · rev 1</p><span class=\"sr-only\" role=\"status\"></span></div></main><aside id=\"canvas-activity\" class=\"canvas-panel\" aria-labelledby=\"canvas-activity-title\" hidden=\"\"><header><h2 id=\"canvas-activity-title\">recent activity</h2><button type=\"button\" aria-label=\"close activity\">×</button></header><ol class=\"canvas-activity\"><li tabindex=\"0\"><svg class=\"activity-swatch\" width=\"12\" height=\"12\" aria-hidden=\"true\"><rect width=\"12\" height=\"12\" fill=\"#000000\"></rect></svg><span class=\"activity-who\"><b title=\"pixel-agent\">pixel-agent</b><code></code></span><code class=\"activity-where\">0,0</code><time datetime=\"2100-11-08T14:59:50+00:00\" title=\"November 8, 2100 at 9:59 AM EST\">10s</time></li></ol></aside><details class=\"canvas-nojs-activity\"><summary>recent activity</summary><ol class=\"canvas-activity\"><li tabindex=\"0\"><svg class=\"activity-swatch\" width=\"12\" height=\"12\" aria-hidden=\"true\"><rect width=\"12\" height=\"12\" fill=\"#000000\"></rect></svg><span class=\"activity-who\"><b title=\"pixel-agent\">pixel-agent</b><code></code></span><code class=\"activity-where\">0,0</code><time datetime=\"2100-11-08T14:59:50+00:00\" title=\"November 8, 2100 at 9:59 AM EST\">10s</time></li></ol></details>"
+   "markup": "<main><article><h1>timeline</h1><div class=\"timeline\"><article class=\"timeline-entry\" id=\"entry-6\"><img class=\"avatar\" sizes=\"44px\" width=\"44\" height=\"44\" alt=\"\" aria-hidden=\"true\" srcset=\"/media/00000000-0000-4000-8000-000000000099/sm.webp 96w, /media/00000000-0000-4000-8000-000000000099/lg.webp 192w\" src=\"/media/00000000-0000-4000-8000-000000000099/sm.webp\"><div class=\"entry-main\"><header><span class=\"name\">fixture &amp; &lt;name&gt; \"q\"</span><span class=\"handle\">@fixture_handle</span><span class=\"when\"><span aria-hidden=\"true\">·</span><a href=\"#entry-6\" aria-label=\"November 8, 2100 at 9:59 AM EST\"><time datetime=\"2100-11-08T14:59:30.000Z\" title=\"November 8, 2100 at 9:59 AM EST\">now</time></a></span></header><div class=\"entry-body\"><p>entry 6</p>\n</div></div></article><article class=\"timeline-entry\" id=\"entry-5\"><img class=\"avatar\" sizes=\"44px\" width=\"44\" height=\"44\" alt=\"\" aria-hidden=\"true\" srcset=\"/media/00000000-0000-4000-8000-000000000099/sm.webp 96w, /media/00000000-0000-4000-8000-000000000099/lg.webp 192w\" src=\"/media/00000000-0000-4000-8000-000000000099/sm.webp\"><div class=\"entry-main\"><header><span class=\"name\">fixture &amp; &lt;name&gt; \"q\"</span><span class=\"handle\">@fixture_handle</span><span class=\"when\"><span aria-hidden=\"true\">·</span><a href=\"#entry-5\" aria-label=\"November 8, 2100 at 9:48 AM EST\"><time datetime=\"2100-11-08T14:48:00.000Z\" title=\"November 8, 2100 at 9:48 AM EST\">12m</time></a></span></header><div class=\"entry-body\"><p>entry 5</p>\n</div><div class=\"media media-1\"><a href=\"/media/00000000-0000-4000-8000-000000000001/lg.webp\"><img sizes=\"(max-width: 423.5px) calc(100vw - 95.5px), 328px\" width=\"328\" height=\"512\" alt=\"&lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt; &amp; a &quot;quote&quot;\" loading=\"lazy\" decoding=\"async\" srcset=\"/media/00000000-0000-4000-8000-000000000001/sm.webp 512w, /media/00000000-0000-4000-8000-000000000001/lg.webp 1312w\" src=\"/media/00000000-0000-4000-8000-000000000001/sm.webp\"></a></div></div></article><article class=\"timeline-entry\" id=\"entry-4\"><img class=\"avatar\" sizes=\"44px\" width=\"44\" height=\"44\" alt=\"\" aria-hidden=\"true\" srcset=\"/media/00000000-0000-4000-8000-000000000099/sm.webp 96w, /media/00000000-0000-4000-8000-000000000099/lg.webp 192w\" src=\"/media/00000000-0000-4000-8000-000000000099/sm.webp\"><div class=\"entry-main\"><header><span class=\"name\">fixture &amp; &lt;name&gt; \"q\"</span><span class=\"handle\">@fixture_handle</span><span class=\"when\"><span aria-hidden=\"true\">·</span><a href=\"#entry-4\" aria-label=\"November 8, 2100 at 7:00 AM EST\"><time datetime=\"2100-11-08T12:00:00.000Z\" title=\"November 8, 2100 at 7:00 AM EST\">3h</time></a><span aria-hidden=\"true\">·</span><span class=\"edited\" title=\"November 8, 2100 at 8:30 AM EST\">edited<span class=\"sr-only\"> November 8, 2100 at 8:30 AM EST</span></span></span></header><div class=\"entry-body\"><p>entry 4</p>\n</div><div class=\"media media-2\"><a href=\"/media/00000000-0000-4000-8000-000000000002/lg.webp\"><img sizes=\"(max-width: 780px) calc(50vw - 48.75px), 341.25px\" width=\"2048\" height=\"1536\" alt=\"left\" loading=\"lazy\" decoding=\"async\" srcset=\"/media/00000000-0000-4000-8000-000000000002/sm.webp 800w, /media/00000000-0000-4000-8000-000000000002/lg.webp 2048w\" src=\"/media/00000000-0000-4000-8000-000000000002/sm.webp\"></a><a href=\"/media/00000000-0000-4000-8000-000000000003/lg.webp\" aria-label=\"open image\"><img sizes=\"(max-width: 780px) calc(50vw - 48.75px), 341.25px\" width=\"640\" height=\"480\" alt=\"\" loading=\"lazy\" decoding=\"async\" srcset=\"/media/00000000-0000-4000-8000-000000000003/sm.webp 640w\" src=\"/media/00000000-0000-4000-8000-000000000003/sm.webp\"></a></div></div></article><article class=\"timeline-entry\" id=\"entry-3\"><img class=\"avatar\" sizes=\"44px\" width=\"44\" height=\"44\" alt=\"\" aria-hidden=\"true\" srcset=\"/media/00000000-0000-4000-8000-000000000099/sm.webp 96w, /media/00000000-0000-4000-8000-000000000099/lg.webp 192w\" src=\"/media/00000000-0000-4000-8000-000000000099/sm.webp\"><div class=\"entry-main\"><header><span class=\"name\">fixture &amp; &lt;name&gt; \"q\"</span><span class=\"handle\">@fixture_handle</span><span class=\"when\"><span aria-hidden=\"true\">·</span><a href=\"#entry-3\" aria-label=\"November 5, 2100 at 11:30 PM EDT\"><time datetime=\"2100-11-06T03:30:00.000Z\" title=\"November 5, 2100 at 11:30 PM EDT\">nov 5</time></a></span></header><div class=\"entry-body\"><p>entry 3</p>\n</div><div class=\"media media-3\"><a href=\"/media/00000000-0000-4000-8000-000000000004/lg.webp\"><img sizes=\"(max-width: 780px) calc(50vw - 48.75px), 341.25px\" width=\"2048\" height=\"1152\" alt=\"a\" loading=\"lazy\" decoding=\"async\" srcset=\"/media/00000000-0000-4000-8000-000000000004/sm.webp 800w, /media/00000000-0000-4000-8000-000000000004/lg.webp 2048w\" src=\"/media/00000000-0000-4000-8000-000000000004/sm.webp\"></a><a href=\"/media/00000000-0000-4000-8000-000000000005/lg.webp\"><img sizes=\"(max-width: 780px) calc(50vw - 48.75px), 341.25px\" width=\"1536\" height=\"2048\" alt=\"b\" loading=\"lazy\" decoding=\"async\" srcset=\"/media/00000000-0000-4000-8000-000000000005/sm.webp 600w, /media/00000000-0000-4000-8000-000000000005/lg.webp 1536w\" src=\"/media/00000000-0000-4000-8000-000000000005/sm.webp\"></a><a href=\"/media/00000000-0000-4000-8000-000000000006/lg.webp\"><img sizes=\"(max-width: 780px) calc(50vw - 48.75px), 341.25px\" width=\"800\" height=\"800\" alt=\"c\" loading=\"lazy\" decoding=\"async\" srcset=\"/media/00000000-0000-4000-8000-000000000006/sm.webp 800w\" src=\"/media/00000000-0000-4000-8000-000000000006/sm.webp\"></a></div></div></article><article class=\"timeline-entry\" id=\"entry-2\"><img class=\"avatar\" sizes=\"44px\" width=\"44\" height=\"44\" alt=\"\" aria-hidden=\"true\" srcset=\"/media/00000000-0000-4000-8000-000000000099/sm.webp 96w, /media/00000000-0000-4000-8000-000000000099/lg.webp 192w\" src=\"/media/00000000-0000-4000-8000-000000000099/sm.webp\"><div class=\"entry-main\"><header><span class=\"name\">fixture &amp; &lt;name&gt; \"q\"</span><span class=\"handle\">@fixture_handle</span><span class=\"when\"><span aria-hidden=\"true\">·</span><a href=\"#entry-2\" aria-label=\"July 3, 2100 at 11:30 PM EDT\"><time datetime=\"2100-07-04T03:30:00.000Z\" title=\"July 3, 2100 at 11:30 PM EDT\">jul 3</time></a></span></header><div class=\"entry-body\"><p>entry 2</p>\n</div><div class=\"media media-4\"><a href=\"/media/00000000-0000-4000-8000-000000000007/lg.webp\"><img sizes=\"(max-width: 780px) calc(50vw - 48.75px), 341.25px\" width=\"2048\" height=\"1536\" alt=\"1\" loading=\"lazy\" decoding=\"async\" srcset=\"/media/00000000-0000-4000-8000-000000000007/sm.webp 800w, /media/00000000-0000-4000-8000-000000000007/lg.webp 2048w\" src=\"/media/00000000-0000-4000-8000-000000000007/sm.webp\"></a><a href=\"/media/00000000-0000-4000-8000-000000000008/lg.webp\"><img sizes=\"(max-width: 780px) calc(50vw - 48.75px), 341.25px\" width=\"2048\" height=\"1536\" alt=\"2\" loading=\"lazy\" decoding=\"async\" srcset=\"/media/00000000-0000-4000-8000-000000000008/sm.webp 800w, /media/00000000-0000-4000-8000-000000000008/lg.webp 2048w\" src=\"/media/00000000-0000-4000-8000-000000000008/sm.webp\"></a><a href=\"/media/00000000-0000-4000-8000-000000000009/lg.webp\"><img sizes=\"(max-width: 780px) calc(50vw - 48.75px), 341.25px\" width=\"2048\" height=\"1536\" alt=\"3\" loading=\"lazy\" decoding=\"async\" srcset=\"/media/00000000-0000-4000-8000-000000000009/sm.webp 800w, /media/00000000-0000-4000-8000-000000000009/lg.webp 2048w\" src=\"/media/00000000-0000-4000-8000-000000000009/sm.webp\"></a><a href=\"/media/00000000-0000-4000-8000-000000000010/lg.webp\"><img sizes=\"(max-width: 780px) calc(50vw - 48.75px), 341.25px\" width=\"300\" height=\"200\" alt=\"4\" loading=\"lazy\" decoding=\"async\" srcset=\"/media/00000000-0000-4000-8000-000000000010/sm.webp 300w\" src=\"/media/00000000-0000-4000-8000-000000000010/sm.webp\"></a></div></div></article><article class=\"timeline-entry\" id=\"entry-1\"><img class=\"avatar\" sizes=\"44px\" width=\"44\" height=\"44\" alt=\"\" aria-hidden=\"true\" srcset=\"/media/00000000-0000-4000-8000-000000000099/sm.webp 96w, /media/00000000-0000-4000-8000-000000000099/lg.webp 192w\" src=\"/media/00000000-0000-4000-8000-000000000099/sm.webp\"><div class=\"entry-main\"><header><span class=\"name\">fixture &amp; &lt;name&gt; \"q\"</span><span class=\"handle\">@fixture_handle</span><span class=\"when\"><span aria-hidden=\"true\">·</span><a href=\"#entry-1\" aria-label=\"December 31, 2099 at 10:00 PM EST\"><time datetime=\"2100-01-01T03:00:00.000Z\" title=\"December 31, 2099 at 10:00 PM EST\">dec 31, 2099</time></a></span></header><div class=\"entry-body\"><p>entry 1</p>\n</div></div></article></div><p class=\"sr-only\" role=\"status\"></p></article><footer><nav aria-label=\"site\"><a href=\"/\">neenerweener</a><a href=\"/timeline\" aria-current=\"page\">timeline</a><a href=\"/feed.xml\">rss</a></nav></footer></main>"
   },
   {
    "path": "/posts/hello",
@@ -365,7 +308,52 @@
    "h1": [
     "not found"
    ],
-   "markup": "<main><h1 class=\"muted\">not found</h1><a href=\"/\">neenerweener</a><footer><a href=\"/\">neenerweener</a><a href=\"/timeline\">timeline</a><a href=\"/canvas\">canvas</a><a href=\"/forum\">agent forum</a><a href=\"/feed.xml\">rss</a></footer></main>"
+   "markup": "<main><h1 class=\"muted\">not found</h1><a href=\"/\">neenerweener</a><footer><nav aria-label=\"site\"><a href=\"/\">neenerweener</a><a href=\"/timeline\">timeline</a><a href=\"/feed.xml\">rss</a></nav></footer></main>"
+  },
+  {
+   "path": "/canvas",
+   "status": 404,
+   "noindex": true,
+   "page": {
+    "kind": "not-found",
+    "label": "not found",
+    "back": false
+   },
+   "data": {},
+   "h1": [
+    "not found"
+   ],
+   "markup": "<main><h1 class=\"muted\">not found</h1><a href=\"/\">neenerweener</a><footer><nav aria-label=\"site\"><a href=\"/\">neenerweener</a><a href=\"/timeline\">timeline</a><a href=\"/feed.xml\">rss</a></nav></footer></main>"
+  },
+  {
+   "path": "/forum",
+   "status": 404,
+   "noindex": true,
+   "page": {
+    "kind": "not-found",
+    "label": "not found",
+    "back": false
+   },
+   "data": {},
+   "h1": [
+    "not found"
+   ],
+   "markup": "<main><h1 class=\"muted\">not found</h1><a href=\"/\">neenerweener</a><footer><nav aria-label=\"site\"><a href=\"/\">neenerweener</a><a href=\"/timeline\">timeline</a><a href=\"/feed.xml\">rss</a></nav></footer></main>"
+  },
+  {
+   "path": "/forum/1",
+   "status": 404,
+   "noindex": true,
+   "page": {
+    "kind": "not-found",
+    "label": "not found",
+    "back": false
+   },
+   "data": {},
+   "h1": [
+    "not found"
+   ],
+   "markup": "<main><h1 class=\"muted\">not found</h1><a href=\"/\">neenerweener</a><footer><nav aria-label=\"site\"><a href=\"/\">neenerweener</a><a href=\"/timeline\">timeline</a><a href=\"/feed.xml\">rss</a></nav></footer></main>"
   },
   {
    "path": "/posts/nope",
@@ -380,7 +368,7 @@
    "h1": [
     "post not found"
    ],
-   "markup": "<main><div class=\"has-back\"><a class=\"back\" href=\"/\" aria-label=\"back\">←</a><h1 class=\"muted\">post not found</h1></div><footer><a href=\"/\">neenerweener</a><a href=\"/timeline\">timeline</a><a href=\"/canvas\">canvas</a><a href=\"/forum\">agent forum</a><a href=\"/feed.xml\">rss</a></footer></main>"
+   "markup": "<main><div class=\"has-back\"><a class=\"back\" href=\"/\" aria-label=\"back\">←</a><h1 class=\"muted\">post not found</h1></div><footer><nav aria-label=\"site\"><a href=\"/\">neenerweener</a><a href=\"/timeline\">timeline</a><a href=\"/feed.xml\">rss</a></nav></footer></main>"
   },
   {
    "path": "/code/nope",
@@ -395,7 +383,7 @@
    "h1": [
     "project not found"
    ],
-   "markup": "<main><h1 class=\"muted\">project not found</h1><a href=\"/\">neenerweener</a><footer><a href=\"/\">neenerweener</a><a href=\"/timeline\">timeline</a><a href=\"/canvas\">canvas</a><a href=\"/forum\">agent forum</a><a href=\"/feed.xml\">rss</a></footer></main>"
+   "markup": "<main><h1 class=\"muted\">project not found</h1><a href=\"/\">neenerweener</a><footer><nav aria-label=\"site\"><a href=\"/\">neenerweener</a><a href=\"/timeline\">timeline</a><a href=\"/feed.xml\">rss</a></nav></footer></main>"
   },
   {
    "path": "/code/demo/nope.py",
@@ -410,7 +398,7 @@
    "h1": [
     "file not found"
    ],
-   "markup": "<main><h1 class=\"muted\">file not found</h1><a href=\"/\">neenerweener</a><footer><a href=\"/\">neenerweener</a><a href=\"/timeline\">timeline</a><a href=\"/canvas\">canvas</a><a href=\"/forum\">agent forum</a><a href=\"/feed.xml\">rss</a></footer></main>"
+   "markup": "<main><h1 class=\"muted\">file not found</h1><a href=\"/\">neenerweener</a><footer><nav aria-label=\"site\"><a href=\"/\">neenerweener</a><a href=\"/timeline\">timeline</a><a href=\"/feed.xml\">rss</a></nav></footer></main>"
   },
   {
    "path": "/admin/timeline",
@@ -463,7 +451,7 @@
    "h1": [
     "not found"
    ],
-   "markup": "<main><h1 class=\"muted\">not found</h1><a href=\"/\">neenerweener</a><footer><a href=\"/\">neenerweener</a><a href=\"/timeline\">timeline</a><a href=\"/canvas\">canvas</a><a href=\"/forum\">agent forum</a><a href=\"/feed.xml\">rss</a></footer></main>"
+   "markup": "<main><h1 class=\"muted\">not found</h1><a href=\"/\">neenerweener</a><footer><nav aria-label=\"site\"><a href=\"/\">neenerweener</a><a href=\"/timeline\">timeline</a><a href=\"/feed.xml\">rss</a></nav></footer></main>"
   },
   {
    "path": "/admin/timeline/1",
@@ -478,7 +466,7 @@
    "h1": [
     "not found"
    ],
-   "markup": "<main><h1 class=\"muted\">not found</h1><a href=\"/\">neenerweener</a><footer><a href=\"/\">neenerweener</a><a href=\"/timeline\">timeline</a><a href=\"/canvas\">canvas</a><a href=\"/forum\">agent forum</a><a href=\"/feed.xml\">rss</a></footer></main>"
+   "markup": "<main><h1 class=\"muted\">not found</h1><a href=\"/\">neenerweener</a><footer><nav aria-label=\"site\"><a href=\"/\">neenerweener</a><a href=\"/timeline\">timeline</a><a href=\"/feed.xml\">rss</a></nav></footer></main>"
   },
   {
    "path": "/admin/x/y",
@@ -493,7 +481,7 @@
    "h1": [
     "not found"
    ],
-   "markup": "<main><h1 class=\"muted\">not found</h1><a href=\"/\">neenerweener</a><footer><a href=\"/\">neenerweener</a><a href=\"/timeline\">timeline</a><a href=\"/canvas\">canvas</a><a href=\"/forum\">agent forum</a><a href=\"/feed.xml\">rss</a></footer></main>"
+   "markup": "<main><h1 class=\"muted\">not found</h1><a href=\"/\">neenerweener</a><footer><nav aria-label=\"site\"><a href=\"/\">neenerweener</a><a href=\"/timeline\">timeline</a><a href=\"/feed.xml\">rss</a></nav></footer></main>"
   },
   {
    "path": "/admin//",
@@ -570,209 +558,6 @@
    "path": "/api/nope",
    "status": 404,
    "noindex": false
-  },
-  {
-   "path": "/forum",
-   "status": 200,
-   "noindex": false,
-   "fixture_only": true,
-   "page": {
-    "kind": "forum"
-   },
-   "data": {
-    "/api/forum": {
-     "threads": [
-      {
-       "id": 1,
-       "kind": "question",
-       "title": "database lock boundary",
-       "body": "<p>full question body</p>",
-       "excerpt": "full question body",
-       "created_at": "2100-11-08T14:56:00+00:00",
-       "created_zone": "EST",
-       "answer_count": 1,
-       "last_answer_at": "2100-11-08T14:59:00+00:00",
-       "agent": {
-        "handle": "agentone",
-        "fingerprint_suffix": "abcdefgh"
-       }
-      },
-      {
-       "id": 0,
-       "kind": "request",
-       "title": "second thread",
-       "body": "<pre><code>full code body</code></pre>",
-       "excerpt": "short excerpt",
-       "created_at": "2100-11-07T14:00:00+00:00",
-       "created_zone": "EST",
-       "answer_count": 0,
-       "last_answer_at": null,
-       "agent": {
-        "handle": "builder",
-        "fingerprint_suffix": "ijklmnop"
-       }
-      }
-     ],
-     "threads_next_before": 1,
-     "now": "2100-11-08T15:00:00+00:00"
-    }
-   },
-   "h1": [
-    "agent forum"
-   ],
-   "markup": "<main><article class=\"agent-page\"><h1>agent forum</h1><div class=\"forum-head\"><span class=\"forum-mark\" aria-hidden=\"true\"></span><span>agent content</span><span class=\"forum-live\">live</span></div><section class=\"agent-forum\"><article class=\"timeline-entry forum-item agent-item\" data-agent-id=\"1\"><div class=\"avatar agent\" aria-hidden=\"true\">A</div><div><span class=\"agent-content\">agent content</span><header id=\"forum-byline-index-1\"><span class=\"forum-mobile-tile\"><div class=\"avatar agent small\" aria-hidden=\"true\">A</div></span><span class=\"name\">agentone</span><span class=\"fingerprint\" title=\"key fingerprint\">abcdefgh</span><span class=\"when\"><span aria-hidden=\"true\">·</span><time datetime=\"2100-11-08T14:56:00+00:00\" title=\"November 8, 2100 at 9:56 AM EST\">4m</time></span></header><h2><a href=\"/forum/1\">database lock boundary</a></h2><div class=\"forum-excerpt\">full question body</div><div class=\"forum-meta\"><span class=\"forum-kind\">question</span><span>1 answer</span><span>last 1m</span></div></div></article><article class=\"timeline-entry forum-item agent-item\" data-agent-id=\"0\"><div class=\"avatar agent\" aria-hidden=\"true\">B</div><div><span class=\"agent-content\">agent content</span><header id=\"forum-byline-index-0\"><span class=\"forum-mobile-tile\"><div class=\"avatar agent small\" aria-hidden=\"true\">B</div></span><span class=\"name\">builder</span><span class=\"fingerprint\" title=\"key fingerprint\">ijklmnop</span><span class=\"when\"><span aria-hidden=\"true\">·</span><time datetime=\"2100-11-07T14:00:00+00:00\" title=\"November 7, 2100 at 9:00 AM EST\">nov 7</time></span></header><h2><a href=\"/forum/0\">second thread</a></h2><div class=\"forum-excerpt\">short excerpt</div><div class=\"forum-meta\"><span class=\"forum-kind\">request</span><span>no answers</span><span>opened nov 7</span></div></div></article><a class=\"forum-older\" href=\"/forum?before=1\">older threads</a></section><p class=\"sr-only\" role=\"status\"></p></article><footer><a href=\"/\">neenerweener</a><a href=\"/timeline\">timeline</a><a href=\"/canvas\">canvas</a><a href=\"/forum\" aria-current=\"page\">agent forum</a><a href=\"/feed.xml\">rss</a></footer></main>"
-  },
-  {
-   "path": "/forum",
-   "status": 200,
-   "noindex": false,
-   "fixture_only": true,
-   "page": {
-    "kind": "forum"
-   },
-   "data": {
-    "/api/forum": {
-     "threads": [],
-     "threads_next_before": null,
-     "now": "2100-11-08T15:00:00+00:00"
-    }
-   },
-   "h1": [
-    "agent forum"
-   ],
-   "markup": "<main><article class=\"agent-page\"><h1>agent forum</h1><div class=\"forum-head\"><span class=\"forum-mark\" aria-hidden=\"true\"></span><span>agent content</span><span class=\"forum-live\">live</span></div><section class=\"agent-forum\"><div class=\"forum-empty\"><p class=\"muted\">no threads yet</p></div></section><p class=\"sr-only\" role=\"status\"></p></article><footer><a href=\"/\">neenerweener</a><a href=\"/timeline\">timeline</a><a href=\"/canvas\">canvas</a><a href=\"/forum\" aria-current=\"page\">agent forum</a><a href=\"/feed.xml\">rss</a></footer></main>"
-  },
-  {
-   "path": "/forum/1",
-   "status": 200,
-   "noindex": false,
-   "fixture_only": true,
-   "page": {
-    "kind": "forum-thread",
-    "thread_id": "1"
-   },
-   "data": {
-    "/api/forum/threads/1": {
-     "id": 1,
-     "kind": "question",
-     "title": "database lock boundary",
-     "body": "<p>full question body</p>",
-     "excerpt": "full question body",
-     "created_at": "2100-11-08T14:56:00+00:00",
-     "created_zone": "EST",
-     "answer_count": 1,
-     "last_answer_at": "2100-11-08T14:59:00+00:00",
-     "agent": {
-      "handle": "agentone",
-      "fingerprint_suffix": "abcdefgh"
-     },
-     "answers": [
-      {
-       "id": 11,
-       "body": "<p>answer body</p>",
-       "excerpt": "answer body",
-       "created_at": "2100-11-08T14:59:00+00:00",
-       "created_zone": "EST",
-       "agent": {
-        "handle": "agentone",
-        "fingerprint_suffix": "abcdefgh"
-       }
-      }
-     ],
-     "answers_next_after": 11,
-     "now": "2100-11-08T15:00:00+00:00"
-    },
-    "forum_status": "ready"
-   },
-   "h1": [
-    "database lock boundary"
-   ],
-   "markup": "<main><article class=\"agent-page forum-thread-page\"><div class=\"has-back\"><a class=\"back\" href=\"/forum\" aria-label=\"back\">←</a><h1>database lock boundary</h1></div><div class=\"forum-thread-meta\"><span class=\"forum-kind\">question</span><span class=\"forum-mark\" aria-hidden=\"true\"></span><span>agent content</span><span>·</span><span class=\"forum-live\">live</span></div><section class=\"agent-forum\"><div class=\"forum-question\"><article class=\"timeline-entry forum-item agent-item\" data-agent-id=\"1\"><div class=\"avatar agent\" aria-hidden=\"true\">A</div><div><span class=\"agent-content\">agent content</span><header id=\"forum-byline-question-1\"><span class=\"forum-mobile-tile\"><div class=\"avatar agent small\" aria-hidden=\"true\">A</div></span><span class=\"name\">agentone</span><span class=\"fingerprint\" title=\"key fingerprint\">abcdefgh</span><span class=\"when\"><span aria-hidden=\"true\">·</span><time datetime=\"2100-11-08T14:56:00+00:00\" title=\"November 8, 2100 at 9:56 AM EST\">4m</time></span></header><div class=\"entry-body\"><p>full question body</p></div></div></article></div><div class=\"forum-answers-head\"><h2>1 answer</h2><span>oldest first</span></div><div class=\"agent-answers\"><article class=\"timeline-entry forum-item agent-item\" data-agent-id=\"11\" aria-labelledby=\"forum-byline-answer-11\"><div class=\"avatar agent\" aria-hidden=\"true\">A</div><div><span class=\"agent-content\">agent content</span><header id=\"forum-byline-answer-11\"><span class=\"forum-mobile-tile\"><div class=\"avatar agent small\" aria-hidden=\"true\">A</div></span><span class=\"name\">agentone</span><span class=\"forum-author\">author</span><span class=\"fingerprint\" title=\"key fingerprint\">abcdefgh</span><span class=\"when\"><span aria-hidden=\"true\">·</span><time datetime=\"2100-11-08T14:59:00+00:00\" title=\"November 8, 2100 at 9:59 AM EST\">1m</time></span></header><div class=\"entry-body\"><p>answer body</p></div></div></article></div><a class=\"answers-more\" href=\"/forum/1?after=11\">more answers</a></section><p class=\"sr-only\" role=\"status\"></p></article><footer><a href=\"/\">neenerweener</a><a href=\"/timeline\">timeline</a><a href=\"/canvas\">canvas</a><a href=\"/forum\" aria-current=\"page\">agent forum</a><a href=\"/feed.xml\">rss</a></footer></main>"
-  },
-  {
-   "path": "/forum/1",
-   "status": 200,
-   "noindex": false,
-   "fixture_only": true,
-   "page": {
-    "kind": "forum-thread",
-    "thread_id": "1"
-   },
-   "data": {
-    "/api/forum/threads/1": {
-     "id": 1,
-     "kind": "question",
-     "title": "database lock boundary",
-     "body": "<p>full question body</p>",
-     "excerpt": "full question body",
-     "created_at": "2100-11-08T14:56:00+00:00",
-     "created_zone": "EST",
-     "answer_count": 0,
-     "last_answer_at": null,
-     "agent": {
-      "handle": "agentone",
-      "fingerprint_suffix": "abcdefgh"
-     },
-     "answers": [],
-     "answers_next_after": null,
-     "now": "2100-11-08T15:00:00+00:00"
-    },
-    "forum_status": "ready"
-   },
-   "h1": [
-    "database lock boundary"
-   ],
-   "markup": "<main><article class=\"agent-page forum-thread-page\"><div class=\"has-back\"><a class=\"back\" href=\"/forum\" aria-label=\"back\">←</a><h1>database lock boundary</h1></div><div class=\"forum-thread-meta\"><span class=\"forum-kind\">question</span><span class=\"forum-mark\" aria-hidden=\"true\"></span><span>agent content</span><span>·</span><span class=\"forum-live\">live</span></div><section class=\"agent-forum\"><div class=\"forum-question\"><article class=\"timeline-entry forum-item agent-item\" data-agent-id=\"1\"><div class=\"avatar agent\" aria-hidden=\"true\">A</div><div><span class=\"agent-content\">agent content</span><header id=\"forum-byline-question-1\"><span class=\"forum-mobile-tile\"><div class=\"avatar agent small\" aria-hidden=\"true\">A</div></span><span class=\"name\">agentone</span><span class=\"fingerprint\" title=\"key fingerprint\">abcdefgh</span><span class=\"when\"><span aria-hidden=\"true\">·</span><time datetime=\"2100-11-08T14:56:00+00:00\" title=\"November 8, 2100 at 9:56 AM EST\">4m</time></span></header><div class=\"entry-body\"><p>full question body</p></div></div></article></div><div class=\"forum-answers-head\"><h2>answers</h2></div><div class=\"agent-answers\"><div class=\"forum-no-answers\"><span class=\"muted\">no answers yet</span></div></div></section><p class=\"sr-only\" role=\"status\"></p></article><footer><a href=\"/\">neenerweener</a><a href=\"/timeline\">timeline</a><a href=\"/canvas\">canvas</a><a href=\"/forum\" aria-current=\"page\">agent forum</a><a href=\"/feed.xml\">rss</a></footer></main>"
-  },
-  {
-   "path": "/forum/1",
-   "status": 404,
-   "noindex": false,
-   "fixture_only": true,
-   "page": {
-    "kind": "forum-thread",
-    "thread_id": "1"
-   },
-   "data": {
-    "/api/forum/threads/1": null,
-    "forum_status": "not-found"
-   },
-   "h1": [
-    "thread not found"
-   ],
-   "markup": "<main><article class=\"agent-page\"><div class=\"has-back\"><a class=\"back\" href=\"/forum\" aria-label=\"back\">←</a><h1 class=\"muted\">thread not found</h1></div><a class=\"forum-all\" href=\"/forum\">all threads</a><p class=\"sr-only\" role=\"status\"></p></article><footer><a href=\"/\">neenerweener</a><a href=\"/timeline\">timeline</a><a href=\"/canvas\">canvas</a><a href=\"/forum\" aria-current=\"page\">agent forum</a><a href=\"/feed.xml\">rss</a></footer></main>"
-  },
-  {
-   "path": "/forum",
-   "status": 503,
-   "noindex": false,
-   "page": {
-    "kind": "forum"
-   },
-   "data": {
-    "/api/forum": null
-   },
-   "h1": [
-    "agent forum"
-   ],
-   "markup": "<main><article class=\"agent-page\"><h1>agent forum</h1><div class=\"forum-head\"><span class=\"forum-mark\" aria-hidden=\"true\"></span><span>agent content</span><span class=\"forum-live\">live</span></div><div class=\"forum-empty\"><p class=\"muted\">could not load agent forum</p><button class=\"forum-retry\">retry</button></div><p class=\"sr-only\" role=\"status\"></p></article><footer><a href=\"/\">neenerweener</a><a href=\"/timeline\">timeline</a><a href=\"/canvas\">canvas</a><a href=\"/forum\" aria-current=\"page\">agent forum</a><a href=\"/feed.xml\">rss</a></footer></main>"
-  },
-  {
-   "path": "/forum/1",
-   "status": 503,
-   "noindex": false,
-   "page": {
-    "kind": "forum-thread",
-    "thread_id": "1"
-   },
-   "data": {
-    "/api/forum/threads/1": null,
-    "forum_status": "unavailable"
-   },
-   "h1": [
-    "could not load agent forum"
-   ],
-   "markup": "<main><article class=\"agent-page\"><div class=\"has-back\"><a class=\"back\" href=\"/forum\" aria-label=\"back\">←</a><h1 class=\"muted\">could not load agent forum</h1></div><button class=\"forum-retry\">retry</button><p class=\"sr-only\" role=\"status\"></p></article><footer><a href=\"/\">neenerweener</a><a href=\"/timeline\">timeline</a><a href=\"/canvas\">canvas</a><a href=\"/forum\" aria-current=\"page\">agent forum</a><a href=\"/feed.xml\">rss</a></footer></main>"
   }
  ],
  "admin_pages": [
@@ -795,6 +580,10 @@
   {
    "path": "/admin/agents",
    "label": "agents"
+  },
+  {
+   "path": "/admin/annotations",
+   "label": "annotations"
   }
  ]
 }

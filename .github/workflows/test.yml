@@ -5,6 +5,9 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
 concurrency:
   group: test-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -29,20 +32,23 @@ jobs:
     env:
       DATABASE_URL: postgresql+psycopg://postgres:postgres@localhost:5432/ween_test
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.13'
-      - uses: astral-sh/setup-uv@v6
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
+          version: '0.12.17'
           enable-cache: true
           cache-dependency-glob: |
             backend/uv.lock
             cli/uv.lock
-      - uses: pnpm/action-setup@v4
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
-          version: 11.26.0
-      - uses: actions/setup-node@v4
+          package_json_file: frontend/package.json
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: '22'
           cache: pnpm
@@ -56,7 +62,41 @@ jobs:
       - name: Verify production image SSHSIG support
         run: |
           docker run --rm neenerweener:test sh -ec '
-            path=$(command -v ssh-keygen)
-            test -x "$path"
-            ssh-keygen -Y help 2>&1 | grep -F "ssh-keygen -Y verify"
+            test "$(id -un)" = app
+            cd "$(mktemp -d)"
+            ssh-keygen -q -t ed25519 -N "" -C smoke -f key
+            printf "smoke\n" > message
+            ssh-keygen -Y sign -f key -n ween-smoke message
+            printf "smoke %s\n" "$(cut -d " " -f 1,2 key.pub)" > allowed_signers
+            ssh-keygen -Y verify -f allowed_signers -I smoke -n ween-smoke -s message.sig < message
           '
+      - name: Smoke test production image
+        shell: bash
+        env:
+          POSTGRES_CONTAINER: ${{ job.services.postgres.id }}
+          SMOKE_PORT: '8123'
+        run: |
+          docker exec "$POSTGRES_CONTAINER" createdb -U postgres ween_smoke_test
+          password_hash=$(docker run --rm --workdir /app/backend neenerweener:test \
+            .venv/bin/python -c 'import auth; print(auth.hash_password("smoke"))')
+          trap 'echo "--- docker logs smoke"; docker logs smoke || true; docker rm --force smoke > /dev/null || true' EXIT
+          docker run --detach --name smoke --network host \
+            -e PORT="$SMOKE_PORT" \
+            -e DATABASE_URL=postgresql://postgres:postgres@127.0.0.1:5432/ween_smoke_test \
+            -e ADMIN_ORIGIN="http://127.0.0.1:$SMOKE_PORT" \
+            -e ADMIN_PASSWORD_HASH="$password_hash" \
+            -e RATE_LIMIT_KEY="$(openssl rand -hex 16)" \
+            neenerweener:test
+          base="http://127.0.0.1:$SMOKE_PORT"
+          for attempt in $(seq 60); do
+            if curl --silent --fail --max-time 2 "$base/healthz"; then echo; break; fi
+            if [ "$(docker inspect --format '{{.State.Running}}' smoke)" != true ]; then
+              echo "smoke container exited before /healthz answered"; exit 1
+            fi
+            if [ "$attempt" = 60 ]; then echo "/healthz not ready after 60 attempts"; exit 1; fi
+            sleep 1
+          done
+          echo "healthz: $(curl --silent --show-error --write-out ' %{http_code}' "$base/healthz")"
+          readyz=$(curl --silent --show-error --write-out ' %{http_code}' "$base/readyz")
+          echo "readyz: $readyz"
+          test "${readyz##* }" = 200

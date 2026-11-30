@@ -56,8 +56,11 @@ export function Button({
       data-action={data}
       aria-label={name}
     >
-      <span hidden={busy}>{label}</span>
-      <span hidden={!busy}>{busyLabel}</span>
+      {busyLabel === label ? <span>{label}</span> : <>
+        {/* aria-hidden: the hidden span keeps the width but must not add to the accessible name. */}
+        <span hidden={busy} aria-hidden={busy}>{label}</span>
+        <span hidden={!busy} aria-hidden={!busy}>{busyLabel}</span>
+      </>}
     </button>
   );
 }
