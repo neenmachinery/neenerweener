@@ -7,15 +7,40 @@ import { Button, Editor, EntryRow } from "./EntryEditor";
 import type { Entry, Timeline } from "./timelineTypes";
 import { useRequest } from "./useRequest";
 
+// The shown entries and the cursor of the page after them, kept together so a refresh can merge into both at once.
+type Feed = { entries: Entry[]; cursor: number | null };
+
+// Merges a fresh first page into the shown entries. New entries go on top, shown ones take the fresh copy (an open
+// edit form keeps its own text), and older pages already loaded stay. Entries removed elsewhere stay until an action
+// on them says "entry not found". If the fresh page is all newer than everything shown, entries may be missing
+// between them, so the fresh page replaces the list, as on a first load.
+export function mergeFirstPage(feed: Feed, page: Timeline): Feed {
+  const top = Math.max(...feed.entries.map((e) => e.id));
+  if (page.next_cursor !== null && page.entries.every((e) => e.id > top)) return { entries: page.entries, cursor: page.next_cursor };
+  const fresh = new Map(page.entries.map((e) => [e.id, e]));
+  const shown = new Set(feed.entries.map((e) => e.id));
+  return {
+    entries: [
+      ...page.entries.filter((e) => e.id > top),
+      ...feed.entries.map((e) => fresh.get(e.id) ?? e),
+      ...page.entries.filter((e) => e.id < top && !shown.has(e.id)),
+    ],
+    cursor: page.next_cursor === null || feed.cursor === null ? null : Math.min(feed.cursor, page.next_cursor),
+  };
+}
+
 // The timeline page: compose, then every entry with edit and delete.
-export default function AdminTimeline({ send, expire, profile, loadProfile }: AdminPageProps) {
-  const [entries, setEntries] = useState<Entry[]>([]);
-  const [cursor, setCursor] = useState<number | null>(null);
+export default function AdminTimeline({ send, expire, profile, loadProfile, active }: AdminPageProps) {
+  const [feed, setFeed] = useState<Feed>({ entries: [], cursor: null });
+  const { entries, cursor } = feed;
+  const setEntries = (update: (prev: Entry[]) => Entry[]) => setFeed((f) => ({ ...f, entries: update(f.entries) }));
   const [list, setList] = useState<"loading" | "ok" | "failed">("loading");
   const [listError, setListError] = useState("");
   // The first page's clock, which every entry here is shown with.
   const [now, setNow] = useState<string | null>(null);
   const [draft, setDraft] = useState("");
+  // Only the newest first-page load may write, and none after unmount.
+  const { run: loadRun } = useRequest("load");
   const { run: postRun, busy: posting } = useRequest("submit");
   const { run: moreRun, busy: more } = useRequest("submit");
   const [postError, setPostError] = useState("");
@@ -26,18 +51,35 @@ export default function AdminTimeline({ send, expire, profile, loadProfile }: Ad
   // Index of the entry whose edit button gets focus after a delete removes the focused one.
   const focusAt = useRef<number | null>(null);
 
-  const page = async (before: number | null, signal?: AbortSignal) => {
-    const r = await send<Timeline>("GET", before ? `/api/timeline?before=${before}` : "/api/timeline", undefined, signal);
+  // Appends one older page.
+  const page = async (before: number, signal?: AbortSignal) => {
+    const r = await send<Timeline>("GET", `/api/timeline?before=${before}`, undefined, signal);
     if (!r.ok) return r;
-    setEntries((prev) => [...prev, ...r.data.entries.filter((e) => !prev.some((p) => p.id === e.id))]);
-    setCursor(r.data.next_cursor);
+    setFeed((f) => ({
+      entries: [...f.entries, ...r.data.entries.filter((e) => !f.entries.some((p) => p.id === e.id))],
+      cursor: r.data.next_cursor,
+    }));
     return r;
   };
 
+  // The first page. quiet: once a first page has loaded, a refresh keeps the shown entries until the new page
+  // arrives and then merges it in (mergeFirstPage), so no loading flash and no lost edit, draft or older page.
   const first = async () => {
-    setList("loading");
-    const [r, p] = await Promise.all([page(null), loadProfile()]);
-    if (r.ok) setNow(r.data.now);
+    const quiet = now !== null;
+    if (!quiet) setList("loading");
+    const [r, p] = await loadRun((signal) =>
+      Promise.all([send<Timeline>("GET", "/api/timeline", undefined, signal), loadProfile()]),
+    );
+    if (r.ok) {
+      const data = r.data;
+      setNow(data.now);
+      setFeed((f) =>
+        quiet
+          ? mergeFirstPage(f, data)
+          : // Entries posted while the first page loaded stay on top.
+            { entries: [...f.entries, ...data.entries.filter((e) => !f.entries.some((p) => p.id === e.id))], cursor: data.next_cursor },
+      );
+    }
     const failed = [r, p].find((x) => !x.ok);
     if (failed && !failed.ok) {
       setListError(failed.message);
@@ -48,9 +90,10 @@ export default function AdminTimeline({ send, expire, profile, loadProfile }: Ad
     setList("ok");
   };
 
+  // Each time the page is shown, since the tweet CLI and other tabs add and change entries while it is hidden.
   useEffect(() => {
-    first();
-  }, []);
+    if (active) first();
+  }, [active]);
 
   useEffect(() => {
     if (focusAt.current === null) return;
