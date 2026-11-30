@@ -123,6 +123,36 @@ test("rapid duplicate activation fetches one page", async () => {
   expect(status()).toBe("1 more loaded");
 });
 
+test.each([
+  ["ctrl", { ctrlKey: true }],
+  ["meta", { metaKey: true }],
+  ["shift", { shiftKey: true }],
+  ["alt", { altKey: true }],
+  ["middle", { button: 1 }],
+])("a %s click on load more leaves the link to the browser and fetches nothing", async (_, init) => {
+  const { fetch } = await open(page([9], 9), [page([8], null)]);
+  // Runs after React's root listener: records whether the app took the click, then stops jsdom's navigation.
+  let prevented: boolean | undefined;
+  const after = (event: Event) => {
+    prevented = event.defaultPrevented;
+    event.preventDefault();
+  };
+  window.addEventListener("click", after);
+  try {
+    act(() => {
+      button()!.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, ...init }));
+    });
+  } finally {
+    window.removeEventListener("click", after);
+  }
+  expect(prevented).toBe(false);
+  expect(fetch).not.toHaveBeenCalled();
+  expect(button()?.getAttribute("aria-busy")).not.toBe("true");
+  // A plain click still loads more.
+  click();
+  expect(fetch).toHaveBeenCalledTimes(1);
+});
+
 test("entries repeated across pages render once", async () => {
   const { release } = await open(page([9, 8], 8), [page([8, 7], null)]);
   click();

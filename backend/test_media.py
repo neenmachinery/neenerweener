@@ -13,14 +13,23 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 from fastapi.testclient import TestClient
-from PIL import ExifTags, Image, ImageCms, ImageFile
+from PIL import ExifTags, Image, ImageChops, ImageCms, ImageFile, ImageStat
 from sqlalchemy import delete, event, insert, select, text, update
 from sqlalchemy.exc import IntegrityError, OperationalError
 
 import app
 from auth import hash_password
 from machine_auth import Principal, machine_auth_tokens
-from media import MAX_UPLOAD_BYTES, MediaConfig, MemoryMediaStore, S3MediaStore, process_avatar, sweep
+from media import (
+    MAX_UPLOAD_BYTES,
+    MediaConfig,
+    MemoryMediaStore,
+    S3MediaStore,
+    fit,
+    process_avatar,
+    process_image,
+    sweep,
+)
 from test_machine_auth import challenge_and_token, key_pair, machine_app  # noqa: F401 -- shared fixtures
 from timeline import (
     InvalidAttachment,
@@ -206,6 +215,154 @@ def test_small_images_are_not_upscaled(uploads):
     assert response.status_code == 201
     with Image.open(io.BytesIO(stored(store, response)["sm"])) as sm:
         assert sm.size == (30, 10)
+
+
+SRGB_ICC = ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB")).tobytes()
+
+
+def large_p_png_with_trns_and_icc(size):
+    image = Image.new("P", size, 1)
+    image.putpalette([0, 0, 0, 0, 200, 0] + [0] * 762)
+    image.paste(0, (0, 0, size[0] // 2, size[1]))
+    return encode(image, "PNG", transparency=0, icc_profile=SRGB_ICC)
+
+
+def large_rgba_png_with_icc(size):
+    image = Image.new("RGBA", size, (0, 200, 0, 255))
+    image.paste((0, 0, 0, 0), (0, 0, size[0] // 2, size[1]))
+    return encode(image, "PNG", icc_profile=SRGB_ICC)
+
+
+def large_lossless_webp(size):
+    image = Image.new("RGBA", size, (0, 200, 0, 255))
+    image.paste((0, 0, 0, 0), (0, 0, size[0] // 2, size[1]))
+    return encode(image, "WEBP", lossless=True, quality=0, method=0)
+
+
+def largest_image_made_by(monkeypatch, fn, *args):
+    """Run `fn` and return the pixel count of the largest image Pillow built through `Image._new`.
+
+    In Pillow 13 crop, convert, reduce, transpose, resize and ImageCms transforms go through `_new`; the
+    decode does not, and neither do in-place core operations such as `exif_transpose(in_place=True)`.
+    So this is a guard against the copies we know about, not a full memory measurement; callers also
+    assert a lower bound so that a spy which sees nothing fails instead of passing vacuously.
+    """
+    largest = [0]
+    real = Image.Image._new
+
+    def spy(self, im):
+        largest[0] = max(largest[0], im.size[0] * im.size[1])
+        return real(self, im)
+
+    monkeypatch.setattr(Image.Image, "_new", spy)
+    result = fn(*args)
+    monkeypatch.undo()
+    return largest[0], result
+
+
+@pytest.mark.parametrize(
+    "make",
+    [
+        pytest.param(large_p_png_with_trns_and_icc, id="p-png-trns-icc"),
+        pytest.param(large_rgba_png_with_icc, id="rgba-png-icc"),
+        pytest.param(large_lossless_webp, id="lossless-webp"),
+    ],
+)
+def test_large_uploads_are_shrunk_before_any_full_size_copy(monkeypatch, make):
+    size = (8000, 3000)
+    largest, result = largest_image_made_by(monkeypatch, process_image, make(size))
+
+    # Before the fix, convert/profileToProfile made full-size RGBA copies (24 Mpx here).
+    assert largest <= size[0] * size[1] // 6
+    assert largest >= (size[0] // 3) * (size[1] // 3)  # the spy saw at least the 3x-reduced image
+    assert (result.width, result.height) == (2048, 768)
+    with Image.open(io.BytesIO(result.lg)) as lg:
+        assert lg.mode == "RGBA" and lg.size == (2048, 768)
+        assert lg.getpixel((10, 10))[3] == 0
+        r, g, b, a = lg.getpixel((2000, 10))
+        assert a == 255 and abs(g - 200) <= 3 and r <= 3 and b <= 3
+
+
+def oriented_reference(image, orientation):
+    """The expected lg variant, computed the slow way on the full-size image."""
+    rotated = image.transpose(ORIENTATIONS[orientation])
+    return rotated.resize(fit(*rotated.size, 2048), Image.Resampling.LANCZOS)
+
+
+ORIENTATIONS = {
+    2: Image.Transpose.FLIP_LEFT_RIGHT,
+    3: Image.Transpose.ROTATE_180,
+    4: Image.Transpose.FLIP_TOP_BOTTOM,
+    5: Image.Transpose.TRANSPOSE,
+    6: Image.Transpose.ROTATE_270,
+    7: Image.Transpose.TRANSVERSE,
+    8: Image.Transpose.ROTATE_90,
+}
+
+
+@pytest.fixture(scope="module")
+def oriented_source():
+    # Odd size, so the 2x reduction ends in a partial pixel; distinct quadrants catch a wrong rotation.
+    image = Image.new("RGB", (4501, 2201), "blue")
+    image.paste("red", (0, 0, 1500, 1100))
+    image.paste("green", (1500, 0, 4501, 1100))
+    image.paste("white", (0, 1100, 1500, 2201))
+    return image
+
+
+@pytest.mark.parametrize("orientation", sorted(ORIENTATIONS))
+def test_large_oriented_png_matches_rotating_then_resizing(oriented_source, orientation):
+    """A correctness test: the memory guard above cannot see main's in-place exif_transpose copy."""
+    exif = Image.Exif()
+    exif[ExifTags.Base.Orientation] = orientation
+    result = process_image(encode(oriented_source, "PNG", exif=exif.tobytes()))
+    expected = oriented_reference(oriented_source, orientation)
+
+    assert (result.width, result.height) == expected.size
+    with Image.open(io.BytesIO(result.lg)) as lg:
+        assert lg.size == expected.size
+        difference = ImageStat.Stat(ImageChops.difference(lg.convert("RGB"), expected)).mean
+        assert max(difference) < 3, difference
+
+
+def decoded(result):
+    with Image.open(io.BytesIO(result.lg)) as lg:
+        return lg.convert("RGBA").getpixel((lg.width // 2, lg.height // 2))
+
+
+def test_16_bit_grey_png_keeps_its_tone():
+    data = encode(Image.new("I;16", (64, 32), 0x8080), "PNG")
+    with Image.open(io.BytesIO(data)) as check:
+        assert check.mode.startswith("I")
+    r, g, b, a = decoded(process_image(data))
+    assert all(abs(channel - 128) <= 2 for channel in (r, g, b)) and a == 255
+
+
+def test_16_bit_grey_png_keeps_its_transparent_value():
+    image = Image.new("I;16", (64, 32), 0x8080)
+    image.paste(Image.new("I;16", (32, 32), 1000), (0, 0))  # paste(int) byte-swaps I;16 values
+    result = process_image(encode(image, "PNG", transparency=1000))
+    with Image.open(io.BytesIO(result.lg)) as lg:
+        assert lg.mode == "RGBA"
+        assert lg.getpixel((5, 16))[3] == 0
+        assert lg.getpixel((60, 16))[3] == 255 and abs(lg.getpixel((60, 16))[0] - 128) <= 2
+
+
+def cmyk_jpeg_with_rgb_profile():
+    return encode(Image.new("CMYK", (40, 20), (0, 255, 255, 0)), "JPEG", quality=95, icc_profile=SRGB_ICC)
+
+
+@pytest.mark.parametrize(
+    ("data", "colour"),
+    [
+        pytest.param(lambda: encode(Image.new("RGB", (40, 20), "blue"), "PNG", icc_profile=b"junk" * 64), (0, 0, 255), id="garbage"),
+        pytest.param(lambda: encode(Image.new("L", (40, 20), 128), "PNG", icc_profile=SRGB_ICC), (128, 128, 128), id="grey-srgb"),
+        pytest.param(cmyk_jpeg_with_rgb_profile, (255, 0, 0), id="cmyk-rgb-profile"),
+    ],
+)
+def test_broken_or_mismatched_icc_profile_falls_back_to_plain_conversion(data, colour):
+    r, g, b, a = decoded(process_image(data()))
+    assert all(abs(got - want) <= 8 for got, want in zip((r, g, b), colour, strict=True)) and a == 255
 
 
 def animated_webp():
@@ -853,6 +1010,21 @@ def attachable(store, created_at=None, detached_at=None, data=b"webp-bytes"):
     return asset_id
 
 
+def past_grace(store):
+    """An asset removed from its entry more than DETACHED_GRACE ago, not yet swept."""
+    now = datetime.now(UTC)
+    return attachable(store, created_at=now - timedelta(days=30), detached_at=now - timedelta(days=7, minutes=5))
+
+
+def claimed(store):
+    """An asset detached within the grace period but already claimed by the sweep."""
+    now = datetime.now(UTC)
+    asset_id = attachable(store, created_at=now - timedelta(days=30), detached_at=now - timedelta(hours=1))
+    with app.timeline_store.engine.begin() as connection:
+        connection.execute(insert(media_sweep_claims).values(asset_id=asset_id))
+    return asset_id
+
+
 def concurrent_store_calls(*calls):
     barrier = threading.Barrier(len(calls))
 
@@ -1162,7 +1334,7 @@ def test_text_only_create_is_unchanged_for_the_released_cli(media_db):
 
 
 @pytest.mark.parametrize(
-    "case", ["five", "duplicate", "unknown", "attached", "detached", "too-old", "alt-too-long"]
+    "case", ["five", "duplicate", "unknown", "attached", "past-grace", "claimed", "too-old", "alt-too-long"]
 )
 def test_invalid_attachments_are_422_and_create_nothing(author, case):
     client, store = author
@@ -1177,7 +1349,8 @@ def test_invalid_attachments_are_422_and_create_nothing(author, case):
         "duplicate": [{"id": str(fresh)}, {"id": str(fresh)}],
         "unknown": [{"id": str(fresh)}, {"id": str(uuid.uuid4())}],
         "attached": [{"id": str(fresh)}, {"id": str(taken)}],
-        "detached": [{"id": str(attachable(store, detached_at=now))}],
+        "past-grace": [{"id": str(past_grace(store))}],
+        "claimed": [{"id": str(claimed(store))}],
         "too-old": [{"id": str(attachable(store, created_at=now - timedelta(hours=23, minutes=5)))}],
         "alt-too-long": [{"id": str(fresh), "alt": "a" * 1001}],
     }[case]
@@ -1267,7 +1440,7 @@ def test_edit_keeps_old_images_at_any_age(author):
 
 
 @pytest.mark.parametrize(
-    "case", ["foreign", "five", "duplicate", "unknown", "detached", "too-old", "alt-too-long"]
+    "case", ["foreign", "five", "duplicate", "unknown", "past-grace", "claimed", "too-old", "alt-too-long"]
 )
 def test_invalid_edit_attachments_are_422_and_change_nothing(author, case):
     client, store = author
@@ -1281,7 +1454,8 @@ def test_invalid_edit_attachments_are_422_and_change_nothing(author, case):
         "five": [attachable(store) for _ in range(4)],
         "duplicate": [kept],
         "unknown": [uuid.uuid4()],
-        "detached": [attachable(store, detached_at=now)],
+        "past-grace": [past_grace(store)],
+        "claimed": [claimed(store)],
         "too-old": [attachable(store, created_at=now - timedelta(hours=23, minutes=5))],
         "alt-too-long": [attachable(store)],
     }[case]
@@ -1289,6 +1463,131 @@ def test_invalid_edit_attachments_are_422_and_change_nothing(author, case):
     alt = "a" * 1001 if case == "alt-too-long" else "changed"
     response = patch(client, entry_id, [{"id": str(kept), "alt": alt}, *({"id": str(i)} for i in new)])
     assert (response.status_code, response.json()) == (422, {"detail": "invalid attachment"})
+    assert stored_state(entry_id) == before
+
+
+def detached_at(asset_id):
+    with app.timeline_store.engine.connect() as connection:
+        return connection.execute(
+            select(media_assets.c.detached_at).where(media_assets.c.id == asset_id)
+        ).scalar_one()
+
+
+def test_an_edit_can_reattach_an_image_it_removed_within_the_grace_period(author):
+    client, store = author
+    kept, removed = attachable(store), attachable(store)
+    entry_id = created_id(client, [{"id": str(kept), "alt": "k"}, {"id": str(removed), "alt": "r"}])
+    assert patch(client, entry_id, [{"id": str(kept), "alt": "k"}]).status_code == 200
+    assert detached_at(removed) is not None
+    with app.timeline_store.engine.begin() as connection:
+        connection.execute(
+            update(media_assets)
+            .values(created_at=datetime.now(UTC) - timedelta(days=30))
+            .where(media_assets.c.id == removed)
+        )
+        connection.execute(
+            update(media_assets)
+            .values(detached_at=datetime.now(UTC) - timedelta(days=6))
+            .where(media_assets.c.id == removed)
+        )
+
+    response = patch(client, entry_id, [{"id": str(kept), "alt": "k"}, {"id": str(removed), "alt": "back"}])
+
+    assert response.status_code == 200, response.json()
+    assert [(m["id"], m["alt"]) for m in response.json()["media"]] == [(str(kept), "k"), (str(removed), "back")]
+    assert detached_at(removed) is None
+    sweep(app.timeline_store, store)
+    assert f"media/{removed}/lg.webp" in store.objects
+
+
+def test_a_new_entry_can_reattach_an_image_from_a_deleted_entry_within_the_grace_period(author):
+    client, store = author
+    asset_id = attachable(store)
+    entry_id = created_id(client, [{"id": str(asset_id)}])
+    assert client.delete(f"/api/admin/timeline/{entry_id}").status_code == 204
+    assert detached_at(asset_id) is not None
+
+    response = create(client, [{"id": str(asset_id), "alt": "again"}])
+
+    assert response.status_code == 201, response.json()
+    assert response.json()["media"][0]["id"] == str(asset_id)
+    assert detached_at(asset_id) is None
+
+
+def test_an_image_detached_past_the_grace_period_or_claimed_is_not_reattached(author):
+    client, store = author
+    kept = attachable(store)
+    entry_id = created_id(client, [{"id": str(kept)}])
+    for asset_id in (past_grace(store), claimed(store)):
+        before = stored_state(entry_id)
+        edited = patch(client, entry_id, [{"id": str(kept)}, {"id": str(asset_id)}])
+        assert (edited.status_code, edited.json()) == (422, {"detail": "invalid attachment"})
+        assert stored_state(entry_id) == before
+        created = create(client, [{"id": str(asset_id)}])
+        assert (created.status_code, created.json()) == (422, {"detail": "invalid attachment"})
+        assert detached_at(asset_id) is not None
+
+
+def removed_near_grace_end(timeline, store):
+    """An entry and an image removed from it whose grace period ends in half a second."""
+    kept, removed = attachable(store), attachable(store)
+    entry = timeline.create("fixture", [(kept, ""), (removed, "")])
+    timeline.update(entry["id"], "fixture", [(kept, "")])
+    with timeline.engine.begin() as connection:
+        connection.execute(
+            update(media_assets)
+            .where(media_assets.c.id == removed)
+            .values(detached_at=datetime.now(UTC) - timedelta(days=7) + timedelta(seconds=0.5))
+        )
+    return entry["id"], kept, removed
+
+
+def test_a_reattaching_edit_holds_the_asset_against_the_sweep_past_the_grace_end(author, monkeypatch):
+    import timeline as timeline_module
+
+    _client, store = author
+    timeline: TimelineStore = app.timeline_store
+    entry_id, kept, removed = removed_near_grace_end(timeline, store)
+    inside, release = threading.Event(), threading.Event()
+    original_write = timeline_module._write_entry_media
+
+    def paused_write(connection, entry, attachments):
+        inside.set()
+        assert release.wait(10), "the test did not release the edit"
+        return original_write(connection, entry, attachments)
+
+    monkeypatch.setattr(timeline_module, "_write_entry_media", paused_write)
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+    try:
+        editing = pool.submit(timeline.update, entry_id, "fixture", [(kept, ""), (removed, "")])
+        assert inside.wait(5), "the edit did not pass the eligibility check"
+        time.sleep(0.6)  # the grace period has now ended for the sweep's clock
+        selected = timeline.expired_media_assets(20)
+        release.set()
+        edited = editing.result(timeout=5)
+    finally:
+        release.set()
+        pool.shutdown(wait=True)
+
+    assert removed not in selected, "the sweep claimed an asset the edit had locked and was re-attaching"
+    assert [m["id"] for m in edited["media"]] == [str(kept), str(removed)]
+    assert detached_at(removed) is None
+    assert removed not in timeline.expired_media_assets(20)
+    with timeline.engine.connect() as connection:
+        assert connection.execute(select(media_sweep_claims)).all() == []
+
+
+def test_an_edit_cannot_reattach_an_asset_the_sweep_claimed_first(author):
+    _client, store = author
+    timeline: TimelineStore = app.timeline_store
+    entry_id, kept, removed = removed_near_grace_end(timeline, store)
+    time.sleep(0.6)
+    assert removed in timeline.expired_media_assets(20)
+    before = stored_state(entry_id)
+
+    with pytest.raises(InvalidAttachment, match="being swept"):
+        timeline.update(entry_id, "fixture", [(kept, ""), (removed, "")])
+
     assert stored_state(entry_id) == before
 
 
