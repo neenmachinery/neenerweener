@@ -79,6 +79,7 @@ def test_admin_spa_is_noindex_and_public_pages_do_not_link_to_it(tmp_path, monke
         assert missing.headers["X-Content-Type-Options"] == "nosniff"
         assert missing.headers["Referrer-Policy"] == "strict-origin-when-cross-origin"
         assert missing.headers["X-Frame-Options"] == "DENY"
+        assert missing.headers["Cross-Origin-Opener-Policy"] == "same-origin"
         assert missing.headers["Content-Security-Policy"].startswith("default-src 'self'; script-src 'self' 'sha256-")
         assert "Content-Security-Policy-Report-Only" not in missing.headers
         assert client.head("/admin").headers["X-Robots-Tag"] == "noindex"
