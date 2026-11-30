@@ -66,3 +66,22 @@ class PostCatalog:
             return sorted(file_slugs & set(self.store.slugs()))
         except Exception as exc:
             raise CatalogUnavailable from exc
+
+    def conflict_details(self) -> list[dict]:
+        """Each conflicting slug with the web post holding it (empty when there is no conflict)."""
+        slugs = self.conflicts()
+        if not slugs:
+            return []
+        try:
+            holders = {holder["slug"]: holder for holder in self.store.slug_holders(slugs)}
+        except Exception as exc:
+            raise CatalogUnavailable from exc
+        return [holders.get(slug, {"slug": slug}) for slug in slugs]
+
+
+def describe_conflict(detail: dict) -> str:
+    if "post_id" not in detail:
+        return f"{detail['slug']} (web post not found)"
+    role = "current slug" if detail["current"] else f"old slug; current slug {detail['current_slug']}"
+    state = f"{detail['status']}, deleted" if detail["deleted"] else detail["status"]
+    return f"{detail['slug']} (web post id {detail['post_id']}, {role}, {state})"
