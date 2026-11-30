@@ -480,6 +480,19 @@ class MachineAuthStore:
             )
             if retry:
                 raise Throttled(retry)
+            # Reserve the attempt as a failure under the same lock as the check, so
+            # concurrent requests cannot all pass the limit before any of them is
+            # counted. A successful exchange deletes it below.
+            pending_failure_id = connection.execute(
+                insert(machine_auth_events)
+                .values(
+                    event="exchange_failure",
+                    ip_key=ip_key,
+                    fingerprint_key=fingerprint_key,
+                )
+                .returning(machine_auth_events.c.id)
+            ).scalar_one()
+            self._cleanup(connection, now)
         key = config.keys.get(fingerprint or "")
         valid = bool(
             row
@@ -498,7 +511,6 @@ class MachineAuthStore:
             )
             valid = _verify_signature(message.encode(), signature, key)
         if not valid:
-            self._record_failure(ip_key, fingerprint_key, now)
             raise InvalidProof
 
         access_token = secrets.token_urlsafe(32)
@@ -526,7 +538,9 @@ class MachineAuthStore:
                     expires_at=expires_at,
                 )
             )
-            clear_failures = machine_auth_events.c.fingerprint_key == fingerprint_key
+            clear_failures = (machine_auth_events.c.id == pending_failure_id) | (
+                machine_auth_events.c.fingerprint_key == fingerprint_key
+            )
             if ip_key is not None:
                 clear_failures = clear_failures | (
                     machine_auth_events.c.ip_key == ip_key
@@ -588,29 +602,6 @@ class MachineAuthStore:
                 )
             )
             return None
-
-    def _record_failure(
-        self, ip_key: bytes | None, fingerprint_key: bytes | None, now: datetime
-    ) -> None:
-        with self.engine.begin() as connection:
-            self._lock(connection)
-            retry = self._retry_after(
-                connection,
-                "exchange_failure",
-                _exchange_limits(ip_key, fingerprint_key),
-                now,
-                15,
-            )
-            if retry is not None:
-                raise Throttled(retry)
-            connection.execute(
-                insert(machine_auth_events).values(
-                    event="exchange_failure",
-                    ip_key=ip_key,
-                    fingerprint_key=fingerprint_key,
-                )
-            )
-            self._cleanup(connection, now)
 
     @staticmethod
     def _lock(connection) -> None:
