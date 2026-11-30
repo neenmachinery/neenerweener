@@ -23,13 +23,16 @@ PERSONAL = re.compile(
 # Values whose shape alone gives them away. Every pattern starts at a fixed prefix and every
 # repetition is bounded or delimited, so a scan stays linear in the line length.
 TOKEN = (
-    r"(?-i:BEGIN [A-Z0-9 ]*PRIVATE KEY)"
+    r"(?-i:BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY)"
     r"|(?<![\w-])sk-[\w-]{16,}"
     r"|\b[sr]k_(?:live|test)_[A-Za-z0-9]{10,}"
     r"|\bgh[pousr]_[A-Za-z0-9]{20,}|\bgithub_pat_\w{20,}"
     r"|\b(?-i:(?:AKIA|ASIA)[0-9A-Z]{16})\b"
     r"|\bxox[abprs]-[A-Za-z0-9-]{10,}"
     r"|\bhf_[A-Za-z0-9]{30,}"
+    r"|\bnpm_[A-Za-z0-9]{36}"
+    r"|\bglpat-[\w-]{20}"
+    r"|\beyJ[\w-]{10,300}+\.eyJ"
     r"|\b(?-i:AIza)[\w-]{35}"
 )
 # Key names that end in a secret word, matched anywhere (any case, so apiKey, SECRET_KEY and

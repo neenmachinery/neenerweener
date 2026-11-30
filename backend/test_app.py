@@ -627,6 +627,9 @@ def test_code_sync_allows_secret_words_in_code(tmp_path):
     'hf = "hf_abcdefghijklmnopqrstuvwxyz012345"',
     "key=AIzaSyA1234567890abcdefghijklmnopqrstuv",
     "db_password: s3cretpassw0rdvalue",
+    "//registry.npmjs.org/:_authToken=npm_abcdefghijklmnopqrstuvwxyz0123456789",
+    "GITLAB_TOKEN=glpat-abcdefghij0123456789",
+    "token=eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U",
 ])
 def test_code_sync_secret_lines(line):
     assert load_code_sync().is_secret(line)
@@ -649,7 +652,7 @@ def test_code_sync_code_lines(line):
 
 def test_code_sync_scan_is_linear():
     is_secret = load_code_sync().is_secret
-    for line in ["a-" * 100_000, "a." * 100_000, "token=" * 35_000, 'password="' * 20_000]:
+    for line in ["a-" * 100_000, "a." * 100_000, "token=" * 35_000, 'password="' * 20_000, "BEGIN " * 50_000, "eyJ-" * 50_000]:
         start = time.perf_counter()
         is_secret(line)
         assert time.perf_counter() - start < 2, line[:12]  # was 14 s for 15 KB of kebab-case
