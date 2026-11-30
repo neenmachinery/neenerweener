@@ -34,7 +34,7 @@ def test_home_server_renders_posts_and_escapes_content(tmp_path, monkeypatch):
     assert 'an &lt;excerpt&gt; &amp; more' in markup
     assert 'href="/?tag=a"' in markup and 'href="/?tag=b"' in markup
     assert '<span class="draft muted">draft</span>' in markup
-    assert '<footer>' in markup
+    assert '<footer><nav aria-label="site">' in markup and '</nav></footer></main>' in markup
     assert 'a & <title>' not in markup and 'an <excerpt> & more' not in markup
 
 
@@ -110,6 +110,40 @@ def test_home_tag_filter_and_unknown_tag(tmp_path, monkeypatch):
     assert "no posts with this tag" in missing
     assert '<ul class="posts"></ul>' in missing
     assert 'href="/posts/one"' not in missing and 'href="/posts/two"' not in missing
+
+
+def test_home_tag_param_matches_client(tmp_path, monkeypatch):
+    # The client reads URLSearchParams.get("tag"): the first value, and "" is falsy (no filter).
+    dist = tmp_path / "dist"
+    dist.mkdir()
+    (dist / "index.html").write_text('<html><body><div id="root"></div></body></html>')
+    posts = tmp_path / "posts"
+    posts.mkdir()
+    (posts / "one.md").write_text('---\ntitle: One\ndate: 2026-01-01\ntags: [a]\n---\nbody')
+    (posts / "two.md").write_text('---\ntitle: Two\ndate: 2025-01-01\ntags: [b]\n---\nbody')
+    monkeypatch.setattr(app, "FRONTEND_DIST", dist)
+    monkeypatch.setattr(app, "POSTS_DIR", posts)
+    monkeypatch.setattr(app, "DRAFTS_DIR", tmp_path / "drafts")
+    monkeypatch.delenv("SHOW_DRAFTS", raising=False)
+
+    with TestClient(app.app) as client:
+        home = _markup(client.get("/"))
+        empty = _markup(client.get("/?tag="))
+        bare = _markup(client.get("/?tag"))
+        both = _markup(client.get("/?tag=a&tag=b"))
+        empty_first = _markup(client.get("/?tag=&tag=b"))
+        single = _markup(client.get("/?tag=a"))
+
+    for markup in (empty, bare, empty_first):
+        assert markup == home
+        assert "no posts with this tag" not in markup
+        assert 'href="/posts/one"' in markup and 'href="/posts/two"' in markup
+        assert '<a href="/" aria-current="page">all</a>' in markup
+        assert "aria-current" not in markup.split('<a href="/" aria-current="page">all</a>', 1)[1].split("</nav>")[0]
+    assert both == single
+    assert 'href="/?tag=a" aria-current="page"' in both and 'href="/?tag=b" aria-current' not in both
+    assert 'href="/posts/one"' in both and 'href="/posts/two"' not in both
+    assert '<a href="/">all</a>' in single
 
 
 def test_tag_href_encoding_matches_frontend_encodeuricomponent():

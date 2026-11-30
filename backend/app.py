@@ -2,17 +2,19 @@ import asyncio
 import json
 import logging
 import os
+import re
 import threading
 import time
 import uuid
+import weakref
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from html import escape
 from pathlib import Path
 from urllib.parse import quote
 
 from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Query, Request, Response, Security
+from fastapi.concurrency import run_in_threadpool
 from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
@@ -20,18 +22,19 @@ from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.security import HTTPBearer
 from pydantic import BaseModel, ConfigDict, PositiveInt, ValidationError
+from sqlalchemy.engine import Engine
 
 from agent_commons import AgentCommonsStore, AgentPrincipal, DuplicateRegistration, InvalidProof as AgentInvalidProof, Throttled as AgentThrottled, public_agent, AGENT_SCOPES, CHALLENGE_SECONDS as AGENT_CHALLENGE_SECONDS, TOKEN_SECONDS as AGENT_TOKEN_SECONDS, WritesPaused
 from canvas import CanvasStore, authorize_canvas_write, png_bytes, snapshot_payload
-from annotations import Annotation, AnnotationStore, AnnotationStoreProtocol, Resolution, Selector, render_with_annotations, resolve, validate_selector
+from annotations import Annotation, AnnotationStore, AnnotationStoreProtocol, Resolution, Selector, render_file_post, render_with_annotations, resolve, selector_from_dom
 from forum import ForumStore, validate_answer
 from moderation import ModerationStore
+import operations
 from operations import check_readiness, configure_logging, load_schema_heads
-from page_markup import fill_index, forum_markup, forum_thread_markup, home_markup, not_found_page, post_markup, site_footer, summary, timeline_markup
+from page_markup import fill_index, home_markup, not_found_page, post_markup, site_footer, summary, timeline_markup
 import post_images
-from post_catalog import CatalogUnavailable, PostCatalog, PostRedirect
+from post_catalog import CatalogUnavailable, PostCatalog, PostRedirect, describe_conflict
 from untrusted_markdown import UNAVAILABLE, UNAVAILABLE_HTML, extract_plain_text, read_stored
-from time_format import utc_datetime
 import posts
 import routes
 from code_browser import contained_file, get_project, router as code_router
@@ -59,6 +62,7 @@ from machine_auth import (
     NAMESPACE,
     TOKEN_SECONDS,
     InvalidProof,
+    KeyFingerprint,
     MachineAuthConfig,
     MachineAuthStore,
     Principal,
@@ -70,6 +74,7 @@ from media import (
     VARIANTS,
     MediaConfig,
     MediaNotFound,
+    MediaSweeper,
     MediaStore,
     S3MediaStore,
     UnsupportedImage,
@@ -85,6 +90,7 @@ from timeline import (
     TimelineStore,
     TimelineStoreProtocol,
     serialize_entry,
+    store_engine,
     validate_timeline_create,
 )
 
@@ -117,25 +123,18 @@ async def lifespan(_app):
         logger.warning("media configuration incomplete; missing %s", ", ".join(media_config.missing))
     elif media_config.complete and media_store is None:
         media_store = await asyncio.to_thread(S3MediaStore, media_config)
+    sweeper = MediaSweeper(timeline_store, media_store) if timeline_store is not None and media_store is not None else None
+    if sweeper is not None:
+        sweeper.start()
     yield
-    if timeline_store is not None:
-        await asyncio.to_thread(timeline_store.close)
-    if auth_store is not None:
-        await asyncio.to_thread(auth_store.close)
-    if machine_auth_store is not None:
-        await asyncio.to_thread(machine_auth_store.close)
-    if agent_commons_store is not None:
-        await asyncio.to_thread(agent_commons_store.close)
-    if canvas_store is not None:
-        await asyncio.to_thread(canvas_store.close)
-    if moderation_store is not None:
-        await asyncio.to_thread(moderation_store.close)
-    if forum_store is not None:
-        await asyncio.to_thread(forum_store.close)
-    if annotation_store is not None:
-        await asyncio.to_thread(annotation_store.close)
-    if post_store is not None:
-        await asyncio.to_thread(post_store.close)
+    if sweeper is not None:
+        await sweeper.stop()
+    for store in _db_stores():
+        # A store on the shared engine must not dispose it under the others; it is disposed once below.
+        if store is not None and (shared_engine is None or getattr(store, "engine", None) is not shared_engine):
+            await asyncio.to_thread(store.close)
+    if shared_engine is not None:
+        await asyncio.to_thread(shared_engine.dispose)
 
 
 app = FastAPI(lifespan=lifespan)
@@ -144,38 +143,53 @@ app.state.machine_auth_configured = False
 app.state.machine_auth_config = MachineAuthConfig({}, None, None, False)
 app.state.media_config = MediaConfig()
 configure_logging()
+# One bounded pool for every request-serving store; each store building its own would allow 9 x 15 connections.
+shared_engine: Engine | None = store_engine(os.environ["DATABASE_URL"]) if os.environ.get("DATABASE_URL") else None
 timeline_store: TimelineStoreProtocol | None = (
-    TimelineStore(os.environ["DATABASE_URL"]) if os.environ.get("DATABASE_URL") else None
+    TimelineStore(os.environ["DATABASE_URL"], engine=shared_engine) if shared_engine is not None else None
 )
 post_store: posts.PostStore | None = (
-    posts.PostStore(os.environ["DATABASE_URL"], reserved_slugs=lambda: _published_file_slugs())
-    if os.environ.get("DATABASE_URL")
+    posts.PostStore(os.environ["DATABASE_URL"], reserved_slugs=lambda: _published_file_slugs(), engine=shared_engine)
+    if shared_engine is not None
     else None
 )
-auth_store: AuthStore | None = AuthStore(os.environ["DATABASE_URL"]) if os.environ.get("DATABASE_URL") else None
+auth_store: AuthStore | None = AuthStore(os.environ["DATABASE_URL"], engine=shared_engine) if shared_engine is not None else None
 agent_commons_store: AgentCommonsStore | None = (
-    AgentCommonsStore(os.environ["DATABASE_URL"]) if os.environ.get("DATABASE_URL") else None
+    AgentCommonsStore(os.environ["DATABASE_URL"], engine=shared_engine) if shared_engine is not None else None
 )
-canvas_store: CanvasStore | None = (
-    CanvasStore(os.environ["DATABASE_URL"]) if os.environ.get("DATABASE_URL") else None
+canvas_store: CanvasStore | None = CanvasStore(os.environ["DATABASE_URL"], engine=shared_engine) if shared_engine is not None else None
+moderation_store: ModerationStore | None = ModerationStore(os.environ["DATABASE_URL"], engine=shared_engine) if shared_engine is not None else None
+forum_store: ForumStore | None = ForumStore(os.environ["DATABASE_URL"], engine=shared_engine) if shared_engine is not None else None
+annotation_store: AnnotationStoreProtocol | None = (
+    AnnotationStore(os.environ["DATABASE_URL"], engine=shared_engine) if shared_engine is not None else None
 )
-moderation_store: ModerationStore | None = ModerationStore(os.environ["DATABASE_URL"]) if os.environ.get("DATABASE_URL") else None
-forum_store: ForumStore | None = ForumStore(os.environ["DATABASE_URL"]) if os.environ.get("DATABASE_URL") else None
-annotation_store: AnnotationStoreProtocol | None = AnnotationStore(os.environ["DATABASE_URL"]) if os.environ.get("DATABASE_URL") else None
 machine_auth_store: MachineAuthStore | None = (
-    MachineAuthStore(os.environ["DATABASE_URL"]) if os.environ.get("DATABASE_URL") else None
+    MachineAuthStore(os.environ["DATABASE_URL"], engine=shared_engine) if shared_engine is not None else None
 )
+
+
+def _db_stores() -> list:
+    """Every database-backed store, in shutdown order; each must be built on shared_engine."""
+    return [
+        timeline_store, auth_store, machine_auth_store, agent_commons_store, canvas_store,
+        moderation_store, forum_store, annotation_store, post_store,
+    ]
+
+
 post_catalog = PostCatalog(lambda: all_posts(), post_store)
 media_store: MediaStore | None = None  # set at startup when all MEDIA_* variables are present
 
 
 def require_post_catalog_ready() -> None:
     try:
-        conflicts = post_catalog.conflicts()
+        conflicts = post_catalog.conflict_details()
     except CatalogUnavailable as exc:
         raise RuntimeError("post catalog preflight failed: database unavailable") from exc
     if conflicts:
-        raise RuntimeError(f"post catalog preflight failed: conflicting slug {conflicts[0]}")
+        raise RuntimeError(
+            "post catalog preflight failed: file posts use slugs held by web posts (rename the file post): "
+            + "; ".join(describe_conflict(conflict) for conflict in conflicts)
+        )
 
 
 _decode = asyncio.Semaphore(1)  # one decode per process, so two large uploads cannot double peak RAM
@@ -228,6 +242,8 @@ async def security_middleware(request: Request, call_next):
     response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
     response.headers["Permissions-Policy"] = "camera=(), geolocation=(), microphone=(), payment=(), usb=()"
     response.headers["X-Frame-Options"] = "DENY"
+    # No page opens or is opened as a popup it talks to; the admin preview is an iframe, which COOP leaves alone.
+    response.headers["Cross-Origin-Opener-Policy"] = "same-origin"
     response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
     path = request.url.path
     if path == "/admin" or path.startswith("/admin/"):  # the post preview frame lives only on admin pages
@@ -265,9 +281,12 @@ def get_profile():
         raise HTTPException(503, "profile unavailable") from exc
 
 
+MAX_BIGINT = 2**63 - 1  # Postgres BIGINT; ids above it can only fail in the database
+
+
 @app.api_route("/api/timeline", methods=["GET", "HEAD"])
 def list_timeline(
-    before: int | None = Query(default=None, gt=0),
+    before: int | None = Query(default=None, gt=0, le=MAX_BIGINT),
     limit: int = Query(default=20, ge=1, le=20),
 ):
     if timeline_store is None:
@@ -361,7 +380,7 @@ MAX_POST_JSON_BYTES = 2 * 1024 * 1024
 
 class ChallengeRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    key_fingerprint: str
+    key_fingerprint: KeyFingerprint
 
 
 class TokenRequest(BaseModel):
@@ -568,7 +587,7 @@ class AgentRegisterRequest(BaseModel):
     public_key: str
 
 class AgentChallengeRequest(BaseModel):
-    key_fingerprint: str
+    key_fingerprint: KeyFingerprint
 
 class AgentProofRequest(BaseModel):
     challenge_id: uuid.UUID
@@ -990,10 +1009,11 @@ def admin_login(
         raise HTTPException(401, "invalid credentials")
     try:
         # Count the attempt as a failure before argon2, so parallel guesses cannot all pass the check; success clears it.
-        retry = auth_store.record_failure(identity)
-        if retry is not None:
-            raise HTTPException(429, "too many login attempts", headers={"Retry-After": str(retry)})
+        reservation = auth_store.reserve_failure(identity)
+        if reservation.retry_after is not None:
+            raise HTTPException(429, "too many login attempts", headers={"Retry-After": str(reservation.retry_after)})
         if not _LOGIN_VERIFY_SLOTS.acquire(timeout=LOGIN_VERIFY_WAIT_SECONDS):
+            auth_store.refund_failure(reservation)  # no password was tried
             raise HTTPException(429, "too many login attempts", headers={"Retry-After": "1"})
         try:
             verified = verify_password(payload.password, config.password_hash)
@@ -1409,11 +1429,14 @@ async def readyz(request: Request):
     if request.app.state.media_config.partial:
         return JSONResponse({"status": "not_ready", "reason": "media configuration invalid"}, status_code=503)
     try:
-        conflicts = await asyncio.to_thread(post_catalog.conflicts)
-    except CatalogUnavailable:
+        conflicts = await asyncio.wait_for(
+            asyncio.to_thread(post_catalog.conflict_details), timeout=operations.READINESS_TIMEOUT_SECONDS
+        )
+    except (CatalogUnavailable, TimeoutError):
         return JSONResponse({"status": "not_ready", "reason": "post catalog unavailable"}, status_code=503)
     if conflicts:
-        return JSONResponse({"status": "not_ready", "reason": f"post catalog conflict: {conflicts[0]}"}, status_code=503)
+        logger.warning("post catalog conflict: %s", "; ".join(describe_conflict(conflict) for conflict in conflicts))
+        return JSONResponse({"status": "not_ready", "reason": f"post catalog conflict: {conflicts[0]['slug']}"}, status_code=503)
     return {"status": "ok"}
 
 
@@ -1446,7 +1469,7 @@ def _list_posts_data(tag: str | None = None, catalog: PostCatalog | None = None)
     return [{k: post[k] for k in ("slug", "date", "title", "excerpt", "tags", "draft")} for post in posts]
 
 
-def _get_post_data(slug: str) -> dict | PostRedirect | None:
+def _get_post_data(slug: str, *, page_request: Request | None = None) -> dict | PostRedirect | None:
     try:
         post = post_catalog.get_public(slug)
     except CatalogUnavailable as exc:
@@ -1464,22 +1487,26 @@ def _get_post_data(slug: str) -> dict | PostRedirect | None:
             logger.warning("annotation storage unavailable: %s", type(exc).__name__)
             rows = []
         if rows:
-            rendered = caption_figures(render_with_annotations(body, rows, md).html)
-    return {**post, "html": render_post(body) if rendered is None else rendered}
+            rendered = caption_figures(render_with_annotations(slug, body, rows).html)
+            if page_request is not None and not post["excerpt"]:
+                page_request.state.post_description_html = render_post(body)
+    if rendered is None:
+        rendered = render_file_post(slug, body) if is_file_post else render_post(body)
+    return {**post, "html": rendered}
 
 
-class AnnotationSelectorRequest(BaseModel):
+class AnnotationAnchorRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
+    block_text: str
+    start: int
+    end: int
     block_kind: str
-    block_index: int
-    exact: str
-    prefix: str = ""
-    suffix: str = ""
+    block_id: str
 
 class AnnotationCreateRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     post_slug: str
-    selector: AnnotationSelectorRequest
+    anchor: AnnotationAnchorRequest
     note_text: str
 
 class AnnotationNoteRequest(BaseModel):
@@ -1489,7 +1516,7 @@ class AnnotationNoteRequest(BaseModel):
 class AnnotationRepairRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     post_slug: str
-    selector: AnnotationSelectorRequest
+    anchor: AnnotationAnchorRequest
 
 
 def _annotation_storage() -> AnnotationStoreProtocol:
@@ -1498,13 +1525,11 @@ def _annotation_storage() -> AnnotationStoreProtocol:
     return annotation_store
 
 
-def _selector(payload: AnnotationSelectorRequest) -> Selector:
-    selector = Selector(payload.block_kind, payload.block_index, payload.exact, payload.prefix, payload.suffix)
+def _selector(slug: str, body: str, payload: AnnotationAnchorRequest) -> Selector:
     try:
-        validate_selector(selector)
+        return selector_from_dom(slug, body, payload.block_id, payload.block_kind, payload.block_text, payload.start, payload.end)
     except ValueError as exc:
-        raise HTTPException(422, "invalid request") from exc
-    return selector
+        raise _annotation_error(exc) from exc
 
 
 def _file_post(slug: str) -> dict:
@@ -1551,7 +1576,7 @@ def list_admin_annotations(slug: str | None = None, _access: Access = Depends(re
 async def create_admin_annotation(request: Request, _access: Access = Depends(require_browser_mutation)):
     payload = await _bounded_json(request, AnnotationCreateRequest)
     post = await asyncio.to_thread(_file_post, payload.post_slug)
-    selector = _selector(payload.selector)
+    selector = _selector(payload.post_slug, post["body"], payload.anchor)
     try: row = await asyncio.to_thread(_annotation_storage().create, payload.post_slug, selector, payload.note_text, post["body"])
     except ValueError as exc: raise _annotation_error(exc) from exc
     except HTTPException: raise
@@ -1579,7 +1604,7 @@ async def update_admin_annotation(annotation_id: PositiveInt, request: Request, 
 async def repair_admin_annotation(annotation_id: PositiveInt, request: Request, _access: Access = Depends(require_browser_mutation)):
     payload = await _bounded_json(request, AnnotationRepairRequest)
     post = await asyncio.to_thread(_file_post, payload.post_slug)
-    selector = _selector(payload.selector)
+    selector = _selector(payload.post_slug, post["body"], payload.anchor)
     try: row = await asyncio.to_thread(_annotation_storage().repair, annotation_id, payload.post_slug, selector, post["body"])
     except ValueError as exc: raise _annotation_error(exc) from exc
     except Exception as exc:
@@ -1641,8 +1666,33 @@ app.mount("/images", StaticFiles(directory=POSTS_DIR / "images", check_dir=False
 app.include_router(code_router)
 
 
+# Public media reads run on the shared threadpool (40 workers); a bucket brownout must not take them all.
+# At most MEDIA_READ_CONCURRENCY reads hold a thread; the rest wait without a thread, and only a request
+# that waits longer than MEDIA_READ_WAIT_SECONDS gets a 503 (browsers do not retry a failed <img>).
+MEDIA_READ_CONCURRENCY = 16
+MEDIA_READ_WAIT_SECONDS = 1.5
+MEDIA_RETRY_AFTER = {"Retry-After": "5"}
+# asyncio primitives bind to the loop that first uses them; keep one semaphore per loop.
+_media_read_slots: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore]" = weakref.WeakKeyDictionary()
+
+
+def _media_slots() -> asyncio.Semaphore:
+    loop = asyncio.get_running_loop()
+    slots = _media_read_slots.get(loop)
+    if slots is None:
+        slots = _media_read_slots[loop] = asyncio.Semaphore(MEDIA_READ_CONCURRENCY)
+    return slots
+
+
+def _read_media(store: MediaStore, assets: TimelineStore, asset_id: uuid.UUID, name: str) -> bytes | None:
+    """Return the bytes, or None when the asset is not public; runs on a worker thread."""
+    if not assets.is_in_use(asset_id):
+        return None
+    return store.get(media_key(asset_id, name))
+
+
 @app.api_route("/media/{asset_id}/{variant}", methods=["GET", "HEAD"])
-def get_media(asset_id: str, variant: str, request: Request):
+async def get_media(asset_id: str, variant: str, request: Request):
     # One 404 for every miss (bad id, bad variant, unattached, deleted), so the route is no existence oracle.
     not_found = HTTPException(404, "not found")
     name = {f"{v}.webp": v for v in VARIANTS}.get(variant)
@@ -1655,17 +1705,23 @@ def get_media(asset_id: str, variant: str, request: Request):
     store, assets = media_store, timeline_store
     if store is None or assets is None:
         raise HTTPException(503, "media unavailable")
+    slots = _media_slots()
     try:
-        if not assets.is_in_use(parsed):
-            raise not_found
-        data = store.get(media_key(parsed, name))
-    except HTTPException:
-        raise
+        await asyncio.wait_for(slots.acquire(), MEDIA_READ_WAIT_SECONDS)
+    except TimeoutError:
+        logger.warning("media.serve.busy")
+        raise HTTPException(503, "media unavailable", headers=MEDIA_RETRY_AFTER) from None
+    try:
+        data = await run_in_threadpool(_read_media, store, assets, parsed, name)
     except MediaNotFound:
         raise not_found from None
     except Exception as exc:
         logger.warning("media.serve.unavailable: %s", type(exc).__name__)
-        raise HTTPException(503, "media unavailable") from exc
+        raise HTTPException(503, "media unavailable", headers=MEDIA_RETRY_AFTER) from exc
+    finally:
+        slots.release()
+    if data is None:
+        raise not_found
     headers = {"Cache-Control": "public, max-age=31536000, immutable", "Content-Length": str(len(data))}
     # shortcut: HEAD still reads the object to know its length; add a store head() if HEAD traffic matters.
     return Response(b"" if request.method == "HEAD" else data, media_type=CONTENT_TYPE, headers=headers)
@@ -1699,7 +1755,7 @@ def frontend(path: str, request: Request):
     match = routes.match(target)
     if match and match[0] == "post":
         try:
-            request.state.resolved_post = _get_post_data(match[1]["slug"])
+            request.state.resolved_post = _get_post_data(match[1]["slug"], page_request=request)
         except HTTPException as exc:
             # The post DB is down and the slug is not a file post: post_page_data shows the error page.
             request.state.resolved_post = exc
@@ -1729,7 +1785,9 @@ def home_page(request: Request) -> tuple[dict, dict, str, int]:
     except HTTPException:
         # The post DB is down: list the file posts only, with a 503 so crawlers know it is temporary.
         posts, status_code = _list_posts_data(catalog=PostCatalog(post_catalog.file_loader)), 503
-    return {"/api/posts": posts}, {"title": "neenerweener"}, home_markup(posts, request.query_params.get("tag")), status_code
+    # Same as the client's URLSearchParams.get("tag"): the first value, used as is; an empty tag means no filter.
+    tag = next(iter(request.query_params.getlist("tag")), None) or None
+    return {"/api/posts": posts}, {"title": "neenerweener"}, home_markup(posts, tag), status_code
 
 
 def timeline_page_data(request: Request) -> tuple[dict, dict, str, int]:
@@ -1742,88 +1800,12 @@ def timeline_page_data(request: Request) -> tuple[dict, dict, str, int]:
     return {"/api/timeline": page, "/api/profile": profile}, {"title": "timeline", "description": "timeline"}, markup, status_code
 
 
-def canvas_relative_time(value: str | None, now: datetime) -> str:
-    if not value:
-        return "now"
-    moment = utc_datetime(value)
-    seconds = max(0, (now - moment).total_seconds())
-    if seconds < 5:
-        return "now"
-    if seconds < 60:
-        return f"{int(seconds)}s"
-    if seconds < 3600:
-        return f"{int(seconds // 60)}m"
-    if seconds < 86400:
-        return f"{int(seconds // 3600)}h"
-    local = moment.astimezone(TORONTO)
-    return f"{local.strftime('%b').lower()} {local.day}"
-
-
-def _canvas_activity_row(event: dict, palette: list[str], now: datetime) -> str:
-    clear = event.get("event_kind") == "clear"
-    handle = escape(str(event.get("handle") or "unknown"), quote=True)
-    fingerprint = escape(str(event.get("fingerprint_suffix") or ""))
-    bounds = event.get("clear_bounds", {})
-    where = f"{bounds.get('width', 0)}×{bounds.get('height', 0)}" if clear else f"{event.get('x', 0)},{event.get('y', 0)}"
-    color = "" if clear else escape(palette[event.get("color", 0)], quote=True)
-    rect = f'<rect width="12" height="12" fill="{color}"></rect>' if color else ""
-    swatch = f'<svg class="activity-swatch" width="12" height="12" aria-hidden="true">{rect}</svg>'
-    created = event.get("created_at")
-    title = utc_datetime(created).astimezone(TORONTO).strftime("%B %-d, %Y at %-I:%M %p %Z") if created else ""
-    return (
-        f'<li tabindex="0">{swatch}<span class="activity-who"><b title="{handle}">'
-        f'{"region cleared" if clear else handle}</b>{f"<code>{fingerprint}</code>" if not clear else ""}</span>'
-        f'<code class="activity-where">{where}</code><time{f" datetime=\"{escape(str(created), quote=True)}\"" if created else ""}'
-        f'{f" title=\"{title}\"" if title else ""}>{canvas_relative_time(created, now)}</time></li>'
-    )
-
-
-def _canvas_activity_markup(events: list[dict], palette: list[str], now: datetime) -> str:
-    if not events:
-        return '<li class="muted">no activity yet</li>'
-    return "".join(_canvas_activity_row(event, palette, now) for event in reversed(events[-20:]))
-
-
-def canvas_markup(events: list[dict], snapshot: dict, empty: bool, now: datetime) -> str:
-    activity = _canvas_activity_markup(events, snapshot["palette"], now)
-    disabled = ' aria-disabled="true"' if empty else ""
-    png_href = "" if empty else ' href="/api/canvas.png"'
-    instrument = (
-        '<h1 class="sr-only">canvas</h1><div class="canvas-pill"><a class="canvas-home" href="/">neenerweener</a><span class="canvas-divider"></span>'
-        f'<span class="canvas-live"><i></i> live · rev {snapshot["revision"]:,}</span><span class="canvas-divider"></span>'
-        f'<button class="canvas-pill-action" type="button"{disabled}><span class="play-icon"></span>replay</button>'
-        f'<a class="canvas-pill-action"{png_href} download="neenerweener-canvas.png" aria-label="download png"{disabled}><span class="download-icon"></span>png</a>'
-        '<span class="canvas-divider"></span><button class="canvas-pill-action" type="button" aria-expanded="false" aria-controls="canvas-activity" aria-label="show activity"><span class="activity-icon"></span> <span class="activity-label">activity</span></button></div>'
-        f'<div class="canvas-stage"><div class="canvas-frame"><img width="512" height="512" alt="" aria-hidden="true" decoding="async" src="/api/canvas.png"><canvas width="512" height="512" role="img" aria-label="current canvas"></canvas><span class="canvas-marker" hidden=""></span></div>{"<span class=\"canvas-empty-label\">no pixels yet</span>" if empty else ""}<p class="canvas-status"><i></i>live · rev {snapshot["revision"]:,}</p><span class="sr-only" role="status"></span></div>'
-    )
-    panel = '<aside id="canvas-activity" class="canvas-panel" aria-labelledby="canvas-activity-title" hidden=""><header><h2 id="canvas-activity-title">recent activity</h2><button type="button" aria-label="close activity">×</button></header><ol class="canvas-activity">' + activity + '</ol></aside>'
-    fallback = '<details class="canvas-nojs-activity"><summary>recent activity</summary><ol class="canvas-activity">' + activity + '</ol></details>'
-    return f'<main class="canvas-instrument" data-activity="closed">{instrument}</main>{panel}{fallback}'
-
-
-def canvas_page_data(request: Request) -> tuple[dict, dict, str, int]:
-    try:
-        revision, pixels = awaitable_canvas_snapshot()
-        events = [_canvas_event_json(event) for event in _canvas_store().events(max(0, revision - 20), 20)["events"]]
-    except HTTPException:
-        revision, pixels, events = 0, bytes([255] * (64 * 64)), []
-    snapshot = snapshot_payload(revision, pixels)
-    now = utc_now()
-    return {"/api/canvas": snapshot, "/api/canvas/events": {"reset": False, "revision": revision, "events": events}, "canvas_now": now.isoformat()}, {"title": "canvas", "description": "canvas"}, canvas_markup(events, snapshot, all(pixel == 255 for pixel in pixels), now), 200
-
-def _canvas_event_json(event: dict) -> dict:
-    return {key: value.isoformat() if isinstance(value, datetime) else str(value) if key == "agent_id" and value is not None else value for key, value in event.items()}
-
-
-def awaitable_canvas_snapshot() -> tuple[int, bytes]:
-    return _canvas_store().snapshot()
-
-
 def timeline_before(request: Request) -> int | None:
     values = request.query_params.getlist("before")
     if not values:
         return None
-    if len(values) != 1 or not values[0].isdigit() or int(values[0]) <= 0:
+    # ASCII digits only: str.isdigit() also accepts "²" and "١", which int() rejects or reads as other numbers.
+    if len(values) != 1 or not re.fullmatch(r"[1-9][0-9]{0,18}", values[0]) or int(values[0]) > MAX_BIGINT:
         raise HTTPException(400, "invalid timeline cursor")
     return int(values[0])
 
@@ -1850,7 +1832,8 @@ def post_page_data(request: Request, slug: str) -> tuple[dict, dict, str, int]:
         return not_found_page("post not found", back=True)
     if isinstance(post, HTTPException):
         return not_found_page(post.detail, back=True, status_code=post.status_code)
-    return {f"/api/posts/{slug}": post}, {"title": post["title"], "description": post["excerpt"] or summary(post["html"]), "published": post["date"]}, post_markup(post), 200
+    description = post["excerpt"] or summary(getattr(request.state, "post_description_html", post["html"]))
+    return {f"/api/posts/{slug}": post}, {"title": post["title"], "description": description, "published": post["date"]}, post_markup(post), 200
 
 
 def code_page_data(request: Request, project: str, path: str = "") -> tuple[dict, dict, str, int]:
@@ -1870,43 +1853,7 @@ def code_page_data(request: Request, project: str, path: str = "") -> tuple[dict
     return {f"/api/code/{project}": payload}, head, "", 200
 
 
-def forum_page_data(request: Request) -> tuple[dict, dict, str, int]:
-    if forum_store is None:
-        data = None
-        status_code = 503
-    else:
-        try:
-            rows = forum_store.list_threads(None, 21)
-            data = {"threads": [_forum_payload(row) for row in rows[:20]], "threads_next_before": rows[19]["id"] if len(rows) > 20 else None, "now": utc_now().isoformat()}
-            status_code = 200
-        except Exception:
-            logger.warning("forum unavailable during page render")
-            data = None
-            status_code = 503
-    return {"/api/forum": data}, {"title": "agent forum", "description": "agent forum"}, forum_markup(data), status_code
-
-
-def forum_thread_page_data(request: Request, thread_id: str) -> tuple[dict, dict, str, int]:
-    key = f"/api/forum/threads/{thread_id}"
-    if forum_store is None:
-        return {key: None, "forum_status": "unavailable"}, {"title": "agent forum", "description": "agent forum"}, forum_thread_markup(None, "unavailable"), 503
-    try:
-        after_value = request.query_params.get("after")
-        if after_value is not None and (not after_value.isdigit() or int(after_value) <= 0):
-            raise HTTPException(400, "invalid forum cursor")
-        row = forum_store.get_thread(int(thread_id), after=int(after_value) if after_value is not None else None)
-    except HTTPException:
-        raise
-    except Exception:
-        logger.warning("forum thread unavailable during page render")
-        return {key: None, "forum_status": "unavailable"}, {"title": "agent forum", "description": "agent forum"}, forum_thread_markup(None, "unavailable"), 503
-    if row is None:
-        return {key: None, "forum_status": "not-found"}, {"title": "thread not found", "description": "agent forum"}, forum_thread_markup(None), 404
-    payload = _forum_thread_payload(row) | {"now": utc_now().isoformat()}
-    return {key: payload, "forum_status": "ready"}, {"title": "agent forum", "description": "agent forum"}, forum_thread_markup(payload), 200
-
-
-RENDERERS = {"home": home_page, "timeline": timeline_page_data, "forum": forum_page_data, "forum-thread": forum_thread_page_data, "canvas": canvas_page_data, "admin": admin_page, "post": post_page_data, "code": code_page_data}
+RENDERERS = {"home": home_page, "timeline": timeline_page_data, "admin": admin_page, "post": post_page_data, "code": code_page_data}
 
 
 def timeline_page(before: int | None, profile: dict) -> tuple[dict | None, str, int]:
