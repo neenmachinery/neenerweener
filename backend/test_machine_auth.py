@@ -3,6 +3,7 @@ import base64
 import concurrent.futures
 import json
 import subprocess
+import threading
 import uuid
 from datetime import datetime, timedelta, timezone
 
@@ -31,6 +32,7 @@ from machine_auth import (
     machine_auth_challenges,
     machine_auth_events,
     machine_auth_tokens,
+    Throttled,
     safe_config_summary,
 )
 from timeline import TimelineStore, timeline_entries
@@ -777,6 +779,134 @@ def test_successful_exchange_clears_ip_and_fingerprint_failures(machine_app):
             )
         ).all()
     assert failures == []
+
+
+def _exchange_failure_count(store, fingerprint_key):
+    with store.engine.connect() as connection:
+        return connection.scalar(
+            select(func.count())
+            .select_from(machine_auth_events)
+            .where(
+                machine_auth_events.c.event == "exchange_failure",
+                machine_auth_events.c.fingerprint_key == fingerprint_key,
+            )
+        )
+
+
+def test_concurrent_exchanges_cannot_exceed_the_fingerprint_verify_limit(
+    machine_app, monkeypatch
+):
+    _private, _public, store, secret = machine_app
+    config = MachineAuthConfig.from_env()
+    fingerprint = next(iter(config.keys))
+    fingerprint_key = rate_limit_key(secret, "fingerprint", fingerprint)
+    challenge = store.issue_challenge(fingerprint, "198.51.100.1", config)
+    condition = threading.Condition()
+    release = threading.Event()
+    verifies = []
+
+    def blocking_verify(*_args, **_kwargs):
+        # The attempt must already count as a failure while it is being verified.
+        seen = _exchange_failure_count(store, fingerprint_key)
+        with condition:
+            verifies.append(seen)
+            condition.notify_all()
+        release.wait(10)
+        return False
+
+    monkeypatch.setattr(machine_auth, "_verify_signature", blocking_verify)
+    attempts = 10
+    results = [None] * attempts
+    finished = []
+
+    def exchange(index):
+        # A distinct IP per attempt, so only the per-fingerprint limit applies.
+        try:
+            store.exchange(
+                challenge.challenge_id,
+                WRONG_SIGNATURE,
+                f"203.0.113.{index + 1}",
+                config,
+            )
+            results[index] = "token"
+        except InvalidProof:
+            results[index] = "invalid"
+        except Throttled:
+            results[index] = "throttled"
+        with condition:
+            finished.append(index)
+            condition.notify_all()
+
+    threads = [
+        threading.Thread(target=exchange, args=(index,)) for index in range(attempts)
+    ]
+    for thread in threads:
+        thread.start()
+    try:
+        with condition:
+            # Every attempt is either blocked in verification or already done.
+            # Before the fix, all of them reached verification here.
+            assert condition.wait_for(
+                lambda: len(verifies) + len(finished) == attempts, timeout=20
+            )
+            in_flight = len(verifies)
+    finally:
+        release.set()
+        for thread in threads:
+            thread.join(20)
+    assert in_flight == 5
+    assert len(verifies) == 5
+    assert all(seen >= 1 for seen in verifies)
+    assert sorted(results) == ["invalid"] * 5 + ["throttled"] * 5
+    assert _exchange_failure_count(store, fingerprint_key) == 5
+
+
+def test_successful_exchange_removes_its_pending_failure(machine_app, monkeypatch):
+    private, _public, store, secret = machine_app
+    config = MachineAuthConfig.from_env()
+    fingerprint = next(iter(config.keys))
+    fingerprint_key = rate_limit_key(secret, "fingerprint", fingerprint)
+    challenge = store.issue_challenge(fingerprint, "198.51.100.1", config)
+    signature = sign(private, challenge.message)
+    real_verify = machine_auth._verify_signature
+    seen = []
+
+    def checking_verify(*args, **kwargs):
+        seen.append(_exchange_failure_count(store, fingerprint_key))
+        return real_verify(*args, **kwargs)
+
+    monkeypatch.setattr(machine_auth, "_verify_signature", checking_verify)
+    token = store.exchange(challenge.challenge_id, signature, "198.51.100.1", config)
+    assert token.access_token
+    assert seen == [1]
+    with store.engine.connect() as connection:
+        failures = connection.execute(
+            select(machine_auth_events).where(
+                machine_auth_events.c.event == "exchange_failure"
+            )
+        ).all()
+    assert failures == []
+
+
+def test_unknown_challenge_still_counts_as_a_failure(machine_app):
+    _private, _public, store, secret = machine_app
+    config = MachineAuthConfig.from_env()
+    ip_key = rate_limit_key(secret, "ip", "198.51.100.1")
+    for _ in range(5):
+        with pytest.raises(InvalidProof):
+            store.exchange(uuid.uuid4(), WRONG_SIGNATURE, "198.51.100.1", config)
+    with pytest.raises(Throttled):
+        store.exchange(uuid.uuid4(), WRONG_SIGNATURE, "198.51.100.1", config)
+    with store.engine.connect() as connection:
+        count = connection.scalar(
+            select(func.count())
+            .select_from(machine_auth_events)
+            .where(
+                machine_auth_events.c.event == "exchange_failure",
+                machine_auth_events.c.ip_key == ip_key,
+            )
+        )
+    assert count == 5
 
 
 def test_client_identity_real_ip_hmac_and_no_raw_ip(machine_app):
