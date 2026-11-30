@@ -163,6 +163,16 @@ def test_first_resize_writes_raw_html_and_later_ones_change_only_the_width():
     assert edit(post_images.resize, hand, A, 50) == f"x\n\n<img alt='k' src='/media/{A}/lg.webp' width=\"50\" />\n"
 
 
+def test_resize_keeps_entities_and_escapes_in_alt():
+    body = f'![Tom &amp; Jerry \\* 5 &lt; 6](/media/{A}/lg.webp)\n'
+    rendered = 'alt="Tom &amp; Jerry * 5 &lt; 6"'
+    assert images(body)[A].alt == "Tom & Jerry * 5 < 6"
+    assert rendered in app.render_post(body)
+    resized = edit(post_images.resize, body, A, 300)
+    assert resized == f'<img src="/media/{A}/lg.webp" {rendered} width="300">\n'
+    assert rendered in app.render_post(resized)
+
+
 def test_resized_captioned_image_stays_a_figure_and_still_moves_whole():
     body = f'![a](/media/{A}/lg.webp "cap")\n\nend\n'
     resized = edit(post_images.resize, body, A, 200)

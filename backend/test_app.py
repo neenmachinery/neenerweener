@@ -917,6 +917,21 @@ def test_image_caption():
     assert '<p><img src="/images/q.png" alt="no title" /></p>' in html
 
 
+@pytest.mark.parametrize(("source", "alt"), [("Tom &amp; Jerry", "Tom &amp; Jerry"), (r"a \* b", "a * b"), ("5 &lt; 6", "5 &lt; 6"), (r"x \[y\] &copy;", "x [y] ©")])
+def test_image_alt_keeps_entities_and_escapes(source, alt):
+    assert app.render_post(f"![{source}](/images/p.png)") == f'<p><img src="/images/p.png" alt="{alt}" /></p>\n'
+    assert app.render_post(f'![{source}](/images/p.png "cap")') == f'<figure><img src="/images/p.png" alt="{alt}" title="cap" /><figcaption>cap</figcaption></figure>\n'
+
+
+def test_image_alt_entities_outside_images_unchanged():
+    assert app.render_post("Tom &amp; Jerry \\* [a &lt; b](/x)") == '<p>Tom &amp; Jerry * <a href="/x">a &lt; b</a></p>\n'
+
+
+def test_data_title_is_not_a_caption():
+    assert app.render_post('<p><img src="/x" data-title="dt"></p>') == '<p><img src="/x" data-title="dt"></p>'
+    assert "<figcaption>t</figcaption>" in app.render_post('<p><img src="/x" data-title="dt" title="t"></p>')
+
+
 def h1s(page: str) -> list[str]:
     import re
     return re.findall(r"<h1[^>]*>(.*?)</h1>", page.split('<div id="root">')[1], re.S)
