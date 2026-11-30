@@ -17,10 +17,12 @@ SITEMAP = "http://www.sitemaps.org/schemas/sitemap/0.9"
 CACHE_CONTROL = "public, max-age=300"
 # Characters XML 1.0 does not allow; one in any post would make the whole feed unparseable.
 XML_ILLEGAL = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff\ufffe\uffff]")
-# In raw HTML: a comment (left as is) or the name of a start tag.
-RAW_COMMENT_OR_TAG = re.compile(r"<!--.*?-->|<(?P<tag>[A-Za-z][^\s/>]*)", re.DOTALL)
-# Script and style bodies are not HTML and are left as is.
-RAW_TEXT_END = {name: re.compile(rf"</{name}\s*>", re.IGNORECASE) for name in ("script", "style")}
+# In raw HTML: a comment (left as is; an unterminated one runs to the end, as in HTML) or the name of a start tag.
+RAW_COMMENT_OR_TAG = re.compile(r"<!--.*?(?:-->|\Z)|<(?P<tag>[A-Za-z][^\s/>]*)", re.DOTALL)
+# Script, style, textarea and title bodies are not parsed as tags and are left as is.
+RAW_TEXT_END = {
+    name: re.compile(rf"</{name}\s*>", re.IGNORECASE) for name in ("script", "style", "textarea", "title")
+}
 # One attribute of a start tag, in order, with an optional quoted or unquoted value.
 RAW_ATTR = re.compile(
     r"""(?P<lead>\s+(?P<name>[^\s"'>/=]+)\s*=\s*)(?P<value>"[^"]*"|'[^']*'|[^\s"'=<>`]+)|\s+[^\s"'>/=]+|\s+|/""",
@@ -57,7 +59,11 @@ def xml_response(request: Request, root: Element, media_type: str) -> Response:
 
 
 def absolute_path(value: str) -> str:
-    return origin() + value if value.startswith("/") and not value.startswith("//") else value
+    # Browsers strip leading whitespace from URLs and read "//" and "/\\" as protocol-relative.
+    path = value.lstrip()
+    if path.startswith("/") and not path.startswith(("//", "/\\")):
+        return origin() + path
+    return value
 
 
 def absolute_srcset(value: str) -> str:

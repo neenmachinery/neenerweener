@@ -1,3 +1,4 @@
+import time
 import xml.etree.ElementTree as ET
 from xml.dom import minidom
 from urllib.parse import urlsplit
@@ -6,6 +7,7 @@ from fastapi.testclient import TestClient
 
 import app
 import code_browser
+import discovery
 
 
 ATOM = "http://www.w3.org/2005/Atom"
@@ -239,6 +241,28 @@ def test_feed_raw_html_rewrites_only_real_url_attributes(tmp_path, monkeypatch):
         f'<script src="{o}/s.js">var a = \'<a href="/js">\';</script>\n'
         '<style>a[href="/css"] {}</style>\n'
     )
+
+
+def test_raw_html_unterminated_comment_is_linear_and_untouched(monkeypatch):
+    monkeypatch.setenv("CANONICAL_ORIGIN", "https://www.neenerweener.ca")
+    html = "<!--" * 25_000
+    started = time.perf_counter()
+    assert discovery.absolute_raw_urls(html) == html
+    assert time.perf_counter() - started < 1
+    assert discovery.absolute_raw_urls('<a href="/a"> <!-- <a href="/h">') == (
+        '<a href="https://www.neenerweener.ca/a"> <!-- <a href="/h">'
+    )
+
+
+def test_raw_html_url_edge_cases(monkeypatch):
+    monkeypatch.setenv("CANONICAL_ORIGIN", "https://www.neenerweener.ca")
+    o = "https://www.neenerweener.ca"
+    assert discovery.absolute_raw_urls('<a href=" /x">') == f'<a href="{o}/x">'
+    assert discovery.absolute_raw_urls('<a href="/\\evil.example">') == '<a href="/\\evil.example">'
+    assert discovery.absolute_raw_urls('<textarea><a href="/t"></textarea><a href="/u">') == (
+        f'<textarea><a href="/t"></textarea><a href="{o}/u">'
+    )
+    assert discovery.absolute_raw_urls('<title><a href="/t"></title>') == '<title><a href="/t"></title>'
 
 
 def test_feed_strips_xml_illegal_characters(tmp_path, monkeypatch):
