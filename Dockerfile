@@ -10,7 +10,7 @@ FROM python:3.13.18-slim
 RUN apt-get update \
     && apt-get install -y --no-install-recommends openssh-client tzdata \
     && rm -rf /var/lib/apt/lists/*
-COPY --from=ghcr.io/astral-sh/uv:0.12.24 /uv /uvx /usr/local/bin/
+COPY --from=ghcr.io/astral-sh/uv:0.12.17 /uv /uvx /usr/local/bin/
 # No uv cache in the image; write .pyc files now, since the runtime user cannot write under /app.
 ENV UV_NO_CACHE=1 UV_COMPILE_BYTECODE=1 UV_LINK_MODE=copy
 WORKDIR /app/backend
