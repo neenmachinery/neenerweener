@@ -214,6 +214,8 @@ function TimelinePage() {
     .filter((e) => !seen.has(e.id) && !!seen.add(e.id) && !deleted.has(e.id))
     .map((e) => updated[e.id] ?? e);
   const loadMore = (event: MouseEvent<HTMLAnchorElement>) => {
+    // A modified or non-primary click opens the older page in a new tab or window, as the link says.
+    if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
     event.preventDefault();
     if (inFlight.current || cursor === null) return;
     inFlight.current = true;
