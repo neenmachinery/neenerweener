@@ -39,9 +39,11 @@ export function useAttachments(onExpired: () => void, initial: Media[] = []) {
     const { signal } = life.current;
     const r = await uploadMedia(file, signal);
     if (signal.aborted) return;
+    // A 401 keeps the row and its alt text: the form locks, and an id-less row is never sent.
+    if (!r.ok && r.status === 401) return onExpired();
     if (!r.ok) {
       drop(key);
-      return r.status === 401 ? onExpired() : setError(r.message);
+      return setError(r.message);
     }
     // A row removed while uploading stays removed; the server sweeps the unattached image.
     setItems((prev) => prev.map((item) => (item.key === key ? { ...item, id: r.data.id } : item)));
@@ -104,14 +106,16 @@ export function Attachments({ state, busy, id }: { state: ReturnType<typeof useA
           type="file"
           accept="image/*"
           multiple
-          disabled={busy}
+          // aria-disabled, not disabled: disabling the focused input would drop focus to <body>.
+          aria-disabled={busy}
           aria-describedby={`${id}-files-error`}
+          onClick={busy ? (e) => e.preventDefault() : undefined}
           onChange={(e) => {
-            state.add([...(e.target.files ?? [])]);
+            if (!busy) state.add([...(e.target.files ?? [])]);
             e.target.value = ""; // so picking the same file again fires change
           }}
         />
-        <label htmlFor={`${id}-files`} className="button" aria-disabled={busy}>
+        <label htmlFor={`${id}-files`} className="button" aria-disabled={busy} onClick={busy ? (e) => e.preventDefault() : undefined}>
           <span>attach images</span>
         </label>
         {/* Always mounted, so screen readers announce the change. */}

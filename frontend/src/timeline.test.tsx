@@ -213,6 +213,7 @@ function expectExpired() {
   const link = notice()?.querySelector("a");
   expect(link?.getAttribute("href")).toBe("/admin");
   expect(link?.getAttribute("target")).toBe("_blank");
+  expect(link?.getAttribute("rel")).toBe("noopener");
   expect(document.cookie).not.toContain("admin_hint");
   expect(document.activeElement).not.toBe(document.body);
 }
@@ -535,7 +536,7 @@ test("a create failure shows the server's detail and keeps the text, the images 
   expect(ids()).toEqual(["entry-4"]);
 });
 
-test("an upload failure shows the server's detail; a 401 on upload keeps the text read-only and says the session expired", { timeout: 5000 }, async () => {
+test("an upload failure shows the server's detail; a 401 on upload keeps the text, the row and its alt read-only and says the session expired", { timeout: 5000 }, async () => {
   previews();
   let status = 413;
   await openAdmin(true, withMedia(undefined, () => reply(status, { detail: "image too large" })));
@@ -548,14 +549,25 @@ test("an upload failure shows the server's detail; a 401 on upload keeps the tex
   status = 401;
   type("draft");
   pick([png("a")]);
+  // Alt typed while the upload is still in flight.
+  alt(0, "typed alt");
   await settle();
   expect(textarea()!.value).toBe("draft");
   expect(textarea()!.readOnly).toBe(true);
+  expect(rows()).toHaveLength(1);
+  const altInput = document.querySelector<HTMLInputElement>("form .attachment input")!;
+  expect(altInput.value).toBe("typed alt");
+  expect(altInput.readOnly).toBe(true);
   expectExpired();
   // Focus was never in the form here, so it goes to the notice.
   expect(document.activeElement).toBe(notice());
-  expect(document.querySelector<HTMLInputElement>("#compose-files")!.disabled).toBe(true);
+  const field = document.querySelector<HTMLInputElement>("#compose-files")!;
+  expect(field.getAttribute("aria-disabled")).toBe("true");
   expect(tweet()!.getAttribute("aria-disabled")).toBe("true");
+  // A pick after expiry uploads nothing.
+  pick([png("late")]);
+  await settle();
+  expect(rows()).toHaveLength(1);
 });
 
 // Edit and delete on each entry: the shared admin entry editor, after the same hint and session gate.
@@ -762,6 +774,8 @@ test("a 401 on save keeps the open edit's text and alt read-only; nothing can be
   expect(altInput.value).toBe("kept");
   expect(altInput.readOnly).toBe(true);
   expect(control("save entry 4")!.getAttribute("aria-disabled")).toBe("true");
+  // The form says it too, since the composer's notice may be far above.
+  expect(document.querySelector("#edit-4-error")?.textContent).toBe("session expired, log in again");
   expect(control("edit entry 3")).toBeNull();
   expect(control("delete entry 3")).toBeNull();
   expect(textarea()!.value).toBe("composer draft");
@@ -774,6 +788,31 @@ test("a 401 on save keeps the open edit's text and alt read-only; nothing can be
   await settle();
   expect(calls.filter(([, init]) => init?.method === "PATCH")).toHaveLength(1);
   expect(editBox(4)?.value).toBe("edited draft");
+  // cancel still closes it; the edit button is gone, so focus goes to the notice.
+  press("cancel edit entry 4");
+  expect(editBox(4)).toBeNull();
+  expect(control("edit entry 4")).toBeNull();
+  expect(document.activeElement).toBe(notice());
+});
+
+test("a 401 on delete removes the confirm group and moves focus to the notice", { timeout: 5000 }, async () => {
+  const calls = await openAdmin(
+    true,
+    admin((_, init) => (init?.method === "DELETE" ? reply(401, { detail: "authentication required" }) : undefined)),
+    page([4, 3], null),
+  );
+  await showsControls();
+  await showsComposer();
+  press("delete entry 4");
+  act(() => control("confirm delete entry 4")!.focus());
+  press("confirm delete entry 4");
+  await settle();
+  expect(calls.filter(([, init]) => init?.method === "DELETE")).toHaveLength(1);
+  expect(document.querySelector('[role="group"]')).toBeNull();
+  expect(document.querySelector(".timeline button")).toBeNull();
+  expect(ids()).toEqual(["entry-4", "entry-3"]);
+  expectExpired();
+  expect(document.activeElement).toBe(notice());
 });
 
 test("load more after a delete and an edit shows no deleted entry, no duplicate and no old version", { timeout: 5000 }, async () => {

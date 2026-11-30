@@ -176,7 +176,7 @@ export function EntryRow({
   const deleteButton = useRef<HTMLButtonElement>(null);
   const cancelDelete = useRef<HTMLButtonElement>(null);
   // Which button gets focus once the view buttons are back; they do not exist while editing.
-  const refocus = useRef<RefObject<HTMLButtonElement | null>>(null);
+  const refocus = useRef<RefObject<HTMLElement | null>>(null);
   useEffect(() => {
     if (mode === "confirm") cancelDelete.current?.focus();
     if (mode === "view") refocus.current?.current?.focus();
@@ -226,7 +226,8 @@ export function EntryRow({
 
   const cancel = (button: RefObject<HTMLButtonElement | null>) => () => {
     setError("");
-    refocus.current = button;
+    // After a 401 the view buttons are gone: focus the composer's session notice on /timeline instead.
+    refocus.current = expired ? { current: document.getElementById("compose-error") } : button;
     setMode("view");
   };
 
@@ -247,7 +248,8 @@ export function EntryRow({
             expire={expire}
             locked={expired}
             saving={busy}
-            error={error}
+            // Also said in the composer's alert at the top; this form may be far below it.
+            error={expired ? "session expired, log in again" : error}
             onSave={save}
             onCancel={cancel(editButton)}
           />
