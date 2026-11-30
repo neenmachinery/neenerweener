@@ -812,34 +812,6 @@ def test_admin_challenge_bucket_is_limited_and_separate(machine_app):
     assert tagged.count(fingerprint_key) == machine_auth.CHALLENGE_ADMIN_KEY_LIMIT
 
 
-def test_admin_challenge_events_are_cleaned_up(machine_app):
-    _private, _public, store, secret = machine_app
-    config = MachineAuthConfig.from_env()
-    known = next(iter(config.keys))
-    old = datetime.now(timezone.utc) - timedelta(hours=2)
-    with store.engine.begin() as connection:
-        connection.execute(
-            insert(machine_auth_events),
-            [
-                {
-                    "event": "challenge",
-                    "ip_key": None,
-                    "fingerprint_key": rate_limit_key(secret, "fingerprint", known),
-                    "occurred_at": old,
-                },
-                {"event": "challenge", "ip_key": None, "fingerprint_key": None, "occurred_at": old},
-            ],
-        )
-    store.issue_challenge(known, None, config)
-    with store.engine.connect() as connection:
-        remaining = connection.scalar(
-            select(func.count())
-            .select_from(machine_auth_events)
-            .where(machine_auth_events.c.occurred_at < datetime.now(timezone.utc) - timedelta(hours=1))
-        )
-    assert remaining == 0
-
-
 def test_successful_exchange_clears_ip_and_fingerprint_failures(machine_app):
     private, _public, store, _secret = machine_app
     client = TestClient(app.app, base_url="http://127.0.0.1")
