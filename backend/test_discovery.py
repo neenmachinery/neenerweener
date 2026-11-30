@@ -1,4 +1,5 @@
 import xml.etree.ElementTree as ET
+from xml.dom import minidom
 from urllib.parse import urlsplit
 
 from fastapi.testclient import TestClient
@@ -180,30 +181,18 @@ def test_feed_excerpt_entry_unchanged(tmp_path, monkeypatch):
     assert content.text == "[x](/posts/other)"
 
 
-def test_feed_raw_html_is_left_untouched(tmp_path, monkeypatch):
-    posts = tmp_path / "posts"
-    posts.mkdir()
-    (posts / "raw.md").write_text(
-        "---\ntitle: raw\ndate: 2026-03-28\n---\n<a href=\"/raw\">raw</a>"
-    )
-    monkeypatch.setattr(app, "POSTS_DIR", posts)
-    monkeypatch.setattr(app, "DRAFTS_DIR", tmp_path / "drafts")
-
-    response = TestClient(app.app).get("/feed.xml")
-    root = ET.fromstring(response.content)
-    content = root.find(f"{{{ATOM}}}entry/{{{ATOM}}}content")
-    assert content.text == '<p><a href="/raw">raw</a></p>\n'
-
-
-def test_feed_makes_raw_media_img_src_absolute_and_nothing_else(tmp_path, monkeypatch):
-    # The editor writes a resized image as raw <img src="/media/...">; feed readers need an absolute src.
+def test_feed_makes_raw_html_root_relative_urls_absolute(tmp_path, monkeypatch):
     posts = tmp_path / "posts"
     posts.mkdir()
     media = "/media/12345678-1234-1234-1234-123456789abc/lg.webp"
     (posts / "raw.md").write_text(
         "---\ntitle: raw\ndate: 2026-03-28\n---\n"
         f'<img src="{media}" alt="" width="640">\n\n'
-        f'x <IMG alt="" SRC=\'{media}\'> <img src="/images/p.png"> <a href="{media}">raw</a>\n'
+        f'x <IMG alt="a > b" SRC=\'{media}\'> <img src=/images/a.png> <a href="/posts/other">raw</a> '
+        '<a href="//cdn.example/x">cdn</a> <a href="https://example.com/x">abs</a> '
+        '<a href="#sec">frag</a> <a title="/not-a-url" href="rel">rel</a> '
+        '<img srcset="/images/a.png 1x, //cdn.example/b.png 2x, /images/c.png 3x">\n\n'
+        "[md](/posts/md) ![m](/images/m.png)\n"
     )
     monkeypatch.setattr(app, "POSTS_DIR", posts)
     monkeypatch.setattr(app, "DRAFTS_DIR", tmp_path / "drafts")
@@ -211,11 +200,40 @@ def test_feed_makes_raw_media_img_src_absolute_and_nothing_else(tmp_path, monkey
 
     response = TestClient(app.app).get("/feed.xml")
     content = ET.fromstring(response.content).find(f"{{{ATOM}}}entry/{{{ATOM}}}content")
+    o = "https://www.neenerweener.ca"
     assert content.text == (
-        f'<img src="https://www.neenerweener.ca{media}" alt="" width="640">\n'
-        f'<p>x <IMG alt="" SRC=\'https://www.neenerweener.ca{media}\'> <img src="/images/p.png"> '
-        f'<a href="{media}">raw</a></p>\n'
+        f'<img src="{o}{media}" alt="" width="640">\n'
+        f'<p>x <IMG alt="a > b" SRC=\'{o}{media}\'> <img src={o}/images/a.png> <a href="{o}/posts/other">raw</a> '
+        '<a href="//cdn.example/x">cdn</a> <a href="https://example.com/x">abs</a> '
+        '<a href="#sec">frag</a> <a title="/not-a-url" href="rel">rel</a> '
+        f'<img srcset="{o}/images/a.png 1x, //cdn.example/b.png 2x, {o}/images/c.png 3x"></p>\n'
+        f'<p><a href="{o}/posts/md">md</a> <img src="{o}/images/m.png" alt="m" /></p>\n'
     )
+
+
+def test_feed_strips_xml_illegal_characters(tmp_path, monkeypatch):
+    posts = tmp_path / "posts"
+    posts.mkdir()
+    (posts / "controls.md").write_text(
+        "---\ntitle: \"ti\\ftle\\e[31m\"\ndate: 2026-03-28\n---\n"
+        "bo\x0cdy \x1b[31mred\x1b[0m\n\n```\n\x1b[31mcode\x1b[0m\x0c\n```\n"
+    )
+    (posts / "excerpted.md").write_text(
+        "---\ntitle: excerpted\ndate: 2026-03-27\nexcerpt: \"ex\\fce\\e[1mrpt\"\n---\nbody"
+    )
+    monkeypatch.setattr(app, "POSTS_DIR", posts)
+    monkeypatch.setattr(app, "DRAFTS_DIR", tmp_path / "drafts")
+
+    response = TestClient(app.app).get("/feed.xml")
+    assert response.status_code == 200
+    minidom.parseString(response.content)
+    entries = ET.fromstring(response.content).findall(f"{{{ATOM}}}entry")
+    assert entries[0].findtext(f"{{{ATOM}}}title") == "title[31m"
+    body = entries[0].findtext(f"{{{ATOM}}}content")
+    assert "body [31mred[0m" in body
+    assert "[31mcode[0m" in body
+    assert entries[1].findtext(f"{{{ATOM}}}content") == "exce[1mrpt"
+    assert "\x1b" not in response.text and "\x0c" not in response.text
 
 
 def test_sitemap_locs_resolve(tmp_path, monkeypatch):

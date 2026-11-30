@@ -15,8 +15,15 @@ router = APIRouter()
 ATOM = "http://www.w3.org/2005/Atom"
 SITEMAP = "http://www.sitemaps.org/schemas/sitemap/0.9"
 CACHE_CONTROL = "public, max-age=300"
-# The src of a raw <img> that the editor writes for a resized image; other raw HTML stays as Henry wrote it.
-RAW_MEDIA_SRC = re.compile(r"""(<img\b[^>]*?\ssrc=["']?)(?=/media/)""", re.IGNORECASE)
+# Characters XML 1.0 does not allow; one in any post would make the whole feed unparseable.
+XML_ILLEGAL = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff\ufffe\uffff]")
+# A start tag in raw HTML, allowing quoted attribute values that contain ">".
+RAW_TAG = re.compile(r"""<[A-Za-z][^\s/>]*(?:[^>"']|"[^"]*"|'[^']*')*>""")
+# A URL attribute inside a start tag, with a double-quoted, single-quoted or unquoted value.
+RAW_URL_ATTR = re.compile(
+    r"""(\s(?:src|href|poster|srcset)\s*=\s*)(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))""",
+    re.IGNORECASE,
+)
 
 
 def origin() -> str:
@@ -27,7 +34,18 @@ def atom_date(value: str) -> str:
     return f"{value}T00:00:00Z"
 
 
+def strip_xml_illegal(root: Element) -> None:
+    for element in root.iter():
+        if element.text:
+            element.text = XML_ILLEGAL.sub("", element.text)
+        if element.tail:
+            element.tail = XML_ILLEGAL.sub("", element.tail)
+        for name, value in element.attrib.items():
+            element.attrib[name] = XML_ILLEGAL.sub("", value)
+
+
 def xml_response(request: Request, root: Element, media_type: str) -> Response:
+    strip_xml_illegal(root)
     return etag_response(
         request,
         tostring(root, encoding="utf-8", xml_declaration=True),
@@ -36,12 +54,38 @@ def xml_response(request: Request, root: Element, media_type: str) -> Response:
     )
 
 
+def absolute_path(value: str) -> str:
+    return origin() + value if value.startswith("/") and not value.startswith("//") else value
+
+
+def absolute_srcset(value: str) -> str:
+    return ",".join(
+        candidate[: len(candidate) - len(candidate.lstrip())] + absolute_path(candidate.lstrip())
+        for candidate in value.split(",")
+    )
+
+
+def absolute_raw_urls(html: str) -> str:
+    """Make root-relative src, href, poster and srcset values in raw HTML start tags absolute."""
+
+    def attribute(found: re.Match) -> str:
+        name = found.group(1).strip().split("=")[0].strip().lower()
+        fix = absolute_srcset if name == "srcset" else absolute_path
+        if found.group(2) is not None:
+            return f'{found.group(1)}"{fix(found.group(2))}"'
+        if found.group(3) is not None:
+            return f"{found.group(1)}'{fix(found.group(3))}'"
+        return found.group(1) + fix(found.group(4))
+
+    return RAW_TAG.sub(lambda tag: RAW_URL_ATTR.sub(attribute, tag.group(0)), html)
+
+
 def feed_html(body: str, post_url: str) -> str:
     tokens = post_markdown.md.parse(body, {})
     for token in tokens:
         for item in [token, *(token.children or [])]:
             if item.type in ("html_block", "html_inline"):
-                item.content = RAW_MEDIA_SRC.sub(lambda found: found.group(1) + origin(), item.content)
+                item.content = absolute_raw_urls(item.content)
             for attribute in ("href", "src"):
                 value = item.attrGet(attribute)
                 if value is None:
