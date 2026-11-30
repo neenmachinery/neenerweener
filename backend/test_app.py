@@ -1,7 +1,10 @@
 import asyncio
 import json
 import logging
+import os
 import re
+import subprocess
+import sys
 import threading
 import time
 from datetime import datetime, timezone
@@ -79,6 +82,7 @@ def test_admin_spa_is_noindex_and_public_pages_do_not_link_to_it(tmp_path, monke
         assert missing.headers["X-Content-Type-Options"] == "nosniff"
         assert missing.headers["Referrer-Policy"] == "strict-origin-when-cross-origin"
         assert missing.headers["X-Frame-Options"] == "DENY"
+        assert missing.headers["Cross-Origin-Opener-Policy"] == "same-origin"
         assert missing.headers["Content-Security-Policy"].startswith("default-src 'self'; script-src 'self' 'sha256-")
         assert "Content-Security-Policy-Report-Only" not in missing.headers
         assert client.head("/admin").headers["X-Robots-Tag"] == "noindex"
@@ -110,7 +114,7 @@ def test_only_admin_page_has_no_javascript_notice(tmp_path, monkeypatch):
             visible = re.sub(r"<noscript>.*?</noscript>", "", page, flags=re.S)
             assert visible.count("<h1") == page.count("<h1") == 1
             assert '<article class="admin"><div class="admin-head"><h1>admin</h1></div>' in visible
-            assert '<footer><a href="/">neenerweener</a><a href="/timeline">timeline</a><a href="/canvas">canvas</a><a href="/forum">agent forum</a><a href="/feed.xml">rss</a></footer>' in visible
+            assert '<footer><a href="/">neenerweener</a><a href="/timeline">timeline</a><a href="/feed.xml">rss</a></footer>' in visible
         for path in ("/", "/timeline", "/posts/hello"):
             page = client.get(path)
             assert page.status_code in (200, 503)  # 503: /timeline has no database in tests
@@ -147,6 +151,78 @@ def test_lifespan_closes_stores_sequentially_off_event_loop(monkeypatch):
 
     assert [name for name, _ in close_calls] == ["timeline", "auth", "posts"]
     assert all(thread_id != loop_thread for _, thread_id in close_calls)
+
+
+def test_stores_share_one_bounded_engine():
+    # Engines connect lazily, so an unreachable URL is enough to inspect the pool app.py builds.
+    script = """
+import app
+import gc
+from sqlalchemy.engine import Engine
+stores = app._db_stores()
+assert app.shared_engine is not None and len(stores) == 9 and None not in stores
+# A store in app.py built without engine= would bring a second pool (derived engines such as
+# execution_options() copies share the parent's pool).
+pools = {id(o.pool) for o in gc.get_objects() if isinstance(o, Engine)}
+assert pools == {id(app.shared_engine.pool)}, len(pools)
+assert all(store.engine is app.shared_engine for store in stores), [type(s).__name__ for s in stores if s.engine is not app.shared_engine]
+pool = app.shared_engine.pool
+# QueuePool has no public getter for max_overflow; _max_overflow is the value create_engine received.
+assert (pool.size(), pool._max_overflow, pool.timeout()) == (10, 10, 1), (pool.size(), pool._max_overflow, pool.timeout())
+assert pool.size() + pool._max_overflow < 100
+"""
+    env = {**os.environ, "DATABASE_URL": "postgresql://nobody@127.0.0.1:9/unused_test"}
+    result = subprocess.run([sys.executable, "-c", script], cwd=Path(__file__).parent, env=env, capture_output=True, text=True, timeout=60)
+    assert result.returncode == 0, result.stderr
+
+
+def test_lifespan_stops_sweeper_before_closing_private_stores_and_disposing_shared_engine_once(monkeypatch):
+    events = []
+
+    class Engine:
+        def dispose(self):
+            events.append("dispose shared")
+
+    shared = Engine()
+
+    class SharedStore:
+        engine = shared
+
+        def close(self):
+            raise AssertionError("a store on the shared engine must not dispose it")
+
+    class PrivateStore:
+        engine = object()
+
+        def close(self):
+            events.append("close private")
+
+    stores = [SharedStore() for _ in app._db_stores()]
+    stores[2] = PrivateStore()
+    media = object()
+
+    class Sweeper:
+        def __init__(self, assets, store):
+            assert assets is stores[0] and assets.engine is shared and store is media
+
+        def start(self):
+            events.append("start sweeper")
+
+        async def stop(self):
+            events.append("join sweeper")
+
+    monkeypatch.setattr(app, "shared_engine", shared)
+    monkeypatch.setattr(app, "_db_stores", lambda: stores)
+    monkeypatch.setattr(app, "timeline_store", stores[0])
+    monkeypatch.setattr(app, "media_store", media)
+    monkeypatch.setattr(app, "MediaSweeper", Sweeper)
+
+    async def run_lifespan():
+        async with app.lifespan(app.app):
+            pass
+
+    asyncio.run(run_lifespan())
+    assert events == ["start sweeper", "join sweeper", "close private", "dispose shared"]
 
 
 def test_spa_index_symlink_blocked(tmp_path, monkeypatch):
@@ -188,9 +264,10 @@ def test_frontmatter_fields(tmp_path, monkeypatch):
         {"slug": "slash", "date": "2026-03-29", "title": "Slash", "excerpt": None, "tags": [], "draft": False},
         {"slug": "iso", "date": "2026-03-28", "title": "ISO", "excerpt": "short", "tags": [], "draft": False},
     ]
-    assert c.get("/api/posts/iso").json() == {
+    detail = c.get("/api/posts/iso").json()
+    assert detail.pop("html").endswith('>body</p>\n')
+    assert detail == {
         "slug": "iso", "date": "2026-03-28", "title": "ISO", "excerpt": "short", "tags": [], "draft": False,
-        "html": "<p>body</p>\n",
     }
 
 
@@ -386,6 +463,48 @@ def test_code_api(code_dir):
     assert c.get("/api/code/demo/file/missing.py").status_code == 404
 
 
+def code_lines(client, path: str) -> list[str]:
+    html = client.get(f"/api/code/demo/file/{path}").json()["html"]
+    lines = html.split("\n")
+    assert lines.pop() == ""
+    assert all(line.startswith('<span class="line">') and line.endswith("</span>") for line in lines)
+    return [re.sub(r"<[^>]*>", "", line).replace("&#13;", "\r") for line in lines]
+
+
+@pytest.mark.parametrize(
+    ("name", "data", "expected"),
+    [
+        ("lead.py", b"\n\n\nx = 1\n", ["", "", "", "x = 1"]),
+        ("trail.py", b"x = 1\n\n\n", ["x = 1", "", ""]),
+        ("lead.txt", b"\n\nplain\n\n", ["", "", "plain", ""]),
+        ("ff.py", "a = 1\x0c# b\u2028c\x0bd\x85e\ny = 2\n".encode(), ["a = 1\x0c# b\u2028c\x0bd\x85e", "y = 2"]),
+        ("crlf.py", b"s = '''a\r\nb'''\r\n\r\nz = 1\r\n", ["s = '''a", "b'''", "", "z = 1"]),
+        ("cr.txt", b"a\rb\nc\n", ["a\rb", "c"]),
+        ("open.py", b"\nx = 1", ["", "x = 1"]),
+        ("empty.py", b"", [""]),
+        ("bom.py", "\ufeffx = 1\n".encode(), ["\ufeffx = 1"]),
+        ("suite.robot", "*** Test Cases ***\nA\x0cB\u2028C\rD\n    Log    x\n".encode(), ["*** Test Cases ***", "A\x0cB\u2028C\rD", "    Log    x"]),
+    ],
+)
+def test_code_lines_match_the_raw_file(code_dir, name, data, expected):
+    (code_dir / "demo" / name).write_bytes(data)
+    c = TestClient(app.app)
+    assert code_lines(c, name) == expected
+    raw = c.get(f"/code-raw/demo/{name}").content.decode()
+    assert raw.replace("\r\n", "\n").removesuffix("\n").split("\n") == expected
+
+
+def test_code_lines_close_spans_in_multiline_tokens(code_dir):
+    (code_dir / "demo" / "multi.py").write_text("s = '''a\x0cb\nc\u2028d\n'''  # x\x0cy\n", newline="")
+    html = TestClient(app.app).get("/api/code/demo/file/multi.py").json()["html"]
+    lines = html.split("\n")[:-1]
+    assert len(lines) == 3
+    for line in lines:  # the highlighting spans open and close inside each line
+        assert line.count("<span") == line.count("</span>")
+    assert '<span class="line"><span class="s1">c\u2028d</span></span>' == lines[1]
+    assert '<span class="c1"># x\x0cy</span>' in lines[2]
+
+
 def test_code_raw_head(code_dir):
     c = TestClient(app.app)
     for path in ("src/plot.png", "main.py"):
@@ -484,7 +603,7 @@ def test_file_posts_parsed_and_rendered_once_until_the_file_changes(tmp_path, mo
     post.write_text("---\ntitle: First\ndate: 2026-01-01\n---\nmemo body one")
     monkeypatch.setattr(app, "POSTS_DIR", posts)
     parses = _counting(monkeypatch, file_posts, "split_frontmatter")
-    renders = _counting(monkeypatch, app.md, "render")
+    renders = _counting(monkeypatch, app.md.renderer, "render")
     c = TestClient(app.app)
     for _ in range(3):
         assert c.get("/api/posts/memo").json()["title"] == "First"
@@ -648,7 +767,7 @@ def test_server_rendered_pages(tmp_path, monkeypatch):
     assert page.count("<title>") == 1
     assert '<meta property="og:description" content="First para here." />' in page
     assert '<div id="root"><main><article><div class="has-back post-head">' in page
-    assert '<footer><a href="/">neenerweener</a><a href="/timeline">timeline</a><a href="/canvas">canvas</a><a href="/forum">agent forum</a><a href="/feed.xml">rss</a></footer>' in page
+    assert '<footer><a href="/">neenerweener</a><a href="/timeline">timeline</a><a href="/feed.xml">rss</a></footer>' in page
     assert '<a href="/?tag=a">#a</a>' in page
     preload = page.split('<script id="preload" type="application/json">')[1].split("</script>")[0]
     assert "<" not in preload  # post text cannot close the script tag
@@ -668,7 +787,7 @@ def test_server_rendered_pages(tmp_path, monkeypatch):
     assert '>jan 1<' in timeline
     # this store has no profile, so the page shows the migration's defaults instead of failing
     assert '<div class="avatar" aria-hidden="true">N</div><div class="entry-main"><header><span class="name">neenerweener</span><span class="when">' in timeline
-    assert '<footer><a href="/">neenerweener</a><a href="/timeline" aria-current="page">timeline</a><a href="/canvas">canvas</a><a href="/forum">agent forum</a><a href="/feed.xml">rss</a></footer>' in timeline
+    assert '<footer><a href="/">neenerweener</a><a href="/timeline" aria-current="page">timeline</a><a href="/feed.xml">rss</a></footer>' in timeline
     assert "first &amp; &lt;safe&gt;" in timeline
     assert '"/api/timeline"' in timeline
     assert "<" not in timeline.split('<script id="preload" type="application/json">')[1].split("</script>")[0]
@@ -720,6 +839,13 @@ def test_timeline_html_is_the_same_for_visitors_and_admins(tmp_path, monkeypatch
         ("?before=", None, None, 400),
         ("?before=0", None, None, 400),
         ("?before=-1", None, None, 400),
+        ("?before=%C2%B2", None, None, 400),
+        ("?before=%D9%A1", None, None, 400),
+        ("?before=01", None, None, 400),
+        ("?before=+1", None, None, 400),
+        ("?before=99999999999999999999", None, None, 400),
+        ("?before=9223372036854775808", None, None, 400),
+        ("?before=9223372036854775807", 9223372036854775807, None, 200),
         ("?before=22", 22, None, 200),
         ("?before=33", 33, 11, 200),
     ],

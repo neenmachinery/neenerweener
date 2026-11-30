@@ -120,6 +120,12 @@ IMAGE_IN_USE = "image is used elsewhere"
 
 CONNECT_TIMEOUT_SECONDS = 2
 POOL_TIMEOUT_SECONDS = 1
+# app.py shares one store_engine across every request-serving store, so these bound the whole process at
+# 20 connections: well under Postgres's default max_connections of 100, even with an old and a new
+# container overlapping during a deploy. A request that finds the pool full for POOL_TIMEOUT_SECONDS
+# gets an error instead of queueing; code holding a connection must not check out a second one.
+POOL_SIZE = 10
+MAX_OVERFLOW = 10
 STATEMENT_TIMEOUT_MS = 2000
 
 
@@ -145,6 +151,8 @@ def store_engine(database_url: str) -> Engine:
     return database_engine(
         database_url,
         pool_pre_ping=True,
+        pool_size=POOL_SIZE,
+        max_overflow=MAX_OVERFLOW,
         pool_timeout=POOL_TIMEOUT_SECONDS,
         connect_args={
             "connect_timeout": CONNECT_TIMEOUT_SECONDS,
@@ -232,7 +240,10 @@ class TimelineStore:
             return _with_media(connection, row) if row else None
 
     def create(self, body_markdown: str, attachments: Sequence[tuple[uuid.UUID, str]] = ()) -> dict:
-        """Insert the entry and attach assets in order, all or nothing."""
+        """Insert the entry and attach assets in order, all or nothing.
+
+        An asset detached less than DETACHED_GRACE ago and not claimed by the sweep may be attached again.
+        """
         ids = [asset_id for asset_id, _alt in attachments]
         if len(ids) > MAX_ATTACHMENTS or len(set(ids)) != len(ids):
             raise InvalidAttachment
@@ -248,6 +259,7 @@ class TimelineStore:
                     ids,
                     (),
                     lambda: _write_entry_media(connection, row["id"], attachments),
+                    allow_recently_detached=True,
                 )
                 return _with_media(connection, row)
         except IntegrityError as exc:
@@ -261,7 +273,8 @@ class TimelineStore:
 
         Locks the entry, then its current and requested assets in id order, the same order as delete, so two
         edits or an edit and a delete never deadlock. Kept images stay valid at any age; new ones follow create's
-        rules; removed ones get detached_at so the sweep keeps their objects for DETACHED_GRACE.
+        rules; removed ones get detached_at so the sweep keeps their objects for DETACHED_GRACE, and until then
+        an edit or create may attach them again (an unclaimed one; attaching clears detached_at).
         """
         ids = [asset_id for asset_id, _alt in attachments or ()]
         if len(ids) > MAX_ATTACHMENTS or len(set(ids)) != len(ids):
@@ -311,14 +324,22 @@ class TimelineStore:
         """Claim expired assets so they cannot be attached while their objects are deleted."""
         now = func.now()
         with self.engine.begin() as connection:
+            # Retries get at most half the batch, so claims whose objects keep failing to delete
+            # cannot starve new candidates; bumping claimed_at rotates through all of them.
             claimed = list(
                 connection.execute(
                     select(media_sweep_claims.c.asset_id)
                     .join(media_assets, media_assets.c.id == media_sweep_claims.c.asset_id)
-                    .order_by(media_sweep_claims.c.claimed_at)
-                    .limit(limit)
+                    .order_by(media_sweep_claims.c.claimed_at, media_sweep_claims.c.asset_id)
+                    .limit(max(1, limit // 2))
                 ).scalars()
             )
+            if claimed:
+                connection.execute(
+                    update(media_sweep_claims)
+                    .where(media_sweep_claims.c.asset_id.in_(claimed))
+                    .values(claimed_at=func.statement_timestamp())
+                )
             candidate_condition = or_(
                 media_assets.c.detached_at < now - DETACHED_GRACE,
                 and_(
@@ -467,6 +488,7 @@ def _replace_entry_media(connection: Connection, entry_id: int, attachments, med
         ids,
         {uuid.UUID(item["id"]) for item in media},
         lambda: _write_entry_media(connection, entry_id, attachments),
+        allow_recently_detached=True,
     )
 
 

@@ -31,7 +31,7 @@ export default function AdminAgents({ send, expire, active }: AdminPageProps) {
   // The row of the last successful action, to place focus after the reload.
   const actedRow = useRef<Element | null>(null);
 
-  // quiet: a reload keeps the shown data until the new data arrives.
+  // quiet: a reload keeps the shown data until the new data arrives, and if it fails, shows the error above that data.
   const load = async (quiet = false) => {
     if (!quiet) setState("loading");
     const r = await loads.run((signal) => send<Data>("GET", "/api/admin/agents", undefined, signal));
@@ -43,7 +43,7 @@ export default function AdminAgents({ send, expire, active }: AdminPageProps) {
     } else if (r.status === 401) expire();
     else {
       setError(r.message);
-      setState("failed");
+      setState((s) => (quiet && s === "ok" ? "ok" : "failed"));
     }
   };
 
