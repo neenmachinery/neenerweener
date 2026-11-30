@@ -70,7 +70,7 @@ export default function AdminTimeline({ send, expire, profile, loadProfile }: Ad
   };
 
   const post = async () => {
-    if (images.uploading) return;
+    if (images.uploading || images.failed) return;
     const r = await postRun((signal) => {
       setPostError("");
       return createTimeline(draft, images.payload(), signal);
@@ -108,7 +108,7 @@ export default function AdminTimeline({ send, expire, profile, loadProfile }: Ad
             onSubmit={post}
             attachments={<Attachments state={images} busy={posting} id="compose" />}
           >
-            <Button type="submit" busy={posting} off={!hasText(draft) || images.uploading} label="post" busyLabel="posting" />
+            <Button type="submit" busy={posting} off={!hasText(draft) || images.uploading || images.failed} label="post" busyLabel="posting" />
           </Editor>
         </div>
       </section>

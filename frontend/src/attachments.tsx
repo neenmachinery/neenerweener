@@ -7,7 +7,8 @@ import type { Media } from "./timelineTypes";
 // Admin only (lazy chunks). The server decides type and size; the client checks only the count.
 
 export const MAX_IMAGES = 4;
-type Item = { key: number; url: string; id: string | null; alt: string };
+// failed: the upload got a 401. The row and its alt text stay, never sent, until removed.
+type Item = { key: number; url: string; id: string | null; alt: string; failed?: boolean };
 
 export function useAttachments(onExpired: () => void, initial: Media[] = []) {
   const [items, setItems] = useState<Item[]>(() =>
@@ -39,9 +40,14 @@ export function useAttachments(onExpired: () => void, initial: Media[] = []) {
     const { signal } = life.current;
     const r = await uploadMedia(file, signal);
     if (signal.aborted) return;
+    // A 401 keeps the row and its alt text, marked failed: it blocks sending until removed.
+    if (!r.ok && r.status === 401) {
+      setItems((prev) => prev.map((item) => (item.key === key ? { ...item, failed: true } : item)));
+      return onExpired();
+    }
     if (!r.ok) {
       drop(key);
-      return r.status === 401 ? onExpired() : setError(r.message);
+      return setError(r.message);
     }
     // A row removed while uploading stays removed; the server sweeps the unattached image.
     setItems((prev) => prev.map((item) => (item.key === key ? { ...item, id: r.data.id } : item)));
@@ -70,7 +76,9 @@ export function useAttachments(onExpired: () => void, initial: Media[] = []) {
     remove: drop,
     clear,
     setAlt: (key: number, alt: string) => setItems((prev) => prev.map((item) => (item.key === key ? { ...item, alt } : item))),
-    uploading: items.some((item) => item.id === null),
+    uploading: items.some((item) => item.id === null && !item.failed),
+    // A failed row blocks sending, like an upload in flight; remove clears it.
+    failed: items.some((item) => item.failed),
     // In the order shown; an empty alt goes as "".
     payload: (): Attachment[] => items.map((item) => ({ id: item.id!, alt: item.alt })),
   };
@@ -82,6 +90,7 @@ export function Attachments({ state, busy, id }: { state: ReturnType<typeof useA
       {state.items.map((item, i) => (
         <div key={item.key} className="attachment">
           <img src={item.url} alt="" />
+          {item.failed && <span className="error">upload failed</span>}
           <label>
             alt text
             <input value={item.alt} readOnly={busy} onChange={(e) => state.setAlt(item.key, e.target.value)} />
@@ -104,14 +113,16 @@ export function Attachments({ state, busy, id }: { state: ReturnType<typeof useA
           type="file"
           accept="image/*"
           multiple
-          disabled={busy}
+          // aria-disabled, not disabled: disabling the focused input would drop focus to <body>.
+          aria-disabled={busy}
           aria-describedby={`${id}-files-error`}
+          onClick={busy ? (e) => e.preventDefault() : undefined}
           onChange={(e) => {
-            state.add([...(e.target.files ?? [])]);
+            if (!busy) state.add([...(e.target.files ?? [])]);
             e.target.value = ""; // so picking the same file again fires change
           }}
         />
-        <label htmlFor={`${id}-files`} className="button" aria-disabled={busy}>
+        <label htmlFor={`${id}-files`} className="button" aria-disabled={busy} onClick={busy ? (e) => e.preventDefault() : undefined}>
           <span>attach images</span>
         </label>
         {/* Always mounted, so screen readers announce the change. */}

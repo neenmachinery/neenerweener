@@ -19,6 +19,9 @@ export const sendOrExpire =
     return r;
   };
 
+// Asked before Escape or a close throws away an edit.
+export const DISCARD = "discard unsaved changes?";
+
 // A small outlined button; while busy it keeps focus and width and says busyLabel. name, if set, is the
 // accessible name and starts with the visible label.
 export function Button({
@@ -75,6 +78,8 @@ export function Editor({
   onCancel,
   cancelName,
   escapeOff = false,
+  locked = false,
+  dirty = false,
   attachments,
   children,
 }: {
@@ -89,11 +94,14 @@ export function Editor({
   onCancel?: () => void;
   cancelName?: string;
   escapeOff?: boolean;
+  // The session ended: the text stays, read-only, and cannot be sent.
+  locked?: boolean;
+  dirty?: boolean;
   attachments?: ReactNode;
   children: ReactNode;
 }) {
   const n = length(text);
-  const submit = () => !busy && hasText(text) && onSubmit();
+  const submit = () => !busy && !locked && hasText(text) && onSubmit();
   return (
     <form
       className="editor"
@@ -101,14 +109,25 @@ export function Editor({
         e.preventDefault();
         submit();
       }}
-      onKeyDown={(e) => e.key === "Escape" && onCancel && !busy && !escapeOff && onCancel()}
+      // Escape in an alt text field or during IME composition never closes the form; a changed form asks first.
+      onKeyDown={(e) =>
+        e.key === "Escape" &&
+        onCancel &&
+        !busy &&
+        !escapeOff &&
+        !locked &&
+        !e.nativeEvent.isComposing &&
+        !(e.target instanceof HTMLInputElement && e.target.type !== "file") &&
+        (!dirty || confirm(DISCARD)) &&
+        onCancel()
+      }
     >
       <textarea
         ref={textarea}
         aria-label={name}
         value={text}
         // Keeps the text while a request runs, so a failure never loses it.
-        readOnly={busy}
+        readOnly={busy || locked}
         // The compose box after login, the edit box when it opens.
         autoFocus
         aria-invalid={n > LIMIT || !!error || undefined}
@@ -149,6 +168,7 @@ export function EntryRow({
   onSaved,
   onGone,
   expire,
+  expired = false,
 }: {
   entry: Entry;
   profile: Profile;
@@ -159,6 +179,8 @@ export function EntryRow({
   onSaved: (entry: Entry, message: string) => void;
   onGone: (id: number, message: string) => void;
   expire: () => void;
+  // After a 401: an open edit stays, locked, so its text is not lost; the other controls go.
+  expired?: boolean;
 }) {
   const [mode, setMode] = useState<"view" | "opening" | "edit" | "confirm" | "deleting">("view");
   // The private entry from GET, the start of the edit form.
@@ -170,7 +192,7 @@ export function EntryRow({
   const deleteButton = useRef<HTMLButtonElement>(null);
   const cancelDelete = useRef<HTMLButtonElement>(null);
   // Which button gets focus once the view buttons are back; they do not exist while editing.
-  const refocus = useRef<RefObject<HTMLButtonElement | null>>(null);
+  const refocus = useRef<RefObject<HTMLElement | null>>(null);
   useEffect(() => {
     if (mode === "confirm") cancelDelete.current?.focus();
     if (mode === "view") refocus.current?.current?.focus();
@@ -220,7 +242,8 @@ export function EntryRow({
 
   const cancel = (button: RefObject<HTMLButtonElement | null>) => () => {
     setError("");
-    refocus.current = button;
+    // After a 401 the view buttons are gone: focus the composer's session notice on /timeline instead.
+    refocus.current = expired ? { current: document.getElementById("compose-error") } : button;
     setMode("view");
   };
 
@@ -239,8 +262,10 @@ export function EntryRow({
           <EditForm
             entry={opened}
             expire={expire}
+            locked={expired}
             saving={busy}
-            error={error}
+            // Also said in the composer's alert at the top; this form may be far below it.
+            error={expired ? "session expired, log in again" : error}
             onSave={save}
             onCancel={cancel(editButton)}
           />
@@ -248,7 +273,7 @@ export function EntryRow({
       }
       actions={
         <>
-          {(mode === "view" || mode === "opening") && (
+          {!expired && (mode === "view" || mode === "opening") && (
             <span className="admin-actions">
               <Button
                 ref={editButton}
@@ -268,7 +293,7 @@ export function EntryRow({
               />
             </span>
           )}
-          {(mode === "confirm" || mode === "deleting") && (
+          {!expired && (mode === "confirm" || mode === "deleting") && (
             <span
               className="admin-actions"
               role="group"
@@ -306,6 +331,7 @@ export function EntryRow({
 function EditForm({
   entry,
   expire,
+  locked,
   saving,
   error,
   onSave,
@@ -313,6 +339,7 @@ function EditForm({
 }: {
   entry: AdminEntry;
   expire: () => void;
+  locked: boolean;
   saving: boolean;
   error: string;
   onSave: (edit: object) => void;
@@ -321,6 +348,12 @@ function EditForm({
   const [text, setText] = useState(entry.body_markdown);
   const images = useAttachments(expire, entry.media);
   const id = `edit-${entry.id}`;
+  // CRLF and LF count as the same text (CLI entries can have CRLF; a textarea edits in LF).
+  const lf = (s: string) => s.replace(/\r\n/g, "\n");
+  const dirty =
+    lf(text) !== lf(entry.body_markdown) ||
+    images.items.length !== entry.media.length ||
+    images.items.some((item, i) => item.id !== entry.media[i].id || item.alt !== entry.media[i].alt);
   return (
     <Editor
       id={id}
@@ -329,16 +362,18 @@ function EditForm({
       setText={setText}
       busy={saving}
       error={error}
-      onSubmit={() => images.uploading || onSave({ body_markdown: text, attachments: images.payload() })}
+      onSubmit={() => images.uploading || images.failed || onSave({ body_markdown: text, attachments: images.payload() })}
       onCancel={onCancel}
       cancelName={`cancel edit entry ${entry.id}`}
       escapeOff={images.uploading}
-      attachments={<Attachments state={images} busy={saving} id={id} />}
+      locked={locked}
+      dirty={dirty}
+      attachments={<Attachments state={images} busy={saving || locked} id={id} />}
     >
       <Button
         type="submit"
         busy={saving}
-        off={!hasText(text) || images.uploading}
+        off={!hasText(text) || images.uploading || images.failed || locked}
         label="save"
         busyLabel="saving"
         name={`save entry ${entry.id}`}

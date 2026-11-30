@@ -2,7 +2,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { compact } from "./App";
 import type { Result, Uploaded } from "./adminApi";
 import type { AdminPageProps } from "./adminPages";
-import { Button, type Send } from "./EntryEditor";
+import { Button, DISCARD, type Send } from "./EntryEditor";
 import { imageFiles, imageMarkdown, insertAt, type Spot } from "./postPaste";
 import { type Preview as Rendered, previewHtml, previewShell } from "./postPreview";
 import { replaceText } from "./textEdit";
@@ -25,8 +25,6 @@ type Post = {
   tags: string[];
 };
 type Revision = { id: number; version: number; title: string; status: "draft" | "live"; recorded_at: string };
-
-const DISCARD = "discard unsaved changes?";
 
 export default function AdminPosts({ send, active }: AdminPageProps) {
   const [posts, setPosts] = useState<Post[]>([]);
