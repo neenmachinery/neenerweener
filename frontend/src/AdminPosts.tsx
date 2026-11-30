@@ -429,6 +429,9 @@ function Preview({
   const [shell, setShell] = useState<{ doc: string; token: string } | null>(null);
   const [drawn, setDrawn] = useState(false);
   const [error, setError] = useState("");
+  // A preview chunk failed to load (its file gone after a deploy): a retry asks for the same missing file, so only a page
+  // reload recovers; the editor's beforeunload check still asks first when the text is unsaved.
+  const [stale, setStale] = useState(false);
   const [status, setStatus] = useState("");
   const frame = useRef<HTMLIFrameElement>(null);
   // The frame takes renderings once its controller says it is ready, and only in the document it first loaded: after
@@ -448,7 +451,13 @@ function Preview({
 
   useEffect(() => {
     let live = true;
-    previewShell().then((s) => live && setShell(s));
+    previewShell().then(
+      (s) => live && setShell(s),
+      (e) => {
+        console.error(e);
+        if (live) setStale(true);
+      },
+    );
     return () => {
       live = false;
     };
@@ -462,7 +471,10 @@ function Preview({
       setError("");
       setStatus("");
       const p = await send<Rendered & { body_markdown?: string }>("POST", "/api/admin/posts/preview", { body_markdown: body, ...edit }, signal);
-      return p.ok ? { ok: true as const, p: p.data, shown: await previewHtml(p.data, local) } : p;
+      if (!p.ok) return p;
+      // previewHtml can load the math chunk.
+      const shown = await previewHtml(p.data, local).catch((e) => (console.error(e), setStale(true), null));
+      return shown ? { ok: true as const, p: p.data, shown } : { ok: false as const, status: 0, message: "" };
     });
     if (!r.ok) return r.status !== 401 && setError(r.message);
     // The text changed while the edit was on its way (typing, a pasted image), or a save started: drop the edit and
@@ -517,13 +529,22 @@ function Preview({
   return (
     <div className="preview" hidden={!shown}>
       {busy && !drawn && <p className="admin-state muted">loading</p>}
-      {error && (
+      {stale ? (
         <div className="admin-state admin-row">
           <p className="error" role="alert">
-            {error}
+            something went wrong
           </p>
-          <Button onClick={() => render(body)} label="retry" />
+          <Button onClick={() => location.reload()} label="reload" />
         </div>
+      ) : (
+        error && (
+          <div className="admin-state admin-row">
+            <p className="error" role="alert">
+              {error}
+            </p>
+            <Button onClick={() => render(body)} label="retry" />
+          </div>
+        )
       )}
       {/* allow-scripts without allow-same-origin: an opaque origin; the document's own CSP lets only the controller run. */}
       {shell && (

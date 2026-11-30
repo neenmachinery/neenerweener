@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 // The post editor while a pasted image uploads: delete, restore and reload wait for it, so its markdown never lands in
-// a deleted post or in text the server has since replaced.
+// a deleted post or in text the server has since replaced. And its preview when a preview chunk is gone (an old page
+// after a deploy): only a reload recovers.
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, expect, test, vi } from "vitest";
@@ -9,8 +10,20 @@ import AdminPosts from "./AdminPosts";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
+// The preview shell loads for real unless a test makes its chunk fail.
+const chunk = vi.hoisted(() => ({ gone: false }));
+vi.mock("./postPreview", async (load) => {
+  const real = await load<typeof import("./postPreview")>();
+  return {
+    ...real,
+    previewShell: () =>
+      chunk.gone ? Promise.reject(new TypeError("Failed to fetch dynamically imported module")) : real.previewShell(),
+  };
+});
+
 let root: Root | undefined;
 afterEach(() => {
+  chunk.gone = false;
   act(() => root?.unmount());
   root = undefined;
   document.body.innerHTML = "";
@@ -76,7 +89,9 @@ async function open(s: ReturnType<typeof server>) {
   await flush();
 }
 
-const shown = (b: HTMLButtonElement) => b.getAttribute("aria-label") ?? b.querySelector("span:not([hidden])")?.textContent;
+// A Button shows its label or busy label in a span; the tab buttons hold plain text.
+const shown = (b: HTMLButtonElement) =>
+  b.getAttribute("aria-label") ?? b.querySelector("span:not([hidden])")?.textContent ?? b.textContent;
 const button = (label: string) => [...document.querySelectorAll("button")].find((b) => shown(b) === label)!;
 const click = async (label: string) => {
   await act(async () => button(label).click());
@@ -191,4 +206,28 @@ test("delete, restore and reload stay off after the upload answers, until the im
   expect(textarea().value).toContain("fixture body");
   expect(textarea().value).toContain(IMAGE);
   expect(button("confirm delete").getAttribute("aria-disabled")).toBe("false");
+});
+
+test("a preview shell that fails to load offers a page reload, not a retry that cannot recover", async () => {
+  chunk.gone = true;
+  vi.spyOn(console, "error").mockImplementation(() => {});
+  const send = vi.fn(async (_method: string, url: string) =>
+    url === "/api/admin/posts" ? ok([]) : ok({ html: "<p>x</p>", images: [], blocks: 1 }),
+  );
+  // jsdom's location.reload is unforgeable; a stand-in location records the call.
+  const reload = vi.fn();
+  vi.stubGlobal("location", { ...location, reload });
+  document.body.innerHTML = `<div id="root"></div>`;
+  await act(async () => {
+    root = createRoot(document.getElementById("root")!);
+    root.render(<AdminPosts send={send as never} active expire={() => {}} profile={null} loadProfile={vi.fn()} setProfile={() => {}} />);
+  });
+  await flush();
+  await click("new post");
+  await click("preview");
+
+  expect(document.querySelector(".preview [role=alert]")?.textContent).toBe("something went wrong");
+  expect(button("retry")).toBeUndefined();
+  act(() => button("reload").click());
+  expect(reload).toHaveBeenCalledOnce();
 });
