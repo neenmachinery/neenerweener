@@ -1230,45 +1230,67 @@ def test_an_image_detached_past_the_grace_period_or_claimed_is_not_reattached(au
         assert detached_at(asset_id) is not None
 
 
-def test_reattach_by_edit_and_sweep_serialize_on_the_asset(author, monkeypatch):
-    import timeline as timeline_module
-
-    _client, store = author
-    timeline: TimelineStore = app.timeline_store
+def removed_near_grace_end(timeline, store):
+    """An entry and an image removed from it whose grace period ends in half a second."""
     kept, removed = attachable(store), attachable(store)
     entry = timeline.create("fixture", [(kept, ""), (removed, "")])
     timeline.update(entry["id"], "fixture", [(kept, "")])
-    lock_attempted = threading.Event()
-    original_lock_assets = timeline_module._lock_assets
-
-    def signaled_lock_assets(connection, asset_ids):
-        lock_attempted.set()
-        return original_lock_assets(connection, asset_ids)
-
-    monkeypatch.setattr(timeline_module, "_lock_assets", signaled_lock_assets)
     with timeline.engine.begin() as connection:
         connection.execute(
             update(media_assets)
             .where(media_assets.c.id == removed)
             .values(detached_at=datetime.now(UTC) - timedelta(days=7) + timedelta(seconds=0.5))
         )
+    return entry["id"], kept, removed
+
+
+def test_a_reattaching_edit_holds_the_asset_against_the_sweep_past_the_grace_end(author, monkeypatch):
+    import timeline as timeline_module
+
+    _client, store = author
+    timeline: TimelineStore = app.timeline_store
+    entry_id, kept, removed = removed_near_grace_end(timeline, store)
+    inside, release = threading.Event(), threading.Event()
+    original_write = timeline_module._write_entry_media
+
+    def paused_write(connection, entry, attachments):
+        inside.set()
+        assert release.wait(10), "the test did not release the edit"
+        return original_write(connection, entry, attachments)
+
+    monkeypatch.setattr(timeline_module, "_write_entry_media", paused_write)
     pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
     try:
-        with timeline.engine.begin() as connection:
-            connection.execute(select(media_assets.c.id).where(media_assets.c.id == removed).with_for_update()).one()
-            editing = pool.submit(timeline.update, entry["id"], "fixture", [(kept, ""), (removed, "")])
-            assert lock_attempted.wait(2), "the edit did not reach the asset lock"
-            time.sleep(0.6)
-            selected = timeline.expired_media_assets(20)
-        try:
-            edited = editing.result(timeout=2)
-        except InvalidAttachment:
-            edited = None
+        editing = pool.submit(timeline.update, entry_id, "fixture", [(kept, ""), (removed, "")])
+        assert inside.wait(5), "the edit did not pass the eligibility check"
+        time.sleep(0.6)  # the grace period has now ended for the sweep's clock
+        selected = timeline.expired_media_assets(20)
+        release.set()
+        edited = editing.result(timeout=5)
     finally:
+        release.set()
         pool.shutdown(wait=True)
 
-    reattached = edited is not None and str(removed) in [m["id"] for m in edited["media"]]
-    assert not (removed in selected and reattached), "the sweep must not select an asset while an edit owns its row lock"
+    assert removed not in selected, "the sweep claimed an asset the edit had locked and was re-attaching"
+    assert [m["id"] for m in edited["media"]] == [str(kept), str(removed)]
+    assert detached_at(removed) is None
+    assert removed not in timeline.expired_media_assets(20)
+    with timeline.engine.connect() as connection:
+        assert connection.execute(select(media_sweep_claims)).all() == []
+
+
+def test_an_edit_cannot_reattach_an_asset_the_sweep_claimed_first(author):
+    _client, store = author
+    timeline: TimelineStore = app.timeline_store
+    entry_id, kept, removed = removed_near_grace_end(timeline, store)
+    time.sleep(0.6)
+    assert removed in timeline.expired_media_assets(20)
+    before = stored_state(entry_id)
+
+    with pytest.raises(InvalidAttachment, match="being swept"):
+        timeline.update(entry_id, "fixture", [(kept, ""), (removed, "")])
+
+    assert stored_state(entry_id) == before
 
 
 def test_a_failed_edit_leaves_the_entry_and_its_images_unchanged(author, caplog):
