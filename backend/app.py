@@ -23,7 +23,7 @@ from pydantic import BaseModel, ConfigDict, PositiveInt, ValidationError
 
 from agent_commons import AgentCommonsStore, AgentPrincipal, DuplicateRegistration, InvalidProof as AgentInvalidProof, Throttled as AgentThrottled, public_agent, AGENT_SCOPES, CHALLENGE_SECONDS as AGENT_CHALLENGE_SECONDS, TOKEN_SECONDS as AGENT_TOKEN_SECONDS, WritesPaused
 from canvas import CanvasStore, authorize_canvas_write, png_bytes, snapshot_payload
-from annotations import Annotation, AnnotationStore, AnnotationStoreProtocol, Resolution, Selector, render_with_annotations, resolve, selector_from_dom
+from annotations import Annotation, AnnotationStore, AnnotationStoreProtocol, Resolution, Selector, render_file_post, render_with_annotations, resolve, selector_from_dom
 from forum import ForumStore, validate_answer
 from moderation import ModerationStore
 from operations import check_readiness, configure_logging, load_schema_heads
@@ -1464,8 +1464,10 @@ def _get_post_data(slug: str) -> dict | PostRedirect | None:
             logger.warning("annotation storage unavailable: %s", type(exc).__name__)
             rows = []
         if rows:
-            rendered = caption_figures(render_with_annotations(body, rows, md).html)
-    return {**post, "html": render_post(body) if rendered is None else rendered}
+            rendered = caption_figures(render_with_annotations(slug, body, rows).html)
+    if rendered is None:
+        rendered = render_file_post(slug, body) if is_file_post else render_post(body)
+    return {**post, "html": rendered}
 
 
 class AnnotationAnchorRequest(BaseModel):
@@ -1474,7 +1476,7 @@ class AnnotationAnchorRequest(BaseModel):
     start: int
     end: int
     block_kind: str
-    block_index_hint: int
+    block_id: str
 
 class AnnotationCreateRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -1498,9 +1500,9 @@ def _annotation_storage() -> AnnotationStoreProtocol:
     return annotation_store
 
 
-def _selector(body: str, payload: AnnotationAnchorRequest) -> Selector:
+def _selector(slug: str, body: str, payload: AnnotationAnchorRequest) -> Selector:
     try:
-        return selector_from_dom(body, payload.block_text, payload.start, payload.end, payload.block_kind, payload.block_index_hint)
+        return selector_from_dom(slug, body, payload.block_id, payload.block_kind, payload.block_text, payload.start, payload.end)
     except ValueError as exc:
         raise _annotation_error(exc) from exc
 
@@ -1549,7 +1551,7 @@ def list_admin_annotations(slug: str | None = None, _access: Access = Depends(re
 async def create_admin_annotation(request: Request, _access: Access = Depends(require_browser_mutation)):
     payload = await _bounded_json(request, AnnotationCreateRequest)
     post = await asyncio.to_thread(_file_post, payload.post_slug)
-    selector = _selector(post["body"], payload.anchor)
+    selector = _selector(payload.post_slug, post["body"], payload.anchor)
     try: row = await asyncio.to_thread(_annotation_storage().create, payload.post_slug, selector, payload.note_text, post["body"])
     except ValueError as exc: raise _annotation_error(exc) from exc
     except HTTPException: raise
@@ -1577,7 +1579,7 @@ async def update_admin_annotation(annotation_id: PositiveInt, request: Request, 
 async def repair_admin_annotation(annotation_id: PositiveInt, request: Request, _access: Access = Depends(require_browser_mutation)):
     payload = await _bounded_json(request, AnnotationRepairRequest)
     post = await asyncio.to_thread(_file_post, payload.post_slug)
-    selector = _selector(post["body"], payload.anchor)
+    selector = _selector(payload.post_slug, post["body"], payload.anchor)
     try: row = await asyncio.to_thread(_annotation_storage().repair, annotation_id, payload.post_slug, selector, post["body"])
     except ValueError as exc: raise _annotation_error(exc) from exc
     except Exception as exc:

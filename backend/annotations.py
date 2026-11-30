@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import html
+from functools import lru_cache
+from hashlib import sha256
 from html.parser import HTMLParser
 import re
 from dataclasses import dataclass
@@ -13,7 +15,7 @@ from timeline import store_engine
 from markdown_it import MarkdownIt
 from mdit_py_plugins.dollarmath import dollarmath_plugin
 from anchors import add_heading_anchors
-from post_markdown import md
+from post_markdown import caption_figures, md
 from sqlalchemy.engine import Engine
 
 MAX_EXACT = 2000
@@ -223,6 +225,36 @@ def _blocks(body: str, *, heading_anchors: bool = False, parser: MarkdownIt | No
     return tokens, blocks
 
 
+def _displayed_inline_children(children):
+    autolink = False
+    for i, child in enumerate(children):
+        if child.type in _FORMATTING:
+            if child.markup == "autolink":
+                autolink = child.type == "link_open"
+            continue
+        eligible = child.type in {"text", "softbreak", "hardbreak"} and not autolink and not child.meta.get("heading_permalink")
+        yield i, child, eligible
+
+
+def _post_blocks(slug: str, body: str, parser: MarkdownIt):
+    tokens, blocks = _blocks(body, heading_anchors=True, parser=parser)
+    revision = sha256(f"annotation-block-v1\0{slug}\0{body}".encode()).hexdigest()[:24]
+    by_id = {}
+    for block in blocks:
+        if not any(eligible and child.content.strip() for _, child, eligible in _displayed_inline_children(block.inline_token.children)):
+            continue
+        element = tokens[block.token_index - 1]
+        if element.hidden:
+            # A tight paragraph has no <p>; its leading text belongs to the <li>.
+            element = tokens[block.token_index - 2]
+            if element.type != "list_item_open":
+                continue
+        block_id = f"{revision}-{block.index}"
+        element.attrSet("data-annotation-block", block_id)
+        by_id[block_id] = block
+    return tokens, blocks, by_id
+
+
 class _RenderedText(HTMLParser):
     # Nested blocks are separate selection scopes, not part of a tight list item's text.
     _nested = {"ol", "ul", "blockquote", "pre", "li", "p", "h1", "h2", "h3", "h4", "h5", "h6"}
@@ -265,21 +297,15 @@ def _displayed_block_map(tokens, block: _Block, env) -> tuple[str, list[int | No
     # Empty unsupported children (e.g. img) occupy a boundary, not a text unit.
     barriers, boundaries = set(), {0}
     space = -1
-    autolink = False
 
     def append_unit(char: str, position: int | None) -> None:
         positions.extend([position] * (2 if ord(char) > 0xFFFF else 1))
         boundaries.add(len(positions))
 
-    for i, child in enumerate(children):
-        if child.type in _FORMATTING:
-            if child.markup == "autolink":
-                autolink = child.type == "link_open"
-            continue
+    for i, child, eligible in _displayed_inline_children(children):
         rule = md.renderer.rules.get(child.type, md.renderer.renderToken)
         text = _RenderedText.text(rule(children, i, md.options, env))
         parts.append(text)
-        eligible = child.type in {"text", "softbreak", "hardbreak"} and not autolink and not child.meta.get("heading_permalink")
         if not eligible and not text:
             barriers.add(len(positions))
         for raw, char in enumerate(text):
@@ -302,30 +328,27 @@ def _displayed_block_map(tokens, block: _Block, env) -> tuple[str, list[int | No
     return "".join(parts), positions, barriers, boundaries
 
 
-def selector_from_dom(body: str, block_text: str, start: int, end: int, block_kind: str, block_index_hint: int) -> Selector:
-    if not isinstance(block_text, str) or not isinstance(start, int) or not isinstance(end, int) or start < 0 or end <= start:
+def selector_from_dom(slug: str, body: str, block_id: str, block_kind: str, block_text: str, start: int, end: int) -> Selector:
+    if start < 0 or end <= start:
         raise ValueError("not-found")
-    env = {"heading_anchors": True}
-    tokens, blocks = _blocks(body, heading_anchors=True, parser=md)
-    candidates = sorted((b for b in blocks if b.kind == block_kind), key=lambda b: b.index != block_index_hint)
-    for block in candidates:
-        displayed, positions, barriers, boundaries = _displayed_block_map(tokens, block, env)
-        if displayed != block_text:
-            continue
-        if start not in boundaries or end not in boundaries or any(start < i < end for i in barriers):
-            break
-        span = positions[start:end]
-        if None in span:
-            break
-        selected = [position for position in span if position != -1]
-        if not selected:
-            break
-        left, right = selected[0], selected[-1] + 1
-        exact = block.text[left:right]
-        if exact.strip():
-            return Selector(block.kind, block.index, exact, block.text[max(0, left - MAX_CONTEXT):left], block.text[right:right + MAX_CONTEXT])
-        break
-    raise ValueError("not-found")
+    tokens, _, by_id = _post_blocks(slug, body, md)
+    block = by_id.get(block_id)
+    if block is None or block.kind != block_kind:
+        raise ValueError("not-found")
+    displayed, positions, barriers, boundaries = _displayed_block_map(tokens, block, {"heading_anchors": True})
+    if displayed != block_text or start not in boundaries or end not in boundaries or any(start < i < end for i in barriers):
+        raise ValueError("not-found")
+    span = positions[start:end]
+    if None in span:
+        raise ValueError("not-found")
+    selected = [position for position in span if position != -1]
+    if not selected:
+        raise ValueError("not-found")
+    left, right = selected[0], selected[-1] + 1
+    exact = block.text[left:right]
+    if not exact.strip():
+        raise ValueError("not-found")
+    return Selector(block.kind, block.index, exact, block.text[max(0, left - MAX_CONTEXT):left], block.text[right:right + MAX_CONTEXT])
 
 
 def _candidates(blocks, selector):
@@ -540,13 +563,17 @@ def _render_resolved(tokens, blocks, resolutions, rows, parser):
             else: renderer.rules[name] = rule
 
 
-def render_with_annotations(body_markdown: str, rows: Sequence[Annotation], parser: MarkdownIt | None = None) -> RenderedPost:
-    parser = parser or _markdown()
-    tokens, blocks = _blocks(body_markdown, heading_anchors=True, parser=parser)
-    resolutions = resolve(body_markdown, rows)
+def render_with_annotations(slug: str, body_markdown: str, rows: Sequence[Annotation], parser: MarkdownIt = md) -> RenderedPost:
+    tokens, blocks, _ = _post_blocks(slug, body_markdown, parser)
+    resolutions = resolve(body_markdown, rows) if rows else ()
     if not any(result.status == "resolved" for result in resolutions):
         return RenderedPost(parser.renderer.render(tokens, parser.options, {}), resolutions)
     return RenderedPost(_render_resolved(tokens, blocks, resolutions, rows, parser), resolutions)
+
+
+@lru_cache(maxsize=256)
+def render_file_post(slug: str, body: str) -> str:
+    return caption_figures(render_with_annotations(slug, body, ()).html)
 
 
 class AnnotationStore:
@@ -574,8 +601,11 @@ class AnnotationStore:
 
     def _validate_resolution(self, body, rows, annotation_id):
         outcome = resolve(body, rows)
-        result = outcome[next(i for i, row in enumerate(rows) if row.id == annotation_id)]
+        index = next(i for i, row in enumerate(rows) if row.id == annotation_id)
+        result = outcome[index]
         if result.status != "resolved": raise ValueError(result.reason or "invalid")
+        if result.block_index != rows[index].selector.block_index:
+            raise ValueError("not-found")
 
     def create(self, slug, selector, note_text, body):
         validate_selector(selector)

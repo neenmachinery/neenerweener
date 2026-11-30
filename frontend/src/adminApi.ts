@@ -129,7 +129,7 @@ export const createTimeline = (body_markdown: string, attachments: Attachment[],
   );
 
 export type AnnotationSelector = { block_kind: string; block_index: number; exact: string; prefix?: string; suffix?: string };
-export type AnnotationAnchor = { block_text: string; start: number; end: number; block_kind: string; block_index_hint: number };
+export type AnnotationAnchor = { block_text: string; start: number; end: number; block_kind: string; block_id: string };
 export type Annotation = { id: number; post_slug: string; selector: AnnotationSelector; note_text: string; status: string; reason: string | null; created_at: string | null; updated_at: string | null };
 export const listAnnotations = (slug: string | undefined, signal: AbortSignal) =>
   request<Annotation[]>("GET", `/api/admin/annotations${slug ? `?slug=${encodeURIComponent(slug)}` : ""}`, undefined, signal);

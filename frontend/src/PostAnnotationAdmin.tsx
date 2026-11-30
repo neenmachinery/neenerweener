@@ -11,12 +11,12 @@ const displayedBlockText = (contents: HTMLElement | DocumentFragment) => {
   copy.querySelectorAll<HTMLElement>("[data-rendered-text]").forEach((item) => item.replaceChildren(item.dataset.renderedText ?? ""));
   return copy.textContent ?? "";
 };
-const displayedBlocks = (root: HTMLElement) => [...root.querySelectorAll<HTMLElement>(candidates)].filter((item) => {
-  if (!displayedBlockText(item) || item.closest("pre,.ann-note,.annotation-slot")) return false;
-  if (item.matches("li") && item.querySelector(":scope > p")) return false;
-  return !item.matches("p") || !item.closest("li") || item.parentElement?.matches("li");
-});
-const kindOf = (block: HTMLElement) => block.matches("h1,h2,h3,h4,h5,h6") ? "heading" : block.closest("li") ? "list_item" : block.closest("blockquote") ? "blockquote_paragraph" : "paragraph";
+const selectionScopes = `${candidates},blockquote,pre,ol,ul`;
+const kindOf = (block: HTMLElement) => {
+  if (block.matches("h1,h2,h3,h4,h5,h6")) return "heading";
+  const context = block.closest("li,blockquote");
+  return context?.matches("li") ? "list_item" : context ? "blockquote_paragraph" : "paragraph";
+};
 
 export const selectedAnchor = (root: HTMLElement) => selected(root)?.anchor ?? null;
 function selected(root: HTMLElement): { anchor: AnnotationAnchor; block: HTMLElement } | null {
@@ -27,16 +27,15 @@ function selected(root: HTMLElement): { anchor: AnnotationAnchor; block: HTMLEle
   const endElement = range.endContainer.nodeType === Node.ELEMENT_NODE ? range.endContainer as Element : range.endContainer.parentElement;
   // A boundary inside replaced DOM has no corresponding server-rendered offset.
   if (startElement?.closest("[data-rendered-text]") || endElement?.closest("[data-rendered-text]")) return null;
-  const startBlock = startElement?.closest(candidates) as HTMLElement | null;
-  const endBlock = endElement?.closest(candidates) as HTMLElement | null;
-  if (!startBlock || startBlock !== endBlock || !root.contains(startBlock) || startBlock.closest("pre,.ann-note,.annotation-slot") || !startBlock.textContent) return null;
-  const block = startBlock.matches("p") || !startBlock.closest("li") ? startBlock : (startBlock.querySelector(":scope > p") as HTMLElement | null) ?? startBlock;
+  // Stop at the nearest selection scope, even when the server left it unmarked.
+  const block = startElement?.closest<HTMLElement>(selectionScopes);
+  const blockId = block?.dataset.annotationBlock;
+  if (!block || !blockId || block !== endElement?.closest(selectionScopes) || !root.contains(block) || block.closest("pre,.ann-note,.annotation-slot")) return null;
   const startRange = document.createRange(); startRange.selectNodeContents(block); startRange.setEnd(range.startContainer, range.startOffset);
   const endRange = document.createRange(); endRange.selectNodeContents(block); endRange.setEnd(range.endContainer, range.endOffset);
   const start = displayedBlockText(startRange.cloneContents()).length, end = displayedBlockText(endRange.cloneContents()).length;
   if (start >= end) return null;
-  const blocks = displayedBlocks(root);
-  return { anchor: { block_text: displayedBlockText(block), start, end, block_kind: kindOf(block), block_index_hint: blocks.indexOf(block) }, block };
+  return { anchor: { block_text: displayedBlockText(block), start, end, block_kind: kindOf(block), block_id: blockId }, block };
 }
 
 type Props = { root: HTMLElement; slug: string; onChanged: () => Promise<unknown>; expire: () => void };

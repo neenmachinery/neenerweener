@@ -31,7 +31,7 @@ beforeEach(() => {
 });
 afterEach(() => { act(() => reactRoot?.unmount()); reactRoot = undefined; document.body.innerHTML = ""; getSelection()?.removeAllRanges(); vi.restoreAllMocks(); });
 
-function article(markup = "<p>before <em>selected</em> after</p>") { const root = document.createElement("div"); root.innerHTML = markup; document.body.append(root); return root; }
+function article(markup = "<p data-annotation-block=\"block-a\">before <em>selected</em> after</p>") { const root = document.createElement("div"); root.innerHTML = markup; document.body.append(root); return root; }
 function select(start: Node, startOffset: number, end: Node, endOffset: number) { const range = document.createRange(); range.setStart(start, startOffset); range.setEnd(end, endOffset); const selection = getSelection()!; selection.removeAllRanges(); selection.addRange(range); document.dispatchEvent(new Event("selectionchange")); }
 async function render(root = article(), props: { slug?: string; expire?: () => void; onChanged?: () => Promise<unknown> } = {}) {
   const host = document.createElement("div"); document.body.append(host); reactRoot = createRoot(host);
@@ -41,29 +41,29 @@ async function render(root = article(), props: { slug?: string; expire?: () => v
 function selectWord(root: HTMLElement) { const text = root.querySelector("em")!.firstChild!; act(() => select(text, 0, text, text.textContent!.length)); }
 
 it.each([
-  ["emphasis", "<p>before <em>selected</em> after</p>", "em", "selected", "paragraph"],
-  ["link", '<p>before <a href="/x">selected</a> after</p>', "a", "selected", "paragraph"],
-  ["inline code", "<p>before <code>selected</code> after</p>", "code", "selected", "paragraph"],
-  ["list item", "<ul><li>before <em>selected</em> after</li></ul>", "em", "selected", "list_item"],
+  ["emphasis", "<p data-annotation-block=\"block-a\">before <em>selected</em> after</p>", "em", "selected", "paragraph"],
+  ["link", '<p data-annotation-block="block-a">before <a href="/x">selected</a> after</p>', "a", "selected", "paragraph"],
+  ["inline code", "<p data-annotation-block=\"block-a\">before <code>selected</code> after</p>", "code", "selected", "paragraph"],
+  ["list item", "<ul><li data-annotation-block=\"block-a\">before <em>selected</em> after</li></ul>", "em", "selected", "list_item"],
 ])("computes dom range anchor across %s", (_name, markup, selector, exact, kind) => {
   const root = article(markup); const target = root.querySelector(selector)!.firstChild!; select(target, 0, target, target.textContent!.length);
   const anchor = selectedAnchor(root)!;
-  expect(anchor).toMatchObject({ block_text: `before ${exact} after`, start: 7, end: 15, block_kind: kind, block_index_hint: 0 });
+  expect(anchor).toMatchObject({ block_text: `before ${exact} after`, start: 7, end: 15, block_kind: kind, block_id: "block-a" });
 });
 
 it("measures parent list-item text without its nested list", () => {
   // Rendered Markdown: - outer selected\n  - inner text
-  const root = article("<ul>\n<li>outer selected\n<ul>\n<li>inner text</li>\n</ul>\n</li>\n</ul>\n");
+  const root = article("<ul>\n<li data-annotation-block=\"block-a\">outer selected\n<ul>\n<li data-annotation-block=\"block-b\">inner text</li>\n</ul>\n</li>\n</ul>\n");
   const outer = root.querySelector("li")!.firstChild!;
   select(outer, 6, outer, 14);
-  expect(selectedAnchor(root)).toEqual({ block_text: "outer selected\n\n", start: 6, end: 14, block_kind: "list_item", block_index_hint: 0 });
+  expect(selectedAnchor(root)).toEqual({ block_text: "outer selected\n\n", start: 6, end: 14, block_kind: "list_item", block_id: "block-a" });
   const inner = root.querySelector("li li")!.firstChild!;
   select(inner, 0, inner, 5);
-  expect(selectedAnchor(root)).toEqual({ block_text: "inner text", start: 0, end: 5, block_kind: "list_item", block_index_hint: 1 });
+  expect(selectedAnchor(root)).toEqual({ block_text: "inner text", start: 0, end: 5, block_kind: "list_item", block_id: "block-b" });
 });
 
 it("measures server-rendered text beside a replaced inline subtree", () => {
-  const root = article('<p>before <span data-rendered-text="x &amp; y"><span>KaTeX output</span></span> after</p>');
+  const root = article('<p data-annotation-block="block-a">before <span data-rendered-text="x &amp; y"><span>KaTeX output</span></span> after</p>');
   const tail = root.querySelector("p")!.lastChild!;
   select(tail, 1, tail, 6);
   expect(selectedAnchor(root)).toMatchObject({ block_text: "before x & y after", start: 13, end: 18 });
@@ -73,18 +73,25 @@ it("measures server-rendered text beside a replaced inline subtree", () => {
 });
 
 it("uses range offsets for the second repeated phrase", () => {
-  const root = article("<p>same x same y</p>"); const text = root.querySelector("p")!.firstChild!; select(text, 7, text, 11);
+  const root = article("<p data-annotation-block=\"block-a\">same x same y</p>"); const text = root.querySelector("p")!.firstChild!; select(text, 7, text, 11);
   expect(selectedAnchor(root)).toMatchObject({ block_text: "same x same y", start: 7, end: 11 });
 });
 
 it("excludes rendered annotation controls from the dom payload", () => {
-  const root = article('<p><span class="ann"><mark>before</mark><sup class="ann-ref-wide">1</sup><span class="sidenote">note text</span></span> selected after</p>');
+  const root = article('<p data-annotation-block="block-a"><span class="ann"><mark>before</mark><sup class="ann-ref-wide">1</sup><span class="sidenote">note text</span></span> selected after</p>');
   const text = root.querySelector("p")!.lastChild!; select(text, 1, text, 9);
   expect(selectedAnchor(root)).toMatchObject({ block_text: "before selected after", start: 7, end: 15 });
 });
 
 it("refuses a selection across two blocks", () => {
-  const root = article("<p>first</p><p>second</p>"); select(root.firstElementChild!.firstChild!, 0, root.lastElementChild!.firstChild!, 6);
+  const root = article("<p data-annotation-block=\"block-a\">first</p><p data-annotation-block=\"block-b\">second</p>"); select(root.firstElementChild!.firstChild!, 0, root.lastElementChild!.firstChild!, 6);
+  expect(selectedAnchor(root)).toBeNull();
+});
+
+it("does not climb from an unmarked block to a marked list item", () => {
+  const root = article('<ul><li data-annotation-block="outer">outer<ul><li><i>unmarked</i></li></ul></li></ul>');
+  const text = root.querySelector("i")!.firstChild!;
+  select(text, 0, text, 8);
   expect(selectedAnchor(root)).toBeNull();
 });
 
@@ -93,7 +100,7 @@ it("drops a double submit", async () => {
   api.create.mockImplementation(() => new Promise((resolve) => { answer = resolve; }));
   const root = await render(); selectWord(root); click("annotate selection"); type(document.querySelector("textarea")!, "note text");
   act(() => { button("save").click(); button("save").click(); }); await flush();
-  expect(api.create).toHaveBeenCalledTimes(1); await act(async () => answer(await ok(row())));
+  expect(api.create).toHaveBeenCalledExactlyOnceWith("harness", { block_id: "block-a", block_kind: "paragraph", block_text: "before selected after", start: 7, end: 15 }, "note text", expect.any(AbortSignal)); await act(async () => answer(await ok(row())));
 });
 
 it("a newer load supersedes the old load", async () => {
@@ -127,7 +134,7 @@ it("repairs with put semantics, keeps the note, and never creates", async () => 
 });
 
 it("puts the control and editor right after the selected block and returns focus on cancel and Escape", async () => {
-  const root = await render(article("<p>before <em>selected</em> after</p><p>later</p>")); selectWord(root);
+  const root = await render(article("<p data-annotation-block=\"block-a\">before <em>selected</em> after</p><p>later</p>")); selectWord(root);
   expect(root.querySelector("p")!.nextElementSibling!.querySelector("button")!.textContent).toBe("annotate selection");
   act(() => button("annotate selection").focus()); click("annotate selection");
   expect(document.activeElement).toBe(root.querySelector("p + .annotation-slot textarea"));
@@ -139,7 +146,7 @@ it("puts the control and editor right after the selected block and returns focus
 it("focuses the saved note's displayed marker, or the note after a failed save", async () => {
   vi.spyOn(Element.prototype, "getClientRects").mockImplementation(function (this: Element) { return (this.matches("summary") ? [{}] : []) as unknown as DOMRectList; });
   api.create.mockImplementationOnce(() => fail("selection is ambiguous")).mockImplementationOnce(() => ok(row({ id: 3 })));
-  const changed = '<p><span class="ann" data-annotation-id="3"><mark>selected</mark><sup class="ann-ref-wide"><a href="#note-1-narrow">1</a></sup></span></p><details class="ann-note" data-annotation-id="3"><summary>note 1</summary></details>';
+  const changed = '<p data-annotation-block="block-a"><span class="ann" data-annotation-id="3"><mark>selected</mark><sup class="ann-ref-wide"><a href="#note-1-narrow">1</a></sup></span></p><details class="ann-note" data-annotation-id="3"><summary>note 1</summary></details>';
   const root = await render(article(), { onChanged: async () => { root.innerHTML = changed; } }); selectWord(root); click("annotate selection");
   type(document.querySelector("textarea")!, "note text"); act(() => button("save").focus()); click("save"); await settle();
   expect(document.activeElement).toBe(document.querySelector("textarea"));

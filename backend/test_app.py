@@ -188,9 +188,10 @@ def test_frontmatter_fields(tmp_path, monkeypatch):
         {"slug": "slash", "date": "2026-03-29", "title": "Slash", "excerpt": None, "tags": [], "draft": False},
         {"slug": "iso", "date": "2026-03-28", "title": "ISO", "excerpt": "short", "tags": [], "draft": False},
     ]
-    assert c.get("/api/posts/iso").json() == {
+    detail = c.get("/api/posts/iso").json()
+    assert detail.pop("html").endswith('>body</p>\n')
+    assert detail == {
         "slug": "iso", "date": "2026-03-28", "title": "ISO", "excerpt": "short", "tags": [], "draft": False,
-        "html": "<p>body</p>\n",
     }
 
 
