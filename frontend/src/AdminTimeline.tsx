@@ -13,33 +13,29 @@ type Feed = { entries: Entry[]; cursor: number | null };
 // The later of two copies of one entry: a save here after the refresh was sent beats the refresh's older copy.
 const edited = (e: Entry) => (e.edited_at ? Date.parse(e.edited_at) : 0);
 
-// Every entry of both lists once, newest first, without the ones deleted here. On equal edit times the first list wins.
-function union(fresh: Entry[], shown: Entry[], removed: ReadonlySet<number>) {
+// Every entry of a fetched page and the shown ones once, newest first, without the ones deleted in this tab (removed).
+// Shown entries are never dropped, so an open edit keeps its text. On equal edit times the fetched copy wins.
+function union(fetched: Entry[], shown: Entry[], removed: ReadonlySet<number>) {
   const byId = new Map<number, Entry>();
-  for (const e of [...fresh, ...shown]) {
+  for (const e of [...fetched, ...shown]) {
     const had = byId.get(e.id);
     if (!had || edited(e) > edited(had)) byId.set(e.id, e);
   }
   return [...byId.values()].filter((e) => !removed.has(e.id)).sort((x, y) => y.id - x.id);
 }
 
-// Whether a fresh first page may leave a hole below it: it has more after it, and all of it is newer than top,
-// the newest entry shown when the refresh was sent.
-export const leavesGap = (page: Timeline, top: number) => page.next_cursor !== null && page.entries.every((e) => e.id > top);
-
-// Merges a fresh first page into the shown entries (see leavesGap for top; removed: ids deleted in this tab).
-// Normally every shown entry stays, including older pages from "load more" and entries removed elsewhere (an action
-// on them says "entry not found"), and the cursor stays. On a gap, only shown entries newer than the page's end stay
-// and the cursor moves to it, as on a first load, so "load more" skips nothing.
+// Merges a fresh first page into the feed. top is the newest id of the first page fetched before (-Infinity before
+// any): everything from there down to the cursor is loaded. If the fresh page is all newer than top and has more after
+// it, entries may be missing between them, so the cursor moves to the fresh page's end and "load more" fills the hole,
+// passing through the entries already shown. Otherwise the fresh page joins the loaded range and the cursor stays,
+// or clears if the fresh page reaches the end.
 export function mergeFirstPage(feed: Feed, page: Timeline, top: number, removed: ReadonlySet<number>): Feed {
-  if (leavesGap(page, top)) {
-    const end = page.next_cursor!;
-    return { entries: union(page.entries, feed.entries.filter((e) => e.id > end), removed), cursor: end };
-  }
-  return {
-    entries: union(page.entries, feed.entries, removed),
-    cursor: page.next_cursor === null || feed.cursor === null ? null : Math.min(feed.cursor, page.next_cursor),
-  };
+  const entries = union(page.entries, feed.entries, removed);
+  const gap = page.next_cursor !== null && page.entries.every((e) => e.id > top);
+  if (gap) return { entries, cursor: page.next_cursor };
+  // feed.cursor null: everything older was loaded already.
+  if (page.next_cursor === null || feed.cursor === null) return { entries, cursor: null };
+  return { entries, cursor: Math.min(feed.cursor, page.next_cursor) };
 }
 
 // The timeline page: compose, then every entry with edit and delete.
@@ -67,54 +63,41 @@ export default function AdminTimeline({ send, expire, profile, loadProfile, acti
   const focusAt = useRef<number | null>(null);
   // Ids deleted in this tab, so a page fetched before the delete cannot bring one back.
   const removed = useRef(new Set<number>());
-  // Bumped when a refresh moves the cursor, so a "load more" sent with the old cursor is dropped.
-  const generation = useRef(0);
+  // The newest id of the first pages fetched so far; -Infinity (Math.max of nothing) before any.
+  const firstTop = useRef(-Infinity);
 
-  // Appends one older page, unless a refresh moved the cursor while it loaded.
+  // Merges one older page in. Its cursor is taken only if the feed's is still the one it was sent with: a refresh
+  // that found a gap meanwhile moved the cursor up, and the hole above stays to be loaded.
   const page = async (before: number, signal?: AbortSignal) => {
-    const sent = generation.current;
     const r = await send<Timeline>("GET", `/api/timeline?before=${before}`, undefined, signal);
-    if (generation.current !== sent) return "stale";
     if (!r.ok) return r;
     setFeed((f) => ({
-      entries: [...f.entries, ...r.data.entries.filter((e) => !removed.current.has(e.id) && !f.entries.some((p) => p.id === e.id))],
-      cursor: r.data.next_cursor,
+      entries: union(r.data.entries, f.entries, removed.current),
+      cursor: f.cursor === before ? r.data.next_cursor : f.cursor,
     }));
     return r;
   };
 
-  // The first page. quiet: once a first page has loaded, a refresh keeps the shown entries until the new page
-  // arrives and then merges it in (mergeFirstPage), so no loading flash and no lost edit, draft or older page.
+  // The first page, merged in (mergeFirstPage). quiet: once the list shows, a refresh keeps it, with no loading line,
+  // until the new page arrives, and a failure leaves it and "load more" in place under the error.
   const first = async () => {
-    const quiet = now !== null;
-    const top = Math.max(...entries.map((e) => e.id));
+    const quiet = list === "ok";
+    const top = firstTop.current;
     if (!quiet) setList("loading");
     const [r, p] = await loadRun((signal) =>
       Promise.all([send<Timeline>("GET", "/api/timeline", undefined, signal), loadProfile()]),
     );
     if (r.ok) {
       const data = r.data;
-      if (quiet && leavesGap(data, top)) generation.current++;
+      firstTop.current = Math.max(top, ...data.entries.map((e) => e.id));
       setNow(data.now);
-      setFeed((f) =>
-        quiet
-          ? mergeFirstPage(f, data, top, removed.current)
-          : // Entries posted while the first page loaded stay on top.
-            {
-              entries: [...f.entries, ...data.entries.filter((e) => !removed.current.has(e.id) && !f.entries.some((p) => p.id === e.id))],
-              cursor: data.next_cursor,
-            },
-      );
+      setFeed((f) => mergeFirstPage(f, data, top, removed.current));
     }
     const failed = [r, p].find((x) => !x.ok);
-    if (quiet) return setRefreshError(failed && !failed.ok ? failed.message : "");
-    if (failed && !failed.ok) {
-      setListError(failed.message);
-      setList("failed");
-      return;
-    }
-    setListError("");
-    setList("ok");
+    const message = failed && !failed.ok ? failed.message : "";
+    if (quiet) return setRefreshError(message);
+    setListError(message);
+    setList(failed ? "failed" : "ok");
   };
 
   // Each time the page is shown, since the tweet CLI and other tabs add and change entries while it is hidden.
@@ -135,7 +118,6 @@ export default function AdminTimeline({ send, expire, profile, loadProfile, acti
       setStatus("loading");
       return page(cursor, signal);
     });
-    if (r === "stale") return setStatus("");
     setListError(r.ok ? "" : r.message);
     setStatus(r.ok ? `${r.data.entries.length} more loaded` : r.message);
   };

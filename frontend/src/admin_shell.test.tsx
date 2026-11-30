@@ -216,36 +216,46 @@ test("the overview count is current after a post and a delete on the timeline pa
   expect(count()).toBe("timeline1 entry");
 });
 
-// The timeline answers with whatever entries currently holds (or fails while fail is set), and holds its answer while
-// gate is set. Post, edit and delete answer as the server would.
+// The timeline answers its first page from entries and cursor (or fails while fail is set), and older pages from
+// older[before]. Post, edit and delete answer as the server would. hold("first") or hold("more") holds those answers.
 function liveTimeline(first: unknown[]) {
   const state = {
     entries: first,
     cursor: null as number | null,
     fail: false,
-    gate: undefined as Promise<void> | undefined,
+    profileFail: false,
+    older: {} as Record<number, { entries: unknown[]; next_cursor: number | null }>,
+    gates: {} as Record<"first" | "more", Promise<void> | undefined>,
     posted: undefined as unknown,
     saved: undefined as unknown,
   };
   const base = server();
+  const now = "2026-01-03T00:00:00Z";
   const fetch = vi.fn(async (url: string, init?: RequestInit) => {
     if (url === "/api/timeline") {
       // Read before waiting: the answer is what the server had when the request arrived.
       const [entries, cursor, fail] = [state.entries, state.cursor, state.fail];
-      await state.gate;
-      return fail ? bad(503) : ok({ entries, next_cursor: cursor, now: "2026-01-03T00:00:00Z" });
+      await state.gates.first;
+      return fail ? bad(503) : ok({ entries, next_cursor: cursor, now });
     }
+    if (url.startsWith("/api/timeline?before=")) {
+      const page = state.older[Number(url.split("=")[1])] ?? { entries: [], next_cursor: null };
+      await state.gates.more;
+      return ok({ ...page, now });
+    }
+    if (url === "/api/profile" && state.profileFail) return bad(503);
     if (url === "/api/admin/timeline" && init?.method === "POST") return ok(state.posted);
     if (url.startsWith("/api/admin/timeline/") && init?.method === "DELETE") return { ok: true, status: 204, headers: new Headers(), json: () => Promise.reject() };
     if (url === "/api/admin/timeline/1" && init?.method === "PATCH") return ok(state.saved);
     if (url === "/api/admin/timeline/1" && init?.method === "GET") return ok({ ...entry, body_markdown: "fixture markdown" });
     return base(url);
   });
-  // Holds the next timeline answers until the returned function is called.
-  const hold = () => {
+  // Holds the next answers of that kind until the returned function is called.
+  const hold = (kind: "first" | "more" = "first") => {
     let open = () => {};
-    state.gate = new Promise((resolve) => (open = resolve));
+    state.gates[kind] = new Promise((resolve) => (open = resolve));
     return async () => {
+      state.gates[kind] = undefined;
       await act(async () => open());
       for (let i = 0; i < 3; i++) await flush();
     };
@@ -260,6 +270,8 @@ const typeInto = (el: HTMLTextAreaElement, value: string) =>
     Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(el, value);
     el.dispatchEvent(new Event("input", { bubbles: true }));
   });
+const at = (id: number) => ({ ...entry, id, html: `<p>fixture ${id}</p>` });
+const button = (label: string) => visible("button").find((b) => b.textContent?.startsWith(label));
 const named = (name: string) => visible("button").find((b) => b.getAttribute("aria-label") === name)!;
 const away = async () => {
   await click(navLink("overview"));
@@ -354,6 +366,63 @@ test("a failed timeline refresh keeps the entries and load more, and shows the e
   await click(visible("button").find((b) => b.textContent?.startsWith("retry"))!);
   expect(alerts()).toHaveLength(0);
   expect(shownEntries()).toEqual(["entry-2"]);
+});
+
+test("when the profile fails on the first load, retry shows the list and load more", async () => {
+  const { state, fetch } = liveTimeline([second]);
+  state.cursor = 2;
+  state.profileFail = true;
+  await render("/admin/timeline", fetch);
+  expect(visible(".entries .admin-state [role='alert']")).toHaveLength(1);
+  state.profileFail = false;
+  await click(button("retry")!);
+  expect(visible(".entries .admin-state [role='alert']")).toHaveLength(0);
+  expect(shownEntries()).toEqual(["entry-2"]);
+  expect(button("load more")).toBeDefined();
+});
+
+test("a refresh past a gap keeps the older entries and an open edit, and load more fills the gap in order", async () => {
+  const { state, fetch } = liveTimeline([at(11), at(10)]);
+  state.cursor = 10;
+  state.older[10] = { entries: [entry], next_cursor: null };
+  await render("/admin/timeline", fetch);
+  await click(button("load more")!);
+  expect(shownEntries()).toEqual(["entry-11", "entry-10", "entry-1"]);
+  expect(button("load more")).toBeUndefined();
+  await click(named("edit entry 1"));
+  await typeInto(visible('[aria-label="edit entry 1"]')[0] as HTMLTextAreaElement, "unsaved edit");
+  // More than a page was posted elsewhere: the fresh first page ends above everything shown.
+  [state.entries, state.cursor] = [[at(30), at(29)], 29];
+  await away();
+  expect(shownEntries()).toEqual(["entry-30", "entry-29", "entry-11", "entry-10", "entry-1"]);
+  expect((visible('[aria-label="edit entry 1"]')[0] as HTMLTextAreaElement).value).toBe("unsaved edit");
+  state.older[29] = { entries: [at(13), at(12), at(11)], next_cursor: 11 };
+  state.older[11] = { entries: [at(10), entry], next_cursor: null };
+  await click(button("load more")!);
+  expect(shownEntries()).toEqual(["entry-30", "entry-29", "entry-13", "entry-12", "entry-11", "entry-10", "entry-1"]);
+  await click(button("load more")!);
+  expect(button("load more")).toBeUndefined();
+  expect((visible('[aria-label="edit entry 1"]')[0] as HTMLTextAreaElement).value).toBe("unsaved edit");
+});
+
+test("a load more answered after a refresh found a gap keeps the gap loadable", async () => {
+  const { state, fetch, hold } = liveTimeline([at(11), at(10)]);
+  state.cursor = 10;
+  state.older[10] = { entries: [entry], next_cursor: null };
+  await render("/admin/timeline", fetch);
+  const release = hold("more");
+  await click(button("load more")!);
+  [state.entries, state.cursor] = [[at(30), at(29)], 29];
+  await away();
+  await release();
+  expect(shownEntries()).toEqual(["entry-30", "entry-29", "entry-11", "entry-10", "entry-1"]);
+  state.older[29] = { entries: [at(12), at(11)], next_cursor: 11 };
+  state.older[11] = { entries: [at(10), entry], next_cursor: null };
+  await click(button("load more")!);
+  expect(fetch.mock.calls.map(([url]) => url).filter((url) => url.startsWith("/api/timeline?"))).toEqual(["/api/timeline?before=10", "/api/timeline?before=29"]);
+  expect(shownEntries()).toEqual(["entry-30", "entry-29", "entry-12", "entry-11", "entry-10", "entry-1"]);
+  await click(button("load more")!);
+  expect(button("load more")).toBeUndefined();
 });
 
 // Each overview request waits until the test answers it with a count.

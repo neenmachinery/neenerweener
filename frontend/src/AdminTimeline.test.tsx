@@ -8,7 +8,7 @@ const entry = (id: number, body = `entry ${id}`, edited_at: string | null = null
 const page = (entries: Entry[], next_cursor: number | null) => ({ entries, next_cursor, now: "2026-01-03T00:00:00Z" });
 const ids = (entries: Entry[]) => entries.map((e) => e.id);
 const none = new Set<number>();
-// top: the newest entry shown when the refresh was sent.
+// top: the newest id of the first pages fetched before; by default the newest shown.
 const merge = (entries: Entry[], cursor: number | null, fresh: Entry[], next: number | null, removed = none, top = Math.max(...ids(entries))) =>
   mergeFirstPage({ entries, cursor }, page(fresh, next), top, removed);
 
@@ -53,17 +53,17 @@ test("everything loaded stays loaded", () => {
   expect(merged.cursor).toBeNull();
 });
 
-test("a fresh page all newer than what was shown, with more after it, moves the cursor to its end so none are skipped", () => {
+test("a fresh page all newer than top, with more after it, keeps what is shown and moves the cursor to its end", () => {
   const merged = merge([entry(2), entry(1)], null, [entry(9), entry(8)], 8);
-  expect(ids(merged.entries)).toEqual([9, 8]);
+  expect(ids(merged.entries)).toEqual([9, 8, 2, 1]);
   expect(merged.cursor).toBe(8);
 });
 
-test("the gap check uses what was shown when the refresh was sent, and keeps a post made since", () => {
-  // Shown [5, 4, 3] when sent; 20 was posted here since; the answer is [15..10] with more after it.
-  const fresh = [15, 14, 13, 12, 11, 10].map((id) => entry(id));
-  const merged = merge([entry(20), entry(5), entry(4), entry(3)], 3, fresh, 10, none, 5);
-  expect(ids(merged.entries)).toEqual([20, 15, 14, 13, 12, 11, 10]);
+test("the gap check uses the last first page, not entries posted here", () => {
+  // The last first page started at 5; 31 was posted here; the answer is [31, 15..10] with more after it.
+  const fresh = [31, 15, 14, 13, 12, 11, 10].map((id) => entry(id));
+  const merged = merge([entry(31), entry(5), entry(4), entry(3)], 3, fresh, 10, none, 5);
+  expect(ids(merged.entries)).toEqual([31, 15, 14, 13, 12, 11, 10, 5, 4, 3]);
   expect(merged.cursor).toBe(10);
 });
 
