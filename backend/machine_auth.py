@@ -36,6 +36,7 @@ from sqlalchemy import (
     text,
     update,
 )
+from sqlalchemy.sql.elements import ColumnElement
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.engine import Engine
 
@@ -63,8 +64,6 @@ CHALLENGE_GLOBAL_LIMIT = 300
 # Each ADMIN_SSH_KEYS fingerprint has its own bucket (tagged by fingerprint_key), so
 # other traffic cannot exhaust the challenges the `tweet` CLI needs.
 CHALLENGE_ADMIN_KEY_LIMIT = 300
-# Marks a limit whose column must be NULL (events outside every per-key bucket).
-_IS_NULL = object()
 MAX_REQUEST_BYTES = 16_384
 ARMORED_SIGNATURE = re.compile(
     r"\A-----BEGIN SSH SIGNATURE-----\n"
@@ -378,17 +377,31 @@ def _message(
     )
 
 
-def _exchange_limits(
-    ip_key: bytes | None, fingerprint_key: bytes | None
-) -> tuple[tuple[str | None, bytes | None, int], ...]:
+RateLimits = tuple[tuple["ColumnElement[bool] | None", int], ...]
+
+
+def _exchange_limits(ip_key: bytes | None, fingerprint_key: bytes | None) -> RateLimits:
+    """Failures count per (client IP, fingerprint), never per fingerprint alone, so other
+    IPs' failures cannot lock a key out; the per-IP and global caps bound verify work."""
+    events = machine_auth_events.c
     global_limit = (
         EXCHANGE_GLOBAL_FAILURE_LIMIT if ip_key else NO_IP_EXCHANGE_GLOBAL_FAILURE_LIMIT
     )
-    return (
-        ("ip_key", ip_key, 5),
-        ("fingerprint_key", fingerprint_key, 5),
-        (None, None, global_limit),
-    )
+    limits: list[tuple[ColumnElement[bool] | None, int]] = [(None, global_limit)]
+    if ip_key is not None:
+        limits.append((events.ip_key == ip_key, 5))
+    if fingerprint_key is not None:
+        # Requests without a client IP share one bucket per fingerprint.
+        limits.append(
+            (
+                and_(
+                    events.ip_key.is_not_distinct_from(ip_key),
+                    events.fingerprint_key == fingerprint_key,
+                ),
+                5,
+            )
+        )
+    return tuple(limits)
 
 
 class MachineAuthStore:
@@ -418,17 +431,23 @@ class MachineAuthStore:
             if known
             else None
         )
+        fingerprint_column = machine_auth_events.c.fingerprint_key
         global_limit = (
-            ("fingerprint_key", fingerprint_key, CHALLENGE_ADMIN_KEY_LIMIT)
+            (fingerprint_column == fingerprint_key, CHALLENGE_ADMIN_KEY_LIMIT)
             if known
-            else ("fingerprint_key", _IS_NULL, CHALLENGE_GLOBAL_LIMIT)
+            else (fingerprint_column.is_(None), CHALLENGE_GLOBAL_LIMIT)
         )
         with self.engine.begin() as connection:
             self._lock(connection)
             retry = self._retry_after(
                 connection,
                 "challenge",
-                (("ip_key", ip_key, CHALLENGE_IP_LIMIT), global_limit),
+                (
+                    ((machine_auth_events.c.ip_key == ip_key, CHALLENGE_IP_LIMIT),)
+                    if ip_key is not None
+                    else ()
+                )
+                + (global_limit,),
                 now,
                 RATE_WINDOW_MINUTES,
             )
@@ -504,6 +523,19 @@ class MachineAuthStore:
             )
             if retry:
                 raise Throttled(retry)
+            # Reserve the attempt as a failure under the same lock as the check, so
+            # concurrent requests cannot all pass the limit before any of them is
+            # counted. A successful exchange deletes it below.
+            pending_failure_id = connection.execute(
+                insert(machine_auth_events)
+                .values(
+                    event="exchange_failure",
+                    ip_key=ip_key,
+                    fingerprint_key=fingerprint_key,
+                )
+                .returning(machine_auth_events.c.id)
+            ).scalar_one()
+            self._cleanup(connection, now)
         key = config.keys.get(fingerprint or "")
         valid = bool(
             row
@@ -522,7 +554,6 @@ class MachineAuthStore:
             )
             valid = _verify_signature(message.encode(), signature, key)
         if not valid:
-            self._record_failure(ip_key, fingerprint_key, now)
             raise InvalidProof
 
         access_token = secrets.token_urlsafe(32)
@@ -550,11 +581,11 @@ class MachineAuthStore:
                     expires_at=expires_at,
                 )
             )
-            clear_failures = machine_auth_events.c.fingerprint_key == fingerprint_key
-            if ip_key is not None:
-                clear_failures = clear_failures | (
-                    machine_auth_events.c.ip_key == ip_key
-                )
+            # Clear only this (client IP, fingerprint) bucket; other pairs' failures must remain.
+            clear_failures = (machine_auth_events.c.id == pending_failure_id) | and_(
+                machine_auth_events.c.ip_key.is_not_distinct_from(ip_key),
+                machine_auth_events.c.fingerprint_key == fingerprint_key,
+            )
             connection.execute(
                 delete(machine_auth_events).where(
                     and_(
@@ -600,7 +631,7 @@ class MachineAuthStore:
             retry = self._retry_after(
                 connection,
                 event,
-                (("fingerprint_key", fingerprint_key, limit),),
+                ((machine_auth_events.c.fingerprint_key == fingerprint_key, limit),),
                 now,
                 60,
             )
@@ -613,29 +644,6 @@ class MachineAuthStore:
             )
             return None
 
-    def _record_failure(
-        self, ip_key: bytes | None, fingerprint_key: bytes | None, now: datetime
-    ) -> None:
-        with self.engine.begin() as connection:
-            self._lock(connection)
-            retry = self._retry_after(
-                connection,
-                "exchange_failure",
-                _exchange_limits(ip_key, fingerprint_key),
-                now,
-                15,
-            )
-            if retry is not None:
-                raise Throttled(retry)
-            connection.execute(
-                insert(machine_auth_events).values(
-                    event="exchange_failure",
-                    ip_key=ip_key,
-                    fingerprint_key=fingerprint_key,
-                )
-            )
-            self._cleanup(connection, now)
-
     @staticmethod
     def _lock(connection) -> None:
         connection.execute(text("SELECT pg_advisory_xact_lock(843921771)"))
@@ -644,22 +652,19 @@ class MachineAuthStore:
     def _retry_after(
         connection,
         event: str,
-        limits: tuple[tuple[str | None, bytes | object | None, int], ...],
+        limits: RateLimits,
         now: datetime,
         window_minutes: int,
     ) -> int | None:
         cutoff = now - timedelta(minutes=window_minutes)
         relevant: datetime | None = None
-        for column, value, limit in limits:
-            if column is not None and value is None:
-                continue
+        for condition, limit in limits:
             query = select(machine_auth_events.c.occurred_at).where(
                 machine_auth_events.c.event == event,
                 machine_auth_events.c.occurred_at > cutoff,
             )
-            if column:
-                field = getattr(machine_auth_events.c, column)
-                query = query.where(field.is_(None) if value is _IS_NULL else field == value)
+            if condition is not None:
+                query = query.where(condition)
             rows = (
                 connection.execute(
                     query.order_by(machine_auth_events.c.occurred_at.desc()).limit(
