@@ -598,6 +598,26 @@ function PostPage({ slug }: { slug: string }) {
       );
     }
   }, [data]);
+  useEffect(() => {
+    if (!data) return;
+    // createRoot replaces the server markup the browser already matched to the URL's #fragment, so the new nodes
+    // are not :target, a note's <details> the browser opened is closed again, and the scroll may be off. Redo that
+    // here; .is-target stands in for :target in the CSS. hashchange keeps .is-target on the current fragment only.
+    const show = (scroll: boolean) => {
+      const root = body.current;
+      if (!root) return;
+      root.querySelectorAll(".is-target").forEach((el) => el.classList.remove("is-target"));
+      const el = fragmentTarget(root);
+      if (!el) return;
+      el.classList.add("is-target");
+      for (let d = el.closest("details"); d; d = d.parentElement?.closest("details") ?? null) d.open = true;
+      if (scroll) el.scrollIntoView();
+    };
+    show(true);
+    const onHash = () => show(false);
+    addEventListener("hashchange", onHash);
+    return () => removeEventListener("hashchange", onHash);
+  }, [data]);
   const back = <Back href="/" />;
   if (error)
     return (
@@ -623,6 +643,23 @@ function PostPage({ slug }: { slug: string }) {
       <div ref={body} dangerouslySetInnerHTML={{ __html: data.html }} />
     </article>
   );
+}
+
+// The element in `root` the URL's #fragment names, as the browser finds it: the raw id, then the percent-decoded one.
+function fragmentTarget(root: HTMLElement) {
+  const raw = location.hash.slice(1);
+  if (!raw) return null;
+  let decoded = raw;
+  try {
+    decoded = decodeURIComponent(raw);
+  } catch {
+    // a malformed escape: only the raw id can match
+  }
+  for (const id of [raw, decoded]) {
+    const el = document.getElementById(id);
+    if (el && root.contains(el)) return el;
+  }
+  return null;
 }
 
 // Wraps a post code block so a "copy" button can sit in its corner. Its reset timers go into `timers`.

@@ -110,3 +110,76 @@ test.each([
     clear.mockRestore();
   }
 });
+
+// Annotated post markup as backend/annotations.py renders it: a sidenote inside the .ann span, a narrow <details> note.
+const annotated = {
+  page: { kind: "post", slug: "hello" },
+  "/api/posts/hello": {
+    slug: "hello", title: "hello", excerpt: null, tags: [], draft: false,
+    html:
+      '<p><span class="ann" id="ann-3"><mark>x</mark><sup class="ann-ref-wide"><a href="#note-3-narrow">3</a></sup>' +
+      '<span class="sidenote" id="note-3" role="note"><span class="sidenote-text">n</span></span></span></p>' +
+      '<details class="ann-note" id="note-3-narrow"><summary>note 3</summary><p>n</p></details>',
+  },
+};
+
+// createRoot replaced the server nodes the browser matched to the fragment, so without PostPage redoing it there is
+// no .is-target, the <details> stays closed and nothing scrolls. jsdom has no scrollIntoView, so it is stubbed.
+test.each([
+  ["#note-3", "#note-3"],
+  ["#ann-3", "#ann-3"],
+  ["#note-3-narrow", "#note-3-narrow"],
+])("loading a post at %s marks that element as the target and scrolls to it", async (hash, selector) => {
+  const scroll = vi.fn();
+  Element.prototype.scrollIntoView = scroll;
+  try {
+    await render(`/posts/hello${hash}`, annotated);
+    expect([...document.querySelectorAll(".is-target")].map((el) => "#" + el.id)).toEqual([selector]);
+    expect(scroll.mock.contexts).toContain(document.querySelector(selector));
+  } finally {
+    delete (Element.prototype as { scrollIntoView?: unknown }).scrollIntoView;
+  }
+});
+
+test("loading a post at a narrow note's fragment opens its details", async () => {
+  Element.prototype.scrollIntoView = vi.fn();
+  try {
+    await render("/posts/hello#note-3-narrow", annotated);
+    expect(document.querySelector<HTMLDetailsElement>("#note-3-narrow")!.open).toBe(true);
+  } finally {
+    delete (Element.prototype as { scrollIntoView?: unknown }).scrollIntoView;
+  }
+});
+
+test("a post fragment that names nothing in the post marks nothing", async () => {
+  Element.prototype.scrollIntoView = vi.fn();
+  try {
+    await render("/posts/hello#nowhere", annotated);
+    expect(document.querySelector(".is-target")).toBeNull();
+    expect(document.querySelector<HTMLDetailsElement>("#note-3-narrow")!.open).toBe(false);
+  } finally {
+    delete (Element.prototype as { scrollIntoView?: unknown }).scrollIntoView;
+  }
+});
+
+test("a hash change moves the target mark off the loaded fragment", async () => {
+  Element.prototype.scrollIntoView = vi.fn();
+  try {
+    await render("/posts/hello#note-3", annotated);
+    history.replaceState(null, "", "/posts/hello#note-3-narrow");
+    act(() => {
+      dispatchEvent(new HashChangeEvent("hashchange"));
+    });
+    expect([...document.querySelectorAll(".is-target")].map((el) => el.id)).toEqual(["note-3-narrow"]);
+  } finally {
+    delete (Element.prototype as { scrollIntoView?: unknown }).scrollIntoView;
+  }
+});
+
+test("the annotation highlight treats .is-target as :target", async () => {
+  const fs = "node:fs";
+  const css: string = (await import(/* @vite-ignore */ fs)).readFileSync("src/index.css", "utf8");
+  const rules = css.split("\n").filter((line) => line.startsWith(".ann:is("));
+  expect(rules.length).toBeGreaterThan(0);
+  for (const rule of rules) expect(rule).toContain(":has(:is(:target, .is-target))");
+});
