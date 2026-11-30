@@ -180,6 +180,26 @@ test("a failed overview count shows the error and retry loads it again", async (
   expect(visible(".admin-links a").map((a) => a.textContent)[0]).toBe("timeline2 entries");
 });
 
+test("a failed overview refresh keeps the shown count with the error, and a later success clears it", async () => {
+  let fail = false;
+  let n = 2;
+  await render("/admin", server({ count: () => (fail ? bad(503) : ok({ entry_count: n })) }));
+  const count = () => visible(".admin-links a")[0]?.textContent;
+  const alerts = () => visible('[role="alert"]').map((p) => p.textContent);
+  expect(count()).toBe("timeline2 entries");
+  fail = true;
+  await click(navLink("timeline"));
+  await click(navLink("overview"));
+  expect(count()).toBe("timeline2 entries");
+  expect(alerts()).toContain("unavailable, try again");
+  fail = false;
+  n = 3;
+  await click(navLink("timeline"));
+  await click(navLink("overview"));
+  expect(count()).toBe("timeline3 entries");
+  expect(alerts()).not.toContain("unavailable, try again");
+});
+
 test("the overview count is current after a post and a delete on the timeline page", async () => {
   let n = 1;
   let gate: Promise<void> | undefined;
