@@ -340,7 +340,7 @@ function EditForm({
       setText={setText}
       busy={saving}
       error={error}
-      onSubmit={() => images.uploading || onSave({ body_markdown: text, attachments: images.payload() })}
+      onSubmit={() => images.uploading || images.failed || onSave({ body_markdown: text, attachments: images.payload() })}
       onCancel={onCancel}
       cancelName={`cancel edit entry ${entry.id}`}
       escapeOff={images.uploading}
@@ -350,7 +350,7 @@ function EditForm({
       <Button
         type="submit"
         busy={saving}
-        off={!hasText(text) || images.uploading || locked}
+        off={!hasText(text) || images.uploading || images.failed || locked}
         label="save"
         busyLabel="saving"
         name={`save entry ${entry.id}`}

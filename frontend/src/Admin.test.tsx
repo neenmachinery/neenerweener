@@ -455,6 +455,42 @@ test("remove drops a row and revokes its preview", async () => {
   expect(JSON.parse(post?.[1]?.body as string).attachments).toEqual([{ id: "id-1", alt: "" }]);
 });
 
+test("a 401 on upload keeps the row as upload failed; after logging in again it blocks post until removed", async () => {
+  previews();
+  const fetch = vi.fn(async (url: string) => {
+    if (url === "/api/admin/session") return ok(session);
+    if (url === "/api/timeline") return ok({ entries: [], next_cursor: null, now });
+    if (url === "/api/admin/media") return bad(401, "authentication required");
+    if (url === "/api/admin/timeline") return ok(json(9, "after login"));
+    return ok({});
+  });
+  await render(fetch);
+  pick([png("a")]);
+  input(".attachment input", "typed alt");
+  await flush();
+  const password = input("#password", "secret");
+  submit(password.form!);
+  await flush();
+  await flush();
+  expect(fetch.mock.calls.some(([url]) => url === "/api/admin/login")).toBe(true);
+  expect(rows()).toHaveLength(1);
+  expect(rows()[0].textContent).toContain("upload failed");
+  expect(document.querySelector<HTMLInputElement>(".attachment input")!.value).toBe("typed alt");
+  expect(document.querySelector("#compose-files-status")?.textContent).toBe("");
+  const box = input('[aria-label="new entry"]', "after login");
+  expect(postButton().getAttribute("aria-disabled")).toBe("true");
+  submit(box.form!);
+  await flush();
+  expect(fetch.mock.calls.filter(([url]) => url === "/api/admin/timeline")).toHaveLength(0);
+  click("remove");
+  expect(rows()).toHaveLength(0);
+  expect(postButton().getAttribute("aria-disabled")).toBe("false");
+  click("post");
+  await flush();
+  const post = fetch.mock.calls.find(([url]) => url === "/api/admin/timeline");
+  expect(JSON.parse(post?.[1]?.body as string)).toEqual({ body_markdown: "after login" });
+});
+
 test("post is disabled while an image is uploading", async () => {
   previews();
   let release!: () => void;

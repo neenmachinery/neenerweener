@@ -37,7 +37,7 @@ export default function TimelineComposer({
   }, [expired]);
   const images = useAttachments(onExpired);
   // An entry needs text; images go only once uploaded.
-  const valid = hasText(text) && !images.uploading && !expired;
+  const valid = hasText(text) && !images.uploading && !images.failed && !expired;
   const n = length(text);
 
   const post = async () => {

@@ -1349,7 +1349,8 @@ main.admin-shell:has(> .admin-content > .admin-page:not([hidden]) .post-editor) 
   outline-offset: 2px;
 }
 
-.attachments input:disabled + label.button {
+.attachments input:disabled + label.button,
+.attachments input[aria-disabled="true"] + label.button {
   opacity: 0.5;
   cursor: default;
 }

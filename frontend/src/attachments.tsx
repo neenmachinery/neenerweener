@@ -7,7 +7,8 @@ import type { Media } from "./timelineTypes";
 // Admin only (lazy chunks). The server decides type and size; the client checks only the count.
 
 export const MAX_IMAGES = 4;
-type Item = { key: number; url: string; id: string | null; alt: string };
+// failed: the upload got a 401. The row and its alt text stay, never sent, until removed.
+type Item = { key: number; url: string; id: string | null; alt: string; failed?: boolean };
 
 export function useAttachments(onExpired: () => void, initial: Media[] = []) {
   const [items, setItems] = useState<Item[]>(() =>
@@ -39,8 +40,11 @@ export function useAttachments(onExpired: () => void, initial: Media[] = []) {
     const { signal } = life.current;
     const r = await uploadMedia(file, signal);
     if (signal.aborted) return;
-    // A 401 keeps the row and its alt text: the form locks, and an id-less row is never sent.
-    if (!r.ok && r.status === 401) return onExpired();
+    // A 401 keeps the row and its alt text, marked failed: it blocks sending until removed.
+    if (!r.ok && r.status === 401) {
+      setItems((prev) => prev.map((item) => (item.key === key ? { ...item, failed: true } : item)));
+      return onExpired();
+    }
     if (!r.ok) {
       drop(key);
       return setError(r.message);
@@ -72,7 +76,9 @@ export function useAttachments(onExpired: () => void, initial: Media[] = []) {
     remove: drop,
     clear,
     setAlt: (key: number, alt: string) => setItems((prev) => prev.map((item) => (item.key === key ? { ...item, alt } : item))),
-    uploading: items.some((item) => item.id === null),
+    uploading: items.some((item) => item.id === null && !item.failed),
+    // A failed row blocks sending, like an upload in flight; remove clears it.
+    failed: items.some((item) => item.failed),
     // In the order shown; an empty alt goes as "".
     payload: (): Attachment[] => items.map((item) => ({ id: item.id!, alt: item.alt })),
   };
@@ -84,6 +90,7 @@ export function Attachments({ state, busy, id }: { state: ReturnType<typeof useA
       {state.items.map((item, i) => (
         <div key={item.key} className="attachment">
           <img src={item.url} alt="" />
+          {item.failed && <span className="error">upload failed</span>}
           <label>
             alt text
             <input value={item.alt} readOnly={busy} onChange={(e) => state.setAlt(item.key, e.target.value)} />

@@ -555,6 +555,7 @@ test("an upload failure shows the server's detail; a 401 on upload keeps the tex
   expect(textarea()!.value).toBe("draft");
   expect(textarea()!.readOnly).toBe(true);
   expect(rows()).toHaveLength(1);
+  expect(rows()[0].textContent).toContain("upload failed");
   const altInput = document.querySelector<HTMLInputElement>("form .attachment input")!;
   expect(altInput.value).toBe("typed alt");
   expect(altInput.readOnly).toBe(true);
@@ -564,6 +565,12 @@ test("an upload failure shows the server's detail; a 401 on upload keeps the tex
   const field = document.querySelector<HTMLInputElement>("#compose-files")!;
   expect(field.getAttribute("aria-disabled")).toBe("true");
   expect(tweet()!.getAttribute("aria-disabled")).toBe("true");
+  // Clicking the locked input or its label opens no picker.
+  for (const el of [field, document.querySelector('label[for="compose-files"]')!]) {
+    const click = new MouseEvent("click", { bubbles: true, cancelable: true });
+    act(() => void el.dispatchEvent(click));
+    expect(click.defaultPrevented).toBe(true);
+  }
   // A pick after expiry uploads nothing.
   pick([png("late")]);
   await settle();
