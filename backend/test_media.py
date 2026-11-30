@@ -459,20 +459,85 @@ def test_s3_store_maps_put_get_delete_to_the_bucket():
     from botocore.stub import Stubber
 
     store = S3MediaStore(MediaConfig(**MEDIA_ENV))
-    with Stubber(store.client) as stub:
-        stub.add_response(
+    with Stubber(store.client) as writes, Stubber(store.read_client) as reads:
+        writes.add_response(
             "put_object", {}, {"Bucket": "fake-bucket", "Key": "media/x/lg.webp", "Body": b"bytes", "ContentType": "image/webp"}
         )
-        stub.add_response(
+        reads.add_response(
             "get_object",
             {"Body": StreamingBody(io.BytesIO(b"bytes"), 5)},
             {"Bucket": "fake-bucket", "Key": "media/x/lg.webp"},
         )
-        stub.add_response("delete_object", {}, {"Bucket": "fake-bucket", "Key": "media/x/lg.webp"})
+        writes.add_response("delete_object", {}, {"Bucket": "fake-bucket", "Key": "media/x/lg.webp"})
         store.put("media/x/lg.webp", b"bytes", "image/webp")
         assert store.get("media/x/lg.webp") == b"bytes"
         store.delete("media/x/lg.webp")
-        stub.assert_no_pending_responses()
+        writes.assert_no_pending_responses()
+        reads.assert_no_pending_responses()
+
+
+def test_s3_reads_fail_fast_and_writes_stay_patient():
+    store = S3MediaStore(MediaConfig(**MEDIA_ENV))
+    reads, writes = store.read_client.meta.config, store.client.meta.config
+    assert (reads.connect_timeout, reads.read_timeout, reads.retries) == (3, 5, {"total_max_attempts": 2, "mode": "standard"})
+    assert (writes.connect_timeout, writes.read_timeout, writes.retries) == (5, 30, {"total_max_attempts": 4, "mode": "standard"})
+    for config in (reads, writes):
+        assert config.s3 == {"addressing_style": "virtual"}
+
+
+class InUseAssets(FakeAssets):
+    def is_in_use(self, asset_id):
+        return True
+
+
+@pytest.fixture
+def served(monkeypatch):
+    """The public media route over an in-memory bucket, without Postgres."""
+    store = MemoryMediaStore()
+    asset_id = uuid.uuid4()
+    store.put(f"media/{asset_id}/lg.webp", b"image", "image/webp")
+    monkeypatch.setattr(app, "media_store", store)
+    monkeypatch.setattr(app, "timeline_store", InUseAssets())
+    return TestClient(app.app), store, f"/media/{asset_id}/lg.webp"
+
+
+def test_media_reads_over_the_cap_get_503_with_retry_after_without_touching_the_bucket(served, monkeypatch, caplog):
+    client, store, path = served
+    slots = threading.BoundedSemaphore(1)
+    monkeypatch.setattr(app, "_MEDIA_READ_SLOTS", slots)
+    calls = []
+    real_get = store.get
+    store.get = lambda key: calls.append(key) or real_get(key)
+    assert slots.acquire(blocking=False)  # another request holds the only slot
+    caplog.clear()
+    busy = client.get(path)
+    assert (busy.status_code, busy.json()) == (503, {"detail": "media unavailable"})
+    assert busy.headers["retry-after"] == "5"
+    assert "immutable" not in busy.headers.get("cache-control", "")
+    assert calls == [] and "media.serve.busy" in caplog.text
+    slots.release()
+    assert client.get(path).content == b"image"
+    assert client.get(path).status_code == 200, "a finished read gives its slot back"
+
+
+def test_media_read_errors_are_503_with_retry_after_and_release_the_slot(served, monkeypatch):
+    from botocore.exceptions import ReadTimeoutError
+
+    client, store, path = served
+    monkeypatch.setattr(app, "_MEDIA_READ_SLOTS", threading.BoundedSemaphore(1))
+    bucket = S3MediaStore(MediaConfig(**MEDIA_ENV))
+
+    def slow(**_kwargs):
+        raise ReadTimeoutError(endpoint_url="https://storage.invalid")
+
+    monkeypatch.setattr(bucket.read_client, "get_object", slow)
+    monkeypatch.setattr(app, "media_store", bucket)
+    for _ in range(2):  # the second one would be "busy" if the first kept its slot
+        response = client.get(path)
+        assert (response.status_code, response.json()) == (503, {"detail": "media unavailable"})
+        assert response.headers["retry-after"] == "5"
+    monkeypatch.setattr(app, "media_store", store)
+    assert client.get(path).status_code == 200
 
 
 # Postgres-backed: real auth, rate limits, asset rows, and the sweep.
@@ -1396,7 +1461,7 @@ def test_bucket_store_maps_no_such_key_to_404_and_other_errors_to_503(author, mo
     bucket = S3MediaStore(MediaConfig(**MEDIA_ENV))
     monkeypatch.setattr(app, "media_store", bucket)
     public = TestClient(app.app)
-    with Stubber(bucket.client) as stub:
+    with Stubber(bucket.read_client) as stub:
         stub.add_client_error("get_object", "NoSuchKey", http_status_code=404)
         stub.add_client_error("get_object", "AccessDenied", "fake-secret detail", http_status_code=403)
         missing = public.get(f"/media/{asset_id}/lg.webp")

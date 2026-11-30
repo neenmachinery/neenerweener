@@ -1641,6 +1641,13 @@ app.mount("/images", StaticFiles(directory=POSTS_DIR / "images", check_dir=False
 app.include_router(code_router)
 
 
+# Public bucket reads run on the shared threadpool (40 workers); a bucket brownout must not take them all.
+# Over the cap a request gets an immediate 503 instead of queueing behind slow reads.
+MEDIA_READ_CONCURRENCY = 8
+_MEDIA_READ_SLOTS = threading.BoundedSemaphore(MEDIA_READ_CONCURRENCY)
+MEDIA_RETRY_AFTER = {"Retry-After": "5"}
+
+
 @app.api_route("/media/{asset_id}/{variant}", methods=["GET", "HEAD"])
 def get_media(asset_id: str, variant: str, request: Request):
     # One 404 for every miss (bad id, bad variant, unattached, deleted), so the route is no existence oracle.
@@ -1658,14 +1665,20 @@ def get_media(asset_id: str, variant: str, request: Request):
     try:
         if not assets.is_in_use(parsed):
             raise not_found
-        data = store.get(media_key(parsed, name))
+        if not _MEDIA_READ_SLOTS.acquire(blocking=False):
+            logger.warning("media.serve.busy")
+            raise HTTPException(503, "media unavailable", headers=MEDIA_RETRY_AFTER)
+        try:
+            data = store.get(media_key(parsed, name))
+        finally:
+            _MEDIA_READ_SLOTS.release()
     except HTTPException:
         raise
     except MediaNotFound:
         raise not_found from None
     except Exception as exc:
         logger.warning("media.serve.unavailable: %s", type(exc).__name__)
-        raise HTTPException(503, "media unavailable") from exc
+        raise HTTPException(503, "media unavailable", headers=MEDIA_RETRY_AFTER) from exc
     headers = {"Cache-Control": "public, max-age=31536000, immutable", "Content-Length": str(len(data))}
     # shortcut: HEAD still reads the object to know its length; add a store head() if HEAD traffic matters.
     return Response(b"" if request.method == "HEAD" else data, media_type=CONTENT_TYPE, headers=headers)
