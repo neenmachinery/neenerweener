@@ -781,6 +781,26 @@ def test_successful_exchange_clears_ip_and_fingerprint_failures(machine_app):
     assert failures == []
 
 
+# Failures for one key from many other IPs; above the old per-fingerprint limit of 5.
+OTHER_IP_FAILURES = 100
+
+
+def _fill_other_ip_failures(store, secret, fingerprint_key, count):
+    """Insert failures for one key, one per IP (each IP under its own limits)."""
+    with store.engine.begin() as connection:
+        connection.execute(
+            insert(machine_auth_events),
+            [
+                {
+                    "event": "exchange_failure",
+                    "ip_key": rate_limit_key(secret, "ip", f"10.0.{index // 250}.{index % 250}"),
+                    "fingerprint_key": fingerprint_key,
+                }
+                for index in range(count)
+            ],
+        )
+
+
 def _exchange_failure_count(store, fingerprint_key):
     with store.engine.connect() as connection:
         return connection.scalar(
@@ -793,13 +813,18 @@ def _exchange_failure_count(store, fingerprint_key):
         )
 
 
+@pytest.mark.parametrize("other_ips_failed", [False, True])
 def test_concurrent_exchanges_cannot_exceed_the_fingerprint_verify_limit(
-    machine_app, monkeypatch
+    machine_app, monkeypatch, other_ips_failed
 ):
     _private, _public, store, secret = machine_app
     config = MachineAuthConfig.from_env()
     fingerprint = next(iter(config.keys))
     fingerprint_key = rate_limit_key(secret, "fingerprint", fingerprint)
+    prefilled = OTHER_IP_FAILURES if other_ips_failed else 0
+    if prefilled:
+        # Many failures from other IPs do not change one IP's own limits.
+        _fill_other_ip_failures(store, secret, fingerprint_key, prefilled)
     challenge = store.issue_challenge(fingerprint, "198.51.100.1", config)
     condition = threading.Condition()
     release = threading.Event()
@@ -820,12 +845,11 @@ def test_concurrent_exchanges_cannot_exceed_the_fingerprint_verify_limit(
     finished = []
 
     def exchange(index):
-        # A distinct IP per attempt, so only the per-fingerprint limit applies.
         try:
             store.exchange(
                 challenge.challenge_id,
                 WRONG_SIGNATURE,
-                f"203.0.113.{index + 1}",
+                "203.0.113.1",
                 config,
             )
             results[index] = "token"
@@ -856,9 +880,9 @@ def test_concurrent_exchanges_cannot_exceed_the_fingerprint_verify_limit(
             thread.join(20)
     assert in_flight == 5
     assert len(verifies) == 5
-    assert all(seen >= 1 for seen in verifies)
+    assert all(seen >= prefilled + 1 for seen in verifies)
     assert sorted(results) == ["invalid"] * 5 + ["throttled"] * 5
-    assert _exchange_failure_count(store, fingerprint_key) == 5
+    assert _exchange_failure_count(store, fingerprint_key) == prefilled + 5
 
 
 def test_successful_exchange_removes_its_pending_failure(machine_app, monkeypatch):
@@ -907,6 +931,173 @@ def test_unknown_challenge_still_counts_as_a_failure(machine_app):
             )
         )
     assert count == 5
+
+
+def _cli_token(client, challenge_id, signature, ip):
+    return client.post(
+        "/api/cli/auth/token",
+        headers={"X-Real-IP": ip},
+        json={"challenge_id": challenge_id, "signature": signature},
+    )
+
+
+def test_failures_from_another_ip_do_not_lock_the_key_out(machine_app):
+    private, _public, _store, _secret = machine_app
+    client = TestClient(app.app, base_url="http://127.0.0.1")
+    fingerprint = next(iter(MachineAuthConfig.from_env().keys))
+    attacker, owner = "203.0.113.1", "198.51.100.2"
+    attack = client.post(
+        "/api/cli/auth/challenge",
+        headers={"X-Real-IP": attacker},
+        json={"key_fingerprint": fingerprint},
+    ).json()
+    for _ in range(5):
+        assert _cli_token(client, attack["challenge_id"], WRONG_SIGNATURE, attacker).status_code == 401
+    assert _cli_token(client, attack["challenge_id"], WRONG_SIGNATURE, attacker).status_code == 429
+    challenge = client.post(
+        "/api/cli/auth/challenge",
+        headers={"X-Real-IP": owner},
+        json={"key_fingerprint": fingerprint},
+    ).json()
+    signature = sign(private, challenge["message"])
+    assert _cli_token(client, challenge["challenge_id"], signature, owner).status_code == 200
+
+
+def test_attacker_ip_stays_limited_for_the_fingerprint_with_a_valid_proof(machine_app):
+    private, _public, store, secret = machine_app
+    client = TestClient(app.app, base_url="http://127.0.0.1")
+    fingerprint = next(iter(MachineAuthConfig.from_env().keys))
+    attacker = "203.0.113.1"
+    challenge = client.post(
+        "/api/cli/auth/challenge",
+        headers={"X-Real-IP": attacker},
+        json={"key_fingerprint": fingerprint},
+    ).json()
+    for _ in range(5):
+        assert _cli_token(client, challenge["challenge_id"], WRONG_SIGNATURE, attacker).status_code == 401
+    # Even a valid proof from the limited IP is refused before verification.
+    signature = sign(private, challenge["message"])
+    limited = _cli_token(client, challenge["challenge_id"], signature, attacker)
+    assert limited.status_code == 429
+    assert limited.headers["Retry-After"].isdigit()
+
+
+def test_other_ips_failures_do_not_block_an_ip_under_its_own_limits(
+    machine_app, monkeypatch
+):
+    private, _public, store, secret = machine_app
+    client = TestClient(app.app, base_url="http://127.0.0.1")
+    fingerprint = next(iter(MachineAuthConfig.from_env().keys))
+    fingerprint_key = rate_limit_key(secret, "fingerprint", fingerprint)
+    limit = OTHER_IP_FAILURES
+    owner, attacker = "198.51.100.2", "203.0.113.1"
+    challenge = client.post(
+        "/api/cli/auth/challenge", json={"key_fingerprint": fingerprint}
+    ).json()
+    # The owner mistypes once, then other IPs fail for the key: 5 from one
+    # attacker IP and the rest spread over many.
+    assert _cli_token(client, challenge["challenge_id"], WRONG_SIGNATURE, owner).status_code == 401
+    for _ in range(5):
+        assert _cli_token(client, challenge["challenge_id"], WRONG_SIGNATURE, attacker).status_code == 401
+    _fill_other_ip_failures(store, secret, fingerprint_key, limit - 6)
+    assert _exchange_failure_count(store, fingerprint_key) == limit
+    real_verify = machine_auth._verify_signature
+    verifies = []
+
+    def counting_verify(*args, **kwargs):
+        verifies.append(1)
+        return real_verify(*args, **kwargs)
+
+    monkeypatch.setattr(machine_auth, "_verify_signature", counting_verify)
+    signature = sign(private, challenge["message"])
+    # The (IP, fingerprint) pair at its limit stays held, even with a valid proof.
+    held = _cli_token(client, challenge["challenge_id"], signature, attacker)
+    assert held.status_code == 429
+    assert held.headers["Retry-After"].isdigit()
+    # A fresh IP is verified; a bad proof counts toward its own limits as usual.
+    assert _cli_token(client, challenge["challenge_id"], WRONG_SIGNATURE, "198.51.100.3").status_code == 401
+    assert verifies == [1]
+    # The owner, under its own limits, gets a token despite the other failures.
+    assert _cli_token(client, challenge["challenge_id"], signature, owner).status_code == 200
+    assert verifies == [1, 1]
+
+
+def test_success_clears_only_its_own_ip_and_fingerprint_failures(machine_app):
+    private, _public, store, secret = machine_app
+    client = TestClient(app.app, base_url="http://127.0.0.1")
+    fingerprint = next(iter(MachineAuthConfig.from_env().keys))
+    fingerprint_key = rate_limit_key(secret, "fingerprint", fingerprint)
+    attacker, owner = "203.0.113.1", "198.51.100.2"
+    other_key = rate_limit_key(secret, "fingerprint", "SHA256:other")
+    with store.engine.begin() as connection:
+        connection.execute(
+            insert(machine_auth_events),
+            [
+                {
+                    "event": "exchange_failure",
+                    "ip_key": rate_limit_key(secret, "ip", attacker),
+                    "fingerprint_key": fingerprint_key,
+                }
+            ]
+            * 5
+            + [
+                {
+                    "event": "exchange_failure",
+                    "ip_key": rate_limit_key(secret, "ip", owner),
+                    "fingerprint_key": other_key,
+                }
+            ],
+        )
+    challenge = client.post(
+        "/api/cli/auth/challenge", json={"key_fingerprint": fingerprint}
+    ).json()
+    assert _cli_token(client, challenge["challenge_id"], WRONG_SIGNATURE, owner).status_code == 401
+    signature = sign(private, challenge["message"])
+    assert _cli_token(client, challenge["challenge_id"], signature, owner).status_code == 200
+    with store.engine.connect() as connection:
+        remaining = connection.execute(
+            select(machine_auth_events.c.ip_key, machine_auth_events.c.fingerprint_key).where(
+                machine_auth_events.c.event == "exchange_failure"
+            )
+        ).all()
+    # The owner's own failure for this key is gone; the attacker's and the owner's
+    # failure for another key remain.
+    assert sorted(remaining) == sorted(
+        [(rate_limit_key(secret, "ip", attacker), fingerprint_key)] * 5
+        + [(rate_limit_key(secret, "ip", owner), other_key)]
+    )
+    retry = client.post(
+        "/api/cli/auth/challenge", json={"key_fingerprint": fingerprint}
+    ).json()
+    assert _cli_token(client, retry["challenge_id"], WRONG_SIGNATURE, attacker).status_code == 429
+
+
+def test_exchange_limits_have_no_per_fingerprint_cap():
+    ip_key, fingerprint_key = b"i" * 32, b"f" * 32
+    with_ip = machine_auth._exchange_limits(ip_key, fingerprint_key)
+    without_ip = machine_auth._exchange_limits(None, fingerprint_key)
+    # Global, per IP, per (IP, fingerprint); nothing per fingerprint alone.
+    assert [limit for _clause, limit in with_ip] == [machine_auth.EXCHANGE_GLOBAL_FAILURE_LIMIT, 5, 5]
+    # Without an IP: the no-IP global and the shared no-IP pair bucket.
+    assert [limit for _clause, limit in without_ip] == [machine_auth.NO_IP_EXCHANGE_GLOBAL_FAILURE_LIMIT, 5]
+
+
+def test_requests_without_ip_share_one_pair_bucket(machine_app):
+    private, _public, store, _secret = machine_app
+    fingerprint = next(iter(MachineAuthConfig.from_env().keys))
+    config = MachineAuthConfig.from_env()
+    challenge = store.issue_challenge(fingerprint, None, config)
+    for _ in range(5):
+        with pytest.raises(InvalidProof):
+            store.exchange(challenge.challenge_id, WRONG_SIGNATURE, None, config)
+    with pytest.raises(Throttled):
+        store.exchange(
+            challenge.challenge_id, sign(private, challenge.message), None, config
+        )
+    token = store.exchange(
+        challenge.challenge_id, sign(private, challenge.message), "198.51.100.5", config
+    )
+    assert token.access_token
 
 
 def test_client_identity_real_ip_hmac_and_no_raw_ip(machine_app):
