@@ -68,3 +68,18 @@ test.each([
     vi.unstubAllGlobals();
   }
 });
+
+// The default 404 text names no kind of item: a forum item, an agent or an upload can be missing too.
+test.each([
+  ["POST", "/api/admin/media"],
+  ["POST", "/api/admin/forum/answers/7/hide"],
+  ["POST", "/api/admin/agents/x/ban"],
+])("404 from %s %s shows the generic not found", async (method, url) => {
+  vi.stubGlobal("fetch", vi.fn(async () => ({ ok: false, status: 404, headers: new Headers(), json: async () => ({ detail: "x" }) })));
+  try {
+    const r = await request(method, url, {});
+    expect(r).toMatchObject({ ok: false, status: 404, message: "not found" });
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
