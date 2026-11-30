@@ -1,7 +1,10 @@
 import asyncio
 import json
 import logging
+import os
 import re
+import subprocess
+import sys
 import threading
 import time
 from datetime import datetime, timezone
@@ -148,6 +151,78 @@ def test_lifespan_closes_stores_sequentially_off_event_loop(monkeypatch):
 
     assert [name for name, _ in close_calls] == ["timeline", "auth", "posts"]
     assert all(thread_id != loop_thread for _, thread_id in close_calls)
+
+
+def test_stores_share_one_bounded_engine():
+    # Engines connect lazily, so an unreachable URL is enough to inspect the pool app.py builds.
+    script = """
+import app
+import gc
+from sqlalchemy.engine import Engine
+stores = app._db_stores()
+assert app.shared_engine is not None and len(stores) == 9 and None not in stores
+# A store in app.py built without engine= would bring a second pool (derived engines such as
+# execution_options() copies share the parent's pool).
+pools = {id(o.pool) for o in gc.get_objects() if isinstance(o, Engine)}
+assert pools == {id(app.shared_engine.pool)}, len(pools)
+assert all(store.engine is app.shared_engine for store in stores), [type(s).__name__ for s in stores if s.engine is not app.shared_engine]
+pool = app.shared_engine.pool
+# QueuePool has no public getter for max_overflow; _max_overflow is the value create_engine received.
+assert (pool.size(), pool._max_overflow, pool.timeout()) == (10, 10, 1), (pool.size(), pool._max_overflow, pool.timeout())
+assert pool.size() + pool._max_overflow < 100
+"""
+    env = {**os.environ, "DATABASE_URL": "postgresql://nobody@127.0.0.1:9/unused_test"}
+    result = subprocess.run([sys.executable, "-c", script], cwd=Path(__file__).parent, env=env, capture_output=True, text=True, timeout=60)
+    assert result.returncode == 0, result.stderr
+
+
+def test_lifespan_stops_sweeper_before_closing_private_stores_and_disposing_shared_engine_once(monkeypatch):
+    events = []
+
+    class Engine:
+        def dispose(self):
+            events.append("dispose shared")
+
+    shared = Engine()
+
+    class SharedStore:
+        engine = shared
+
+        def close(self):
+            raise AssertionError("a store on the shared engine must not dispose it")
+
+    class PrivateStore:
+        engine = object()
+
+        def close(self):
+            events.append("close private")
+
+    stores = [SharedStore() for _ in app._db_stores()]
+    stores[2] = PrivateStore()
+    media = object()
+
+    class Sweeper:
+        def __init__(self, assets, store):
+            assert assets is stores[0] and assets.engine is shared and store is media
+
+        def start(self):
+            events.append("start sweeper")
+
+        async def stop(self):
+            events.append("join sweeper")
+
+    monkeypatch.setattr(app, "shared_engine", shared)
+    monkeypatch.setattr(app, "_db_stores", lambda: stores)
+    monkeypatch.setattr(app, "timeline_store", stores[0])
+    monkeypatch.setattr(app, "media_store", media)
+    monkeypatch.setattr(app, "MediaSweeper", Sweeper)
+
+    async def run_lifespan():
+        async with app.lifespan(app.app):
+            pass
+
+    asyncio.run(run_lifespan())
+    assert events == ["start sweeper", "join sweeper", "close private", "dispose shared"]
 
 
 def test_spa_index_symlink_blocked(tmp_path, monkeypatch):
