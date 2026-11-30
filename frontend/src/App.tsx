@@ -558,9 +558,6 @@ function PostPage({ slug }: { slug: string }) {
   const [root, setRoot] = useState<HTMLDivElement | null>(null);
   const [admin, expire] = useAdmin();
   const { run: refreshPost } = useRequest("load");
-  // The copy buttons' copiers; the buttons outlive one run of the effect below, so they share this list.
-  const copiers = useRef<Copier[]>([]);
-  useEffect(() => () => copiers.current.forEach((c) => c.stop()), []);
   useEffect(() => {
     if (!data) return;
     const diagrams = body.current?.querySelectorAll<HTMLElement>("pre.mermaid");
@@ -575,7 +572,8 @@ function PostPage({ slug }: { slug: string }) {
         mermaid.run({ nodes: diagrams });
       });
     }
-    body.current?.querySelectorAll("pre:not(.mermaid)").forEach((pre) => addCopyButton(pre, copiers.current));
+    // Stopped when this body is replaced or the page leaves; a body React keeps (StrictMode, same html) keeps its buttons.
+    const copiers = [...(body.current?.querySelectorAll("pre:not(.mermaid)") ?? [])].map(addCopyButton);
     const math = body.current?.querySelectorAll<HTMLElement>(".math");
     if (math?.length) {
       // KaTeX is large, so only posts with math load it and its CSS.
@@ -593,6 +591,7 @@ function PostPage({ slug }: { slug: string }) {
         },
       );
     }
+    return () => copiers.forEach((c) => c.stop());
   }, [data]);
   const back = <Back href="/" />;
   if (error)
@@ -622,9 +621,13 @@ function PostPage({ slug }: { slug: string }) {
   );
 }
 
-// Wraps a post code block so a "copy" button can sit in its corner. Its copier goes into `copiers`.
-function addCopyButton(pre: Element, copiers: Copier[]) {
-  if (pre.parentElement?.classList.contains("pre-wrap")) return;
+// Each wrapped code block's copier, so a second run over the same block finds the one it already has.
+const preCopiers = new WeakMap<Element, Copier>();
+
+// Wraps a post code block so a "copy" button can sit in its corner, and returns the block's copier.
+function addCopyButton(pre: Element): Copier {
+  const existing = preCopiers.get(pre);
+  if (existing) return existing;
   const wrap = document.createElement("div");
   wrap.className = "pre-wrap";
   pre.replaceWith(wrap);
@@ -641,9 +644,10 @@ function addCopyButton(pre: Element, copiers: Copier[]) {
     button.textContent = copied ? "copied" : "copy";
     status.textContent = copied ? "copied" : "";
   });
-  copiers.push(c);
+  preCopiers.set(pre, c);
   button.onclick = () => c.copy(pre.textContent ?? "");
   wrap.append(button, status);
+  return c;
 }
 
 const href = (project: string, path: string) =>
