@@ -319,16 +319,16 @@ def test_readiness_times_out_a_hung_catalog_check(monkeypatch):
     monkeypatch.setattr(app, "post_catalog", Catalog())
     monkeypatch.setattr(app, "check_readiness", ready)
     monkeypatch.setattr(operations, "READINESS_TIMEOUT_SECONDS", 0.05)
-    try:
-        with TestClient(app.app) as client:
+    with TestClient(app.app) as client:
+        try:
             started = time.monotonic()
             response = client.get("/readyz")
             elapsed = time.monotonic() - started
-    finally:
-        release.set()
-    assert response.status_code == 503
-    assert response.json() == {"status": "not_ready", "reason": "post catalog unavailable"}
-    assert elapsed < 2
+            assert response.status_code == 503
+            assert response.json() == {"status": "not_ready", "reason": "post catalog unavailable"}
+            assert elapsed < 2
+        finally:
+            release.set()
 
 
 def test_deploy_preflight_reports_every_collision_and_database_failure(monkeypatch):
