@@ -59,3 +59,25 @@ def test_system_sshsig_verifies_exact_namespace_and_message(tmp_path):
 
     wrong_namespace_signature = _sign(key_path, message_path, "wrong-namespace")
     assert not _verify_signature(message, wrong_namespace_signature, key)
+
+
+def test_identity_point_key_with_forged_signature_is_refused():
+    # Auditor repro: with public key = identity point, an SSHSIG whose Ed25519 signature is
+    # R = identity, S = 0 verified for any message under OpenSSH 10.2, so the key must be refused at parse time.
+    import base64
+    import struct
+
+    import pytest
+
+    from machine_auth import parse_agent_ed25519_public_key
+
+    def field(value: bytes) -> bytes:
+        return struct.pack(">I", len(value)) + value
+
+    identity = b"\x01" + bytes(31)
+    public_blob = field(b"ssh-ed25519") + field(identity)
+    public_key = "ssh-ed25519 " + base64.b64encode(public_blob).decode()
+    with pytest.raises(ValueError):
+        parse_agent_ed25519_public_key(public_key + " forged@host")
+    with pytest.raises(ValueError):
+        _parse_keys(json.dumps([{"name": "forged", "public_key": public_key, "scopes": sorted(SUPPORTED_SCOPES)}]))

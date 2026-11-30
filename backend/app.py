@@ -6,6 +6,7 @@ import re
 import threading
 import time
 import uuid
+import weakref
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -13,6 +14,7 @@ from pathlib import Path
 from urllib.parse import quote
 
 from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Query, Request, Response, Security
+from fastapi.concurrency import run_in_threadpool
 from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
@@ -20,6 +22,7 @@ from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.security import HTTPBearer
 from pydantic import BaseModel, ConfigDict, PositiveInt, ValidationError
+from sqlalchemy.engine import Engine
 
 from agent_commons import AgentCommonsStore, AgentPrincipal, DuplicateRegistration, InvalidProof as AgentInvalidProof, Throttled as AgentThrottled, public_agent, AGENT_SCOPES, CHALLENGE_SECONDS as AGENT_CHALLENGE_SECONDS, TOKEN_SECONDS as AGENT_TOKEN_SECONDS, WritesPaused
 from canvas import CanvasStore, authorize_canvas_write, png_bytes, snapshot_payload
@@ -29,7 +32,7 @@ from moderation import ModerationStore
 from operations import check_readiness, configure_logging, load_schema_heads
 from page_markup import fill_index, home_markup, not_found_page, post_markup, site_footer, summary, timeline_markup
 import post_images
-from post_catalog import CatalogUnavailable, PostCatalog, PostRedirect
+from post_catalog import CatalogUnavailable, PostCatalog, PostRedirect, describe_conflict
 from untrusted_markdown import UNAVAILABLE, UNAVAILABLE_HTML, extract_plain_text, read_stored
 import posts
 import routes
@@ -70,6 +73,7 @@ from media import (
     VARIANTS,
     MediaConfig,
     MediaNotFound,
+    MediaSweeper,
     MediaStore,
     S3MediaStore,
     UnsupportedImage,
@@ -85,6 +89,7 @@ from timeline import (
     TimelineStore,
     TimelineStoreProtocol,
     serialize_entry,
+    store_engine,
     validate_timeline_create,
 )
 
@@ -117,25 +122,18 @@ async def lifespan(_app):
         logger.warning("media configuration incomplete; missing %s", ", ".join(media_config.missing))
     elif media_config.complete and media_store is None:
         media_store = await asyncio.to_thread(S3MediaStore, media_config)
+    sweeper = MediaSweeper(timeline_store, media_store) if timeline_store is not None and media_store is not None else None
+    if sweeper is not None:
+        sweeper.start()
     yield
-    if timeline_store is not None:
-        await asyncio.to_thread(timeline_store.close)
-    if auth_store is not None:
-        await asyncio.to_thread(auth_store.close)
-    if machine_auth_store is not None:
-        await asyncio.to_thread(machine_auth_store.close)
-    if agent_commons_store is not None:
-        await asyncio.to_thread(agent_commons_store.close)
-    if canvas_store is not None:
-        await asyncio.to_thread(canvas_store.close)
-    if moderation_store is not None:
-        await asyncio.to_thread(moderation_store.close)
-    if forum_store is not None:
-        await asyncio.to_thread(forum_store.close)
-    if annotation_store is not None:
-        await asyncio.to_thread(annotation_store.close)
-    if post_store is not None:
-        await asyncio.to_thread(post_store.close)
+    if sweeper is not None:
+        await sweeper.stop()
+    for store in _db_stores():
+        # A store on the shared engine must not dispose it under the others; it is disposed once below.
+        if store is not None and (shared_engine is None or getattr(store, "engine", None) is not shared_engine):
+            await asyncio.to_thread(store.close)
+    if shared_engine is not None:
+        await asyncio.to_thread(shared_engine.dispose)
 
 
 app = FastAPI(lifespan=lifespan)
@@ -144,38 +142,53 @@ app.state.machine_auth_configured = False
 app.state.machine_auth_config = MachineAuthConfig({}, None, None, False)
 app.state.media_config = MediaConfig()
 configure_logging()
+# One bounded pool for every request-serving store; each store building its own would allow 9 x 15 connections.
+shared_engine: Engine | None = store_engine(os.environ["DATABASE_URL"]) if os.environ.get("DATABASE_URL") else None
 timeline_store: TimelineStoreProtocol | None = (
-    TimelineStore(os.environ["DATABASE_URL"]) if os.environ.get("DATABASE_URL") else None
+    TimelineStore(os.environ["DATABASE_URL"], engine=shared_engine) if shared_engine is not None else None
 )
 post_store: posts.PostStore | None = (
-    posts.PostStore(os.environ["DATABASE_URL"], reserved_slugs=lambda: _published_file_slugs())
-    if os.environ.get("DATABASE_URL")
+    posts.PostStore(os.environ["DATABASE_URL"], reserved_slugs=lambda: _published_file_slugs(), engine=shared_engine)
+    if shared_engine is not None
     else None
 )
-auth_store: AuthStore | None = AuthStore(os.environ["DATABASE_URL"]) if os.environ.get("DATABASE_URL") else None
+auth_store: AuthStore | None = AuthStore(os.environ["DATABASE_URL"], engine=shared_engine) if shared_engine is not None else None
 agent_commons_store: AgentCommonsStore | None = (
-    AgentCommonsStore(os.environ["DATABASE_URL"]) if os.environ.get("DATABASE_URL") else None
+    AgentCommonsStore(os.environ["DATABASE_URL"], engine=shared_engine) if shared_engine is not None else None
 )
-canvas_store: CanvasStore | None = (
-    CanvasStore(os.environ["DATABASE_URL"]) if os.environ.get("DATABASE_URL") else None
+canvas_store: CanvasStore | None = CanvasStore(os.environ["DATABASE_URL"], engine=shared_engine) if shared_engine is not None else None
+moderation_store: ModerationStore | None = ModerationStore(os.environ["DATABASE_URL"], engine=shared_engine) if shared_engine is not None else None
+forum_store: ForumStore | None = ForumStore(os.environ["DATABASE_URL"], engine=shared_engine) if shared_engine is not None else None
+annotation_store: AnnotationStoreProtocol | None = (
+    AnnotationStore(os.environ["DATABASE_URL"], engine=shared_engine) if shared_engine is not None else None
 )
-moderation_store: ModerationStore | None = ModerationStore(os.environ["DATABASE_URL"]) if os.environ.get("DATABASE_URL") else None
-forum_store: ForumStore | None = ForumStore(os.environ["DATABASE_URL"]) if os.environ.get("DATABASE_URL") else None
-annotation_store: AnnotationStoreProtocol | None = AnnotationStore(os.environ["DATABASE_URL"]) if os.environ.get("DATABASE_URL") else None
 machine_auth_store: MachineAuthStore | None = (
-    MachineAuthStore(os.environ["DATABASE_URL"]) if os.environ.get("DATABASE_URL") else None
+    MachineAuthStore(os.environ["DATABASE_URL"], engine=shared_engine) if shared_engine is not None else None
 )
+
+
+def _db_stores() -> list:
+    """Every database-backed store, in shutdown order; each must be built on shared_engine."""
+    return [
+        timeline_store, auth_store, machine_auth_store, agent_commons_store, canvas_store,
+        moderation_store, forum_store, annotation_store, post_store,
+    ]
+
+
 post_catalog = PostCatalog(lambda: all_posts(), post_store)
 media_store: MediaStore | None = None  # set at startup when all MEDIA_* variables are present
 
 
 def require_post_catalog_ready() -> None:
     try:
-        conflicts = post_catalog.conflicts()
+        conflicts = post_catalog.conflict_details()
     except CatalogUnavailable as exc:
         raise RuntimeError("post catalog preflight failed: database unavailable") from exc
     if conflicts:
-        raise RuntimeError(f"post catalog preflight failed: conflicting slug {conflicts[0]}")
+        raise RuntimeError(
+            "post catalog preflight failed: file posts use slugs held by web posts (rename the file post): "
+            + "; ".join(describe_conflict(conflict) for conflict in conflicts)
+        )
 
 
 _decode = asyncio.Semaphore(1)  # one decode per process, so two large uploads cannot double peak RAM
@@ -228,6 +241,8 @@ async def security_middleware(request: Request, call_next):
     response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
     response.headers["Permissions-Policy"] = "camera=(), geolocation=(), microphone=(), payment=(), usb=()"
     response.headers["X-Frame-Options"] = "DENY"
+    # No page opens or is opened as a popup it talks to; the admin preview is an iframe, which COOP leaves alone.
+    response.headers["Cross-Origin-Opener-Policy"] = "same-origin"
     response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
     path = request.url.path
     if path == "/admin" or path.startswith("/admin/"):  # the post preview frame lives only on admin pages
@@ -1412,11 +1427,12 @@ async def readyz(request: Request):
     if request.app.state.media_config.partial:
         return JSONResponse({"status": "not_ready", "reason": "media configuration invalid"}, status_code=503)
     try:
-        conflicts = await asyncio.to_thread(post_catalog.conflicts)
+        conflicts = await asyncio.to_thread(post_catalog.conflict_details)
     except CatalogUnavailable:
         return JSONResponse({"status": "not_ready", "reason": "post catalog unavailable"}, status_code=503)
     if conflicts:
-        return JSONResponse({"status": "not_ready", "reason": f"post catalog conflict: {conflicts[0]}"}, status_code=503)
+        logger.warning("post catalog conflict: %s", "; ".join(describe_conflict(conflict) for conflict in conflicts))
+        return JSONResponse({"status": "not_ready", "reason": f"post catalog conflict: {conflicts[0]['slug']}"}, status_code=503)
     return {"status": "ok"}
 
 
@@ -1449,7 +1465,7 @@ def _list_posts_data(tag: str | None = None, catalog: PostCatalog | None = None)
     return [{k: post[k] for k in ("slug", "date", "title", "excerpt", "tags", "draft")} for post in posts]
 
 
-def _get_post_data(slug: str) -> dict | PostRedirect | None:
+def _get_post_data(slug: str, *, page_request: Request | None = None) -> dict | PostRedirect | None:
     try:
         post = post_catalog.get_public(slug)
     except CatalogUnavailable as exc:
@@ -1468,6 +1484,8 @@ def _get_post_data(slug: str) -> dict | PostRedirect | None:
             rows = []
         if rows:
             rendered = caption_figures(render_with_annotations(slug, body, rows).html)
+            if page_request is not None and not post["excerpt"]:
+                page_request.state.post_description_html = render_post(body)
     if rendered is None:
         rendered = render_file_post(slug, body) if is_file_post else render_post(body)
     return {**post, "html": rendered}
@@ -1644,8 +1662,33 @@ app.mount("/images", StaticFiles(directory=POSTS_DIR / "images", check_dir=False
 app.include_router(code_router)
 
 
+# Public media reads run on the shared threadpool (40 workers); a bucket brownout must not take them all.
+# At most MEDIA_READ_CONCURRENCY reads hold a thread; the rest wait without a thread, and only a request
+# that waits longer than MEDIA_READ_WAIT_SECONDS gets a 503 (browsers do not retry a failed <img>).
+MEDIA_READ_CONCURRENCY = 16
+MEDIA_READ_WAIT_SECONDS = 1.5
+MEDIA_RETRY_AFTER = {"Retry-After": "5"}
+# asyncio primitives bind to the loop that first uses them; keep one semaphore per loop.
+_media_read_slots: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore]" = weakref.WeakKeyDictionary()
+
+
+def _media_slots() -> asyncio.Semaphore:
+    loop = asyncio.get_running_loop()
+    slots = _media_read_slots.get(loop)
+    if slots is None:
+        slots = _media_read_slots[loop] = asyncio.Semaphore(MEDIA_READ_CONCURRENCY)
+    return slots
+
+
+def _read_media(store: MediaStore, assets: TimelineStore, asset_id: uuid.UUID, name: str) -> bytes | None:
+    """Return the bytes, or None when the asset is not public; runs on a worker thread."""
+    if not assets.is_in_use(asset_id):
+        return None
+    return store.get(media_key(asset_id, name))
+
+
 @app.api_route("/media/{asset_id}/{variant}", methods=["GET", "HEAD"])
-def get_media(asset_id: str, variant: str, request: Request):
+async def get_media(asset_id: str, variant: str, request: Request):
     # One 404 for every miss (bad id, bad variant, unattached, deleted), so the route is no existence oracle.
     not_found = HTTPException(404, "not found")
     name = {f"{v}.webp": v for v in VARIANTS}.get(variant)
@@ -1658,17 +1701,23 @@ def get_media(asset_id: str, variant: str, request: Request):
     store, assets = media_store, timeline_store
     if store is None or assets is None:
         raise HTTPException(503, "media unavailable")
+    slots = _media_slots()
     try:
-        if not assets.is_in_use(parsed):
-            raise not_found
-        data = store.get(media_key(parsed, name))
-    except HTTPException:
-        raise
+        await asyncio.wait_for(slots.acquire(), MEDIA_READ_WAIT_SECONDS)
+    except TimeoutError:
+        logger.warning("media.serve.busy")
+        raise HTTPException(503, "media unavailable", headers=MEDIA_RETRY_AFTER) from None
+    try:
+        data = await run_in_threadpool(_read_media, store, assets, parsed, name)
     except MediaNotFound:
         raise not_found from None
     except Exception as exc:
         logger.warning("media.serve.unavailable: %s", type(exc).__name__)
-        raise HTTPException(503, "media unavailable") from exc
+        raise HTTPException(503, "media unavailable", headers=MEDIA_RETRY_AFTER) from exc
+    finally:
+        slots.release()
+    if data is None:
+        raise not_found
     headers = {"Cache-Control": "public, max-age=31536000, immutable", "Content-Length": str(len(data))}
     # shortcut: HEAD still reads the object to know its length; add a store head() if HEAD traffic matters.
     return Response(b"" if request.method == "HEAD" else data, media_type=CONTENT_TYPE, headers=headers)
@@ -1702,7 +1751,7 @@ def frontend(path: str, request: Request):
     match = routes.match(target)
     if match and match[0] == "post":
         try:
-            request.state.resolved_post = _get_post_data(match[1]["slug"])
+            request.state.resolved_post = _get_post_data(match[1]["slug"], page_request=request)
         except HTTPException as exc:
             # The post DB is down and the slug is not a file post: post_page_data shows the error page.
             request.state.resolved_post = exc
@@ -1779,7 +1828,8 @@ def post_page_data(request: Request, slug: str) -> tuple[dict, dict, str, int]:
         return not_found_page("post not found", back=True)
     if isinstance(post, HTTPException):
         return not_found_page(post.detail, back=True, status_code=post.status_code)
-    return {f"/api/posts/{slug}": post}, {"title": post["title"], "description": post["excerpt"] or summary(post["html"]), "published": post["date"]}, post_markup(post), 200
+    description = post["excerpt"] or summary(getattr(request.state, "post_description_html", post["html"]))
+    return {f"/api/posts/{slug}": post}, {"title": post["title"], "description": description, "published": post["date"]}, post_markup(post), 200
 
 
 def code_page_data(request: Request, project: str, path: str = "") -> tuple[dict, dict, str, int]:

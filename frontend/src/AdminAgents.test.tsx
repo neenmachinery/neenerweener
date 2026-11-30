@@ -102,6 +102,24 @@ test("a successful reload clears the old error", async () => {
   expect(document.querySelector('[role="alert"]')).toBeNull();
 });
 
+test("a failed quiet reload keeps the shown data with the error, and a later success clears it", async () => {
+  const send = vi.fn().mockResolvedValueOnce(ok(data)).mockResolvedValueOnce({ ok: false, status: 500, message: "server error" }).mockResolvedValueOnce(ok(data));
+  await render(send);
+  const reshow = async () => {
+    await act(async () => { root!.render(<AdminAgents {...props(send, vi.fn(), false)} />); await Promise.resolve(); });
+    await act(async () => { root!.render(<AdminAgents {...props(send, vi.fn(), true)} />); await Promise.resolve(); });
+  };
+  await reshow();
+  expect(send).toHaveBeenCalledTimes(2);
+  expect(document.body.textContent).toContain("alice");
+  expect(document.querySelector('[aria-label="ban alice"]')).not.toBeNull();
+  expect(document.querySelector('[role="alert"]')?.textContent).toBe("server error");
+  await reshow();
+  expect(send).toHaveBeenCalledTimes(3);
+  expect(document.body.textContent).toContain("alice");
+  expect(document.querySelector('[role="alert"]')).toBeNull();
+});
+
 test("unmount aborts the running load", async () => {
   let signal: AbortSignal | undefined;
   await render(vi.fn((_method: string, _url: string, _body: unknown, s?: AbortSignal) => { signal = s; return new Promise(() => {}); }));

@@ -671,3 +671,45 @@ def test_annotated_post_parses_the_body_at_most_twice(monkeypatch):
     monkeypatch.setattr(app, "post_catalog", _Catalog("text"))
     assert 'class="ann-note"' in app._get_post_data("sample")["html"]
     assert len(calls) == 2  # one parse to render with heading anchors, one inside resolve
+
+
+@pytest.fixture
+def post_description_client(tmp_path, monkeypatch):
+    (tmp_path / "index.html").write_text('<head></head><div id="root"></div>')
+    monkeypatch.setattr(app, "FRONTEND_DIST", tmp_path)
+    with TestClient(app.app) as client:
+        def get_post(body, rows=()):
+            monkeypatch.setattr(app.post_catalog, "get_public", lambda slug: {
+                "slug": slug, "body": body, "title": "Sample", "date": "2026-01-01", "excerpt": "", "tags": [],
+                "_annotation_source": True,
+            })
+            store = _FakeStore()
+            store.rows = rows
+            monkeypatch.setattr(app, "annotation_store", store)
+            response = client.get("/posts/sample")
+            assert response.status_code == 200
+            return response.text
+
+        yield get_post
+
+
+@pytest.mark.parametrize("body, selected, kind", [
+    ("para one two", "one", "paragraph"),
+    ("## heading\n\npara one two", "heading", "heading"),
+], ids=["paragraph", "heading"])
+@pytest.mark.parametrize("note", ["secret aside", "secret aside " * 40], ids=["sidenote", "long-note"])
+def test_post_description_leaves_out_annotation_markup(body, selected, kind, note, post_description_client):
+    page = post_description_client(body, [Annotation(1, "sample", Selector(kind, 0, selected), note)])
+    assert "secret aside" in page
+    assert 'data-annotation-block=' in page
+    assert 'data-annotation-id="1"' in page
+    assert '<meta name="description" content="para one two" />' in page
+    assert '<meta property="og:description" content="para one two" />' in page
+
+
+def test_post_description_preserves_authored_annotation_classes(post_description_client):
+    body = ('before <span class="sidenote"><span class="n">x</span>'
+            '<span class="sidenote-text">henry-owned aside</span></span> after')
+    page = post_description_client(body)
+    assert '<meta name="description" content="before xhenry-owned aside after" />' in page
+    assert '<meta property="og:description" content="before xhenry-owned aside after" />' in page
