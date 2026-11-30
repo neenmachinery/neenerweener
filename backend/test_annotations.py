@@ -22,6 +22,16 @@ def test_resolves_rendered_text_across_emphasis_and_links():
     assert rendered.resolutions[0].status == "resolved"
 
 
+def test_annotated_paragraph_preserves_ordinary_text_outside_mark():
+    body = "&amp; &lt; &gt; &amp;nbsp; selected &amp; &lt; &gt; &amp;nbsp;"
+    ordinary = html5lib.parseFragment(post_markdown.render_post(body))[0]
+    annotated = html5lib.parseFragment(render_with_annotations(body, [row(1, "selected")]).html)[0]
+    annotation = annotated[0]
+    before, after = ordinary.text.split("selected")
+    assert (annotated.text, annotation.tail) == (before, after)
+    assert annotation[0].text == "selected"
+
+
 def test_resolves_lists_blockquotes_and_headings_but_not_table_cells():
     body = "# heading\n\n- first\n- second\n\n> quoted\n\n| left | right |\n| --- | --- |\n| cell | value |"
     rows = [row(1, "heading", kind="heading"), row(2, "second", kind="list_item", index=2), row(3, "quoted", kind="blockquote_paragraph", index=3), row(4, "cell", kind="table_cell", index=4)]
@@ -465,6 +475,22 @@ def test_annotation_api_note_is_stored_exactly_as_sent(annotation_api):
         assert annotation_api.rows[0].note_text == "  exact  "
     finally:
         app.app.dependency_overrides.clear()
+
+
+def test_annotation_api_derives_selector_from_utf16_offsets(annotation_api, monkeypatch):
+    body = "😀 before selected 🚀 after"
+    monkeypatch.setattr(app, "post_catalog", _Catalog(body))
+    anchor = {"block_text": body, "start": 10, "end": 21, "block_kind": "paragraph", "block_index_hint": 0}
+    with TestClient(app.app) as client:
+        response = client.post("/api/admin/annotations", json={"post_slug": "sample", "anchor": anchor, "note_text": "note"})
+        assert response.status_code == 201
+        assert response.json()["selector"] == {
+            "block_kind": "paragraph", "block_index": 0,
+            "exact": "selected 🚀", "prefix": "😀 before ", "suffix": " after",
+        }
+        # Offset 20 is inside the rocket's surrogate pair, not a character boundary.
+        split = client.post("/api/admin/annotations", json={"post_slug": "sample", "anchor": {**anchor, "end": 20}, "note_text": "note"})
+        assert split.status_code == 422
 
 
 def test_annotation_api_missing_post_update_is_orphaned(monkeypatch):

@@ -51,6 +51,17 @@ it.each([
   expect(anchor).toMatchObject({ block_text: `before ${exact} after`, start: 7, end: 15, block_kind: kind, block_index_hint: 0 });
 });
 
+it("measures parent list-item text without its nested list", () => {
+  // Rendered Markdown: - outer selected\n  - inner text
+  const root = article("<ul>\n<li>outer selected\n<ul>\n<li>inner text</li>\n</ul>\n</li>\n</ul>\n");
+  const outer = root.querySelector("li")!.firstChild!;
+  select(outer, 6, outer, 14);
+  expect(selectedAnchor(root)).toEqual({ block_text: "outer selected\n\n", start: 6, end: 14, block_kind: "list_item", block_index_hint: 0 });
+  const inner = root.querySelector("li li")!.firstChild!;
+  select(inner, 0, inner, 5);
+  expect(selectedAnchor(root)).toEqual({ block_text: "inner text", start: 0, end: 5, block_kind: "list_item", block_index_hint: 1 });
+});
+
 it("uses range offsets for the second repeated phrase", () => {
   const root = article("<p>same x same y</p>"); const text = root.querySelector("p")!.firstChild!; select(text, 7, text, 11);
   expect(selectedAnchor(root)).toMatchObject({ block_text: "same x same y", start: 7, end: 11 });

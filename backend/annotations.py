@@ -223,21 +223,23 @@ def _blocks(body: str, *, heading_anchors: bool = False, parser: MarkdownIt | No
     return tokens, blocks
 
 
-def _raw_map(text: str) -> tuple[str, list[int]]:
-    """normalize DOM textContent and map every raw boundary to a canonical offset."""
-    out, boundaries = [], [0] * (len(text) + 1)
+def _raw_map(text: str) -> tuple[str, list[int | None]]:
+    # Browser offsets count UTF-16 code units; a boundary inside a surrogate pair is invalid.
+    out: list[str] = []
+    boundaries: list[int | None] = [0]
     pending = False
-    for index, char in enumerate(text):
+    for char in text:
         if char.isspace():
-            boundaries[index] = len(out); pending = bool(out)
+            pending = bool(out)
         else:
-            if pending and out: out.append(" ")
-            boundaries[index] = len(out)
-            out.append(char); pending = False
-        boundaries[index + 1] = len(out)
-    if out and out[-1] == " ":
-        out.pop()
-        boundaries = [min(value, len(out)) for value in boundaries]
+            if pending:
+                out.append(" ")
+            boundaries[-1] = len(out)
+            if ord(char) > 0xFFFF:
+                boundaries.append(None)
+            out.append(char)
+            pending = False
+        boundaries.append(len(out))
     return "".join(out), boundaries
 
 
@@ -253,7 +255,7 @@ def selector_from_dom(body: str, block_text: str, start: int, end: int, block_ki
     if start >= len(offsets) or end >= len(offsets): raise ValueError("not-found")
     left = offsets[start]
     right = offsets[end]
-    if right > len(raw) or raw[left:right].strip() == "": raise ValueError("not-found")
+    if left is None or right is None or raw[left:right].strip() == "": raise ValueError("not-found")
     exact = raw[left:right]
     return Selector(block.kind, block.index, exact, block.text[max(0, left - MAX_CONTEXT):left], block.text[right:right + MAX_CONTEXT])
 
@@ -339,8 +341,9 @@ def _active_at(canonical: int | None, ranges) -> int | None:
 
 
 def _fragment_markup(text, active, end, current_max, link_depth, numbers, rows, deferred):
+    text = html.escape(text, quote=False)
     if active is None:
-        return html.escape(text, quote=False)
+        return text
     last = end - 1 <= current_max
     defer = last and link_depth > 0
     if defer:
@@ -360,7 +363,7 @@ def _text_runs(child, by_source, ranges):
         active = next_active
         if canonical is not None and active is not None:
             maximum = max(maximum, canonical)
-        current.append(html.escape(child.content[raw], quote=False))
+        current.append(child.content[raw])
     if current:
         runs.append((''.join(current), active, maximum))
     return runs
