@@ -601,11 +601,12 @@ function PostPage({ slug }: { slug: string }) {
   useEffect(() => {
     if (!data) return;
     // createRoot replaces the server markup the browser already matched to the URL's #fragment, so the new nodes
-    // are not :target, a note's <details> the browser opened is closed again, and the scroll may be off. Redo that
-    // here; .target stands in for :target in the CSS. hashchange keeps .target on the current fragment only; only the
-    // element this effect marked loses it, so a "target" class in the post's own html stays.
+    // are not :target and a note's <details> the browser opened is closed again. Redo that here; .target stands in
+    // for :target in the CSS. No scroll: the new markup has the same layout, so the browser's fragment scroll (or the
+    // reader's own scroll since) still holds. hashchange keeps .target on the current fragment only; only the element
+    // this effect marked loses it, so a "target" class in the post's own html stays.
     let marked: Element | null = null;
-    const show = (scroll: boolean) => {
+    const show = () => {
       const root = body.current;
       if (!root) return;
       marked?.classList.remove("target");
@@ -617,13 +618,11 @@ function PostPage({ slug }: { slug: string }) {
         marked = el;
       }
       for (let d = el.closest("details"); d; d = d.parentElement?.closest("details") ?? null) d.open = true;
-      if (scroll) el.scrollIntoView();
     };
-    show(true);
-    const onHash = () => show(false);
-    addEventListener("hashchange", onHash);
+    show();
+    addEventListener("hashchange", show);
     return () => {
-      removeEventListener("hashchange", onHash);
+      removeEventListener("hashchange", show);
       marked?.classList.remove("target");
     };
   }, [data]);

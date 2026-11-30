@@ -124,18 +124,19 @@ const annotated = {
 };
 
 // createRoot replaced the server nodes the browser matched to the fragment, so without PostPage redoing it there is
-// no .target, the <details> stays closed and nothing scrolls. jsdom has no scrollIntoView, so it is stubbed.
+// no .target and the <details> stays closed. It must not scroll: the reader may have scrolled away from the fragment
+// before the deferred script mounted. jsdom has no scrollIntoView, so it is stubbed.
 test.each([
   ["#note-3", "#note-3"],
   ["#ann-3", "#ann-3"],
   ["#note-3-narrow", "#note-3-narrow"],
-])("loading a post at %s marks that element as the target and scrolls to it", async (hash, selector) => {
+])("loading a post at %s marks that element as the target without scrolling", async (hash, selector) => {
   const scroll = vi.fn();
   Element.prototype.scrollIntoView = scroll;
   try {
     await render(`/posts/hello${hash}`, annotated);
     expect([...document.querySelectorAll(".target")].map((el) => "#" + el.id)).toEqual([selector]);
-    expect(scroll.mock.contexts).toContain(document.querySelector(selector));
+    expect(scroll).not.toHaveBeenCalled();
   } finally {
     delete (Element.prototype as { scrollIntoView?: unknown }).scrollIntoView;
   }
@@ -167,15 +168,13 @@ test("a hash change moves the target mark off the loaded fragment without scroll
   Element.prototype.scrollIntoView = scroll;
   try {
     await render("/posts/hello#note-3", annotated);
-    const scrolls = scroll.mock.calls.length;
-    expect(scrolls).toBeGreaterThan(0);
     history.replaceState(null, "", "/posts/hello#note-3-narrow");
     act(() => {
       dispatchEvent(new HashChangeEvent("hashchange"));
     });
     expect([...document.querySelectorAll(".target")].map((el) => el.id)).toEqual(["note-3-narrow"]);
     // The browser scrolls to a new fragment itself.
-    expect(scroll).toHaveBeenCalledTimes(scrolls);
+    expect(scroll).not.toHaveBeenCalled();
   } finally {
     delete (Element.prototype as { scrollIntoView?: unknown }).scrollIntoView;
   }
