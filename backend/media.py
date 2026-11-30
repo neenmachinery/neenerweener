@@ -10,7 +10,7 @@ import uuid
 from dataclasses import dataclass, fields
 from typing import Protocol
 
-from PIL import Image, ImageCms, ImageOps
+from PIL import ExifTags, Image, ImageCms, ImageMath
 
 MAX_UPLOAD_BYTES = 20 * 1024 * 1024
 MAX_PIXELS = 50_000_000
@@ -160,11 +160,20 @@ def process_image(data: bytes) -> ProcessedImage:
             if source.format == "JPEG":
                 source.draft("RGB", (LG_EDGE, LG_EDGE))  # decode at 1/2..1/8 scale to bound memory
             source.load()
-            ImageOps.exif_transpose(source, in_place=True)  # in place: no second full-size copy
-            image = _srgb(source)
-            lg = image.resize(fit(*image.size, LG_EDGE), Image.Resampling.LANCZOS)
-            sm = lg.resize(fit(*lg.size, SM_EDGE), Image.Resampling.LANCZOS)
-            lg_bytes, sm_bytes = _webp(lg, LG_QUALITY), _webp(sm, SM_QUALITY)
+            orientation = TRANSPOSE.get(source.getexif().get(ExifTags.Base.Orientation, 1))
+            icc = source.info.get("icc_profile")
+            # Shrink before any full-size work: the transpose, mode and colour conversions run on the small image.
+            small, box = _shrink(source, LG_EDGE)
+            width, height = source.size  # after draft(), the decoded size
+        if orientation is not None:
+            small = small.transpose(orientation)
+            if orientation in SWAPS_AXES:
+                width, height = height, width
+                box = (0, 0, box[3], box[2])
+        image = _srgb(small, icc)
+        lg = image.resize(fit(width, height, LG_EDGE), Image.Resampling.LANCZOS, box=box)
+        sm = lg.resize(fit(*lg.size, SM_EDGE), Image.Resampling.LANCZOS)
+        lg_bytes, sm_bytes = _webp(lg, LG_QUALITY), _webp(sm, SM_QUALITY)
     except UnsupportedImage:
         raise
     except Exception as exc:  # any decode failure is the client's bad input
@@ -172,15 +181,74 @@ def process_image(data: bytes) -> ProcessedImage:
     return ProcessedImage(lg_bytes, sm_bytes, lg.width, lg.height, hashlib.sha256(lg_bytes).digest())
 
 
-def _srgb(image: Image.Image) -> Image.Image:
-    mode = "RGBA" if image.mode in ("RGBA", "LA", "PA") or "transparency" in image.info else "RGB"
-    icc = image.info.get("icc_profile")
+TRANSPOSE = {
+    2: Image.Transpose.FLIP_LEFT_RIGHT,
+    3: Image.Transpose.ROTATE_180,
+    4: Image.Transpose.FLIP_TOP_BOTTOM,
+    5: Image.Transpose.TRANSPOSE,
+    6: Image.Transpose.ROTATE_270,
+    7: Image.Transpose.TRANSVERSE,
+    8: Image.Transpose.ROTATE_90,
+}
+SWAPS_AXES = {Image.Transpose.TRANSPOSE, Image.Transpose.ROTATE_270, Image.Transpose.TRANSVERSE, Image.Transpose.ROTATE_90}
+STRIP_PIXELS = 1 << 20  # about 4 MB per strip in RGBA
+
+
+def _shrink(image: Image.Image, edge: int) -> tuple[Image.Image, tuple[float, float, float, float]]:
+    """Box-reduce by the largest integer factor that keeps the long side at least `edge`, one strip at a time.
+
+    Returns the reduced image (mode L, LA, RGB, RGBA or CMYK) and the box in it that covers exactly the source,
+    for the final resize. No full-size copy of the decoded image is made.
+    """
+    width, height = image.size
+    factor = max(1, max(width, height) // edge)
+    rows = factor * max(1, STRIP_PIXELS // (width * factor))
+    out = None
+    for top in range(0, height, rows):
+        strip = _reducible(image.crop((0, top, width, min(height, top + rows))))
+        strip = strip.reduce(factor)
+        if out is None:
+            out = Image.new(strip.mode, (-(-width // factor), -(-height // factor)))
+        out.paste(strip, (0, top // factor))
+    assert out is not None
+    return out, (0, 0, width / factor, height / factor)
+
+
+def _reducible(image: Image.Image) -> Image.Image:
+    """Convert one strip to a mode `Image.reduce` accepts, keeping transparency."""
+    mode, transparency = image.mode, image.info.get("transparency")
+    if mode.startswith("I"):  # 16-bit greyscale: scale to 8 bits; convert("L") alone clips everything to white
+        grey = image if mode == "I" else image.convert("I")
+        out = grey.point(lambda value: value / 257).convert("L")
+        if isinstance(transparency, int):
+            alpha = ImageMath.lambda_eval(lambda args: (args["g"] != transparency) * 255, g=grey)
+            out.putalpha(alpha.convert("L"))
+        return out
+    if transparency is not None:
+        return image.convert("LA" if mode == "L" else "RGBA")
+    if mode in ("L", "LA", "RGB", "RGBA", "CMYK"):
+        return image
+    if mode == "1":
+        return image.convert("L")
+    return image.convert("RGBA" if mode in ("PA", "La", "RGBa") else "RGB")
+
+
+def _srgb(image: Image.Image, icc: bytes | None) -> Image.Image:
+    """Convert to sRGB RGB or RGBA; a broken or mismatched profile falls back to a plain conversion."""
+    alpha = image.getchannel("A") if image.mode in ("LA", "RGBA") else None
+    base = image.convert(image.mode[:-1]) if alpha is not None else image
+    rgb = None
     if icc:
-        source = ImageCms.ImageCmsProfile(io.BytesIO(icc))
-        if image.mode not in ("RGB", "RGBA", "CMYK", "L"):
-            image = image.convert(mode)
-        return ImageCms.profileToProfile(image, source, ImageCms.createProfile("sRGB"), outputMode=mode)
-    return image if image.mode == mode else image.convert(mode)
+        try:
+            source = ImageCms.ImageCmsProfile(io.BytesIO(icc))
+            rgb = ImageCms.profileToProfile(base, source, ImageCms.createProfile("sRGB"), outputMode="RGB")
+        except (OSError, ValueError, TypeError, ImageCms.PyCMSError):
+            rgb = None
+    if rgb is None:
+        rgb = base if base.mode == "RGB" else base.convert("RGB")
+    if alpha is not None:
+        rgb.putalpha(alpha)
+    return rgb
 
 
 def process_avatar(data: bytes) -> ProcessedImage:
