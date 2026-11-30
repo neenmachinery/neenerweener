@@ -297,6 +297,8 @@ def test_every_store_engine_bounds_statements(module, name):
     try:
         with store.engine.connect() as connection:
             assert connection.execute(text('SHOW statement_timeout')).scalar() == '2s', f"{name} has no statement timeout"
+            dsn = connection.connection.dbapi_connection.info.dsn
+            assert "keepalives=1" in dsn and "keepalives_idle=10" in dsn, f"{name} has no TCP keepalives"
         # QueuePool has no public getter for max_overflow; _max_overflow is the value create_engine received.
         assert (store.engine.pool.size(), store.engine.pool._max_overflow, store.engine.pool.timeout()) == (10, 10, 1)
     finally:
