@@ -1,5 +1,6 @@
-import { expect, test } from "vitest";
-import { changedRange } from "./textEdit";
+// @vitest-environment jsdom
+import { afterEach, expect, test, vi } from "vitest";
+import { changedRange, replaceText } from "./textEdit";
 
 test.each([
   // [case, before, after, expected range]
@@ -15,4 +16,61 @@ test.each([
   const r = changedRange(before, after);
   expect(r).toEqual(range);
   expect(before.slice(0, r.start) + r.insert + before.slice(r.end)).toBe(after);
+});
+
+// A browser's insertText goes into whatever element has focus, at its selection.
+function stubExecCommand() {
+  const calls: string[] = [];
+  Object.defineProperty(document, "execCommand", {
+    configurable: true,
+    writable: true,
+    value: (command: string, _ui: boolean, value: string) => {
+      calls.push(command);
+      const target = document.activeElement;
+      if (!(target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement)) return false;
+      target.setRangeText(command === "insertText" ? value : "", target.selectionStart!, target.selectionEnd!, "end");
+      return true;
+    },
+  });
+  return calls;
+}
+
+afterEach(() => {
+  delete (document as { execCommand?: unknown }).execCommand;
+  document.body.replaceChildren();
+});
+
+function setup(hidden: boolean) {
+  const page = document.createElement("div");
+  page.hidden = hidden;
+  const el = document.createElement("textarea");
+  el.value = "body";
+  page.append(el);
+  const other = document.createElement("input");
+  other.value = "secret";
+  document.body.append(page, other);
+  other.focus();
+  return { el, other };
+}
+
+test("replaceText inserts as an edit and gives focus back", () => {
+  const calls = stubExecCommand();
+  const { el, other } = setup(false);
+  replaceText(el, "body ![](/media/1/lg.webp)");
+  expect(calls).toEqual(["insertText"]);
+  expect(el.value).toBe("body ![](/media/1/lg.webp)");
+  expect(other.value).toBe("secret");
+  expect(document.activeElement).toBe(other);
+});
+
+test("replaceText on a textarea that takes no focus leaves the focused input alone", () => {
+  const calls = stubExecCommand();
+  const { el, other } = setup(true);
+  // Under a display:none ancestor a browser ignores focus(); jsdom does no layout, so refuse it here.
+  vi.spyOn(el, "focus").mockImplementation(() => {});
+  replaceText(el, "body ![](/media/1/lg.webp)");
+  expect(calls).toEqual([]);
+  expect(el.value).toBe("body ![](/media/1/lg.webp)");
+  expect(other.value).toBe("secret");
+  expect(document.activeElement).toBe(other);
 });
