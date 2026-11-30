@@ -5,6 +5,7 @@ import os
 import threading
 import time
 import uuid
+import weakref
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -13,6 +14,7 @@ from pathlib import Path
 from urllib.parse import quote
 
 from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Query, Request, Response, Security
+from fastapi.concurrency import run_in_threadpool
 from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
@@ -1641,15 +1643,33 @@ app.mount("/images", StaticFiles(directory=POSTS_DIR / "images", check_dir=False
 app.include_router(code_router)
 
 
-# Public bucket reads run on the shared threadpool (40 workers); a bucket brownout must not take them all.
-# Over the cap a request gets an immediate 503 instead of queueing behind slow reads.
-MEDIA_READ_CONCURRENCY = 8
-_MEDIA_READ_SLOTS = threading.BoundedSemaphore(MEDIA_READ_CONCURRENCY)
+# Public media reads run on the shared threadpool (40 workers); a bucket brownout must not take them all.
+# At most MEDIA_READ_CONCURRENCY reads hold a thread; the rest wait without a thread, and only a request
+# that waits longer than MEDIA_READ_WAIT_SECONDS gets a 503 (browsers do not retry a failed <img>).
+MEDIA_READ_CONCURRENCY = 16
+MEDIA_READ_WAIT_SECONDS = 1.5
 MEDIA_RETRY_AFTER = {"Retry-After": "5"}
+# asyncio primitives bind to the loop that first uses them; keep one semaphore per loop.
+_media_read_slots: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore]" = weakref.WeakKeyDictionary()
+
+
+def _media_slots() -> asyncio.Semaphore:
+    loop = asyncio.get_running_loop()
+    slots = _media_read_slots.get(loop)
+    if slots is None:
+        slots = _media_read_slots[loop] = asyncio.Semaphore(MEDIA_READ_CONCURRENCY)
+    return slots
+
+
+def _read_media(store: MediaStore, assets: TimelineStore, asset_id: uuid.UUID, name: str) -> bytes | None:
+    """Return the bytes, or None when the asset is not public; runs on a worker thread."""
+    if not assets.is_in_use(asset_id):
+        return None
+    return store.get(media_key(asset_id, name))
 
 
 @app.api_route("/media/{asset_id}/{variant}", methods=["GET", "HEAD"])
-def get_media(asset_id: str, variant: str, request: Request):
+async def get_media(asset_id: str, variant: str, request: Request):
     # One 404 for every miss (bad id, bad variant, unattached, deleted), so the route is no existence oracle.
     not_found = HTTPException(404, "not found")
     name = {f"{v}.webp": v for v in VARIANTS}.get(variant)
@@ -1662,23 +1682,23 @@ def get_media(asset_id: str, variant: str, request: Request):
     store, assets = media_store, timeline_store
     if store is None or assets is None:
         raise HTTPException(503, "media unavailable")
+    slots = _media_slots()
     try:
-        if not assets.is_in_use(parsed):
-            raise not_found
-        if not _MEDIA_READ_SLOTS.acquire(blocking=False):
-            logger.warning("media.serve.busy")
-            raise HTTPException(503, "media unavailable", headers=MEDIA_RETRY_AFTER)
-        try:
-            data = store.get(media_key(parsed, name))
-        finally:
-            _MEDIA_READ_SLOTS.release()
-    except HTTPException:
-        raise
+        await asyncio.wait_for(slots.acquire(), MEDIA_READ_WAIT_SECONDS)
+    except TimeoutError:
+        logger.warning("media.serve.busy")
+        raise HTTPException(503, "media unavailable", headers=MEDIA_RETRY_AFTER) from None
+    try:
+        data = await run_in_threadpool(_read_media, store, assets, parsed, name)
     except MediaNotFound:
         raise not_found from None
     except Exception as exc:
         logger.warning("media.serve.unavailable: %s", type(exc).__name__)
         raise HTTPException(503, "media unavailable", headers=MEDIA_RETRY_AFTER) from exc
+    finally:
+        slots.release()
+    if data is None:
+        raise not_found
     headers = {"Cache-Control": "public, max-age=31536000, immutable", "Content-Length": str(len(data))}
     # shortcut: HEAD still reads the object to know its length; add a store head() if HEAD traffic matters.
     return Response(b"" if request.method == "HEAD" else data, media_type=CONTENT_TYPE, headers=headers)

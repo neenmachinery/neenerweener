@@ -1,6 +1,7 @@
 import asyncio
 import concurrent.futures
 import io
+import json
 import logging
 import re
 import struct
@@ -501,30 +502,97 @@ def served(monkeypatch):
     return TestClient(app.app), store, f"/media/{asset_id}/lg.webp"
 
 
-def test_media_reads_over_the_cap_get_503_with_retry_after_without_touching_the_bucket(served, monkeypatch, caplog):
-    client, store, path = served
-    slots = threading.BoundedSemaphore(1)
-    monkeypatch.setattr(app, "_MEDIA_READ_SLOTS", slots)
+async def asgi_get(path):
+    """One GET straight through the ASGI app on the running loop, as uvicorn would call it."""
+    messages = []
+    scope = {
+        "type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": "GET", "scheme": "http",
+        "path": path, "raw_path": path.encode(), "query_string": b"", "root_path": "",
+        "headers": [(b"host", b"testserver")], "client": ("127.0.0.1", 1), "server": ("testserver", 80),
+    }
+
+    async def receive():
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def send(message):
+        messages.append(message)
+
+    await app.app(scope, receive, send)
+    start = next(m for m in messages if m["type"] == "http.response.start")
+    body = b"".join(m.get("body", b"") for m in messages if m["type"] == "http.response.body")
+    return start["status"], {k.decode().lower(): v.decode() for k, v in start["headers"]}, body
+
+
+def burst(paths):
+    async def run():
+        return await asyncio.gather(*(asgi_get(path) for path in paths))
+
+    return asyncio.run(run())
+
+
+def test_a_burst_over_the_cap_waits_for_a_slot_instead_of_failing(served, monkeypatch):
+    _client, store, path = served
+    active, peak, lock = [0], [0], threading.Lock()
+    real_get = store.get
+
+    def slow_get(key):
+        with lock:
+            active[0] += 1
+            peak[0] = max(peak[0], active[0])
+        time.sleep(0.05)
+        with lock:
+            active[0] -= 1
+        return real_get(key)
+
+    store.get = slow_get
+    responses = burst([path] * (app.MEDIA_READ_CONCURRENCY + 8))
+    assert [(status, body) for status, _headers, body in responses] == [(200, b"image")] * (app.MEDIA_READ_CONCURRENCY + 8)
+    assert peak[0] <= app.MEDIA_READ_CONCURRENCY
+
+
+def test_a_saturated_cap_fails_fast_with_503_and_retry_after(served, monkeypatch, caplog):
+    _client, store, path = served
+    monkeypatch.setattr(app, "MEDIA_READ_CONCURRENCY", 1)
+    monkeypatch.setattr(app, "MEDIA_READ_WAIT_SECONDS", 0.05)
+    entered, release = threading.Event(), threading.Event()
     calls = []
     real_get = store.get
-    store.get = lambda key: calls.append(key) or real_get(key)
-    assert slots.acquire(blocking=False)  # another request holds the only slot
+
+    def stuck_get(key):
+        calls.append(key)
+        entered.set()
+        release.wait(5)
+        return real_get(key)
+
+    store.get = stuck_get
+
+    async def run():
+        first = asyncio.create_task(asgi_get(path))
+        await asyncio.to_thread(entered.wait, 5)
+        started = time.monotonic()
+        busy = await asgi_get(path)
+        elapsed = time.monotonic() - started
+        release.set()
+        return await first, busy, elapsed
+
     caplog.clear()
-    busy = client.get(path)
-    assert (busy.status_code, busy.json()) == (503, {"detail": "media unavailable"})
-    assert busy.headers["retry-after"] == "5"
-    assert "immutable" not in busy.headers.get("cache-control", "")
-    assert calls == [] and "media.serve.busy" in caplog.text
-    slots.release()
-    assert client.get(path).content == b"image"
-    assert client.get(path).status_code == 200, "a finished read gives its slot back"
+    first, busy, elapsed = asyncio.run(run())
+    assert first[0] == 200
+    status, headers, body = busy
+    assert (status, json.loads(body)) == (503, {"detail": "media unavailable"})
+    assert headers["retry-after"] == "5"
+    assert headers["cache-control"] == "no-cache"
+    assert elapsed < 1
+    assert len(calls) == 1, "the rejected request never reached the bucket"
+    assert "media.serve.busy" in caplog.text
 
 
-def test_media_read_errors_are_503_with_retry_after_and_release_the_slot(served, monkeypatch):
+def test_media_read_errors_are_503_with_retry_after_and_release_the_slot(served, monkeypatch, caplog):
     from botocore.exceptions import ReadTimeoutError
 
-    client, store, path = served
-    monkeypatch.setattr(app, "_MEDIA_READ_SLOTS", threading.BoundedSemaphore(1))
+    _client, store, path = served
+    monkeypatch.setattr(app, "MEDIA_READ_CONCURRENCY", 1)
+    monkeypatch.setattr(app, "MEDIA_READ_WAIT_SECONDS", 0.05)
     bucket = S3MediaStore(MediaConfig(**MEDIA_ENV))
 
     def slow(**_kwargs):
@@ -532,12 +600,20 @@ def test_media_read_errors_are_503_with_retry_after_and_release_the_slot(served,
 
     monkeypatch.setattr(bucket.read_client, "get_object", slow)
     monkeypatch.setattr(app, "media_store", bucket)
-    for _ in range(2):  # the second one would be "busy" if the first kept its slot
-        response = client.get(path)
-        assert (response.status_code, response.json()) == (503, {"detail": "media unavailable"})
-        assert response.headers["retry-after"] == "5"
-    monkeypatch.setattr(app, "media_store", store)
-    assert client.get(path).status_code == 200
+    caplog.clear()
+
+    async def sequence():
+        failed = [await asgi_get(path) for _ in range(2)]
+        app.media_store = store
+        return failed, await asgi_get(path)
+
+    failed, ok = asyncio.run(sequence())  # one loop, so the requests share one slot
+    for status, headers, body in failed:
+        assert (status, json.loads(body)) == (503, {"detail": "media unavailable"})
+        assert headers["retry-after"] == "5"
+    assert ok[0] == 200
+    assert "media.serve.unavailable: ReadTimeoutError" in caplog.text
+    assert "media.serve.busy" not in caplog.text, "a failed read gave its slot back"
 
 
 # Postgres-backed: real auth, rate limits, asset rows, and the sweep.

@@ -74,10 +74,12 @@ class MediaConfig:
 
 
 # Attempts count the first try (botocore's `max_attempts` counts retries only).
-# Uploads and deletes come from the admin and the sweep: patient, worst case ~4 x (5 + 30) s.
+# read_timeout bounds each socket read, not a whole request, and an error while streaming the body
+# (`Body.read()`) is not retried. These are per-call limits, not a total deadline.
+# Uploads and deletes come from the admin and the sweep: patient.
 WRITE_TIMEOUTS = {"connect_timeout": 5, "read_timeout": 30, "total_max_attempts": 4}
-# `get` serves the public /media route on a threadpool worker, so a bucket brownout must fail fast:
-# worst case ~2 x (3 + 5) s plus one short backoff.
+# `get` serves the public /media route on a threadpool worker, so a stalled bucket must give up soon:
+# a 3 s connect, 5 s without bytes on any read, one retry of the request.
 READ_TIMEOUTS = {"connect_timeout": 3, "read_timeout": 5, "total_max_attempts": 2}
 
 
