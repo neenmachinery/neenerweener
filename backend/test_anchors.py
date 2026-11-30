@@ -1,3 +1,4 @@
+import html5lib
 from fastapi.testclient import TestClient
 
 import app
@@ -47,4 +48,10 @@ def test_post_request_renders_stable_heading_ids(tmp_path, monkeypatch):
     response = TestClient(app.app).get("/api/posts/anchors")
 
     assert response.status_code == 200
-    assert '<h2 id="a-section">A section<a class="anchor" href="#a-section" aria-label="link to section">#</a></h2>' in response.json()["html"]
+    heading = html5lib.parseFragment(response.json()["html"], namespaceHTMLElements=False).find("h2")
+    assert heading.attrib["id"] == "a-section"
+    assert heading.attrib["data-annotation-block"]
+    assert heading.text == "A section"
+    anchor = heading.find("a")
+    assert anchor.attrib == {"class": "anchor", "href": "#a-section", "aria-label": "link to section"}
+    assert anchor.text == "#"

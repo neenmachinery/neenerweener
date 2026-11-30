@@ -485,7 +485,7 @@ def test_file_posts_parsed_and_rendered_once_until_the_file_changes(tmp_path, mo
     post.write_text("---\ntitle: First\ndate: 2026-01-01\n---\nmemo body one")
     monkeypatch.setattr(app, "POSTS_DIR", posts)
     parses = _counting(monkeypatch, file_posts, "split_frontmatter")
-    renders = _counting(monkeypatch, app.md, "render")
+    renders = _counting(monkeypatch, app.md.renderer, "render")
     c = TestClient(app.app)
     for _ in range(3):
         assert c.get("/api/posts/memo").json()["title"] == "First"
