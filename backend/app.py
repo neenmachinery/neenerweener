@@ -54,7 +54,7 @@ from auth import (
     valid_csrf,
     verify_password,
 )
-from client_identity import railway_client_ip
+from client_identity import railway_rate_ip
 import csp_report
 from cache import cache_control, etag_response
 from machine_auth import (
@@ -419,7 +419,8 @@ def _public_profile(profile: dict) -> dict:
 
 
 def trusted_client_ip(request: Request) -> str | None:
-    return railway_client_ip(request.headers.raw)
+    # Rate limits only, not an address: IPv6 is keyed on its /64 (client_identity.rate_limit_ip).
+    return railway_rate_ip(request.headers.raw)
 
 
 def _admin_config() -> AdminConfig:

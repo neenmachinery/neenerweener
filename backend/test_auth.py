@@ -812,6 +812,22 @@ def test_clients_behind_one_cdn_node_get_separate_ip_buckets(configured_app, mak
     assert other.status_code == 204, "a second client behind the same CDN node must not share the first one's lockout"
 
 
+def test_one_ipv6_64_shares_one_ip_bucket(configured_app, make_client):
+    password, _, _ = configured_app
+    client = make_client(base_url="http://127.0.0.1")
+    for host in range(1, 6):
+        response = client.post(
+            "/api/admin/login", headers=edge_headers(f"2001:db8:1:2::{host:x}"), json={"password": password + secrets.token_hex(2)}
+        )
+        assert response.status_code == 401
+    limited = client.post(
+        "/api/admin/login", headers=edge_headers("2001:db8:1:2::1e"), json={"password": password + secrets.token_hex(2)}
+    )
+    assert limited.status_code == 429, "a new address in the same /64 must share the /64's ip bucket"
+    other = client.post("/api/admin/login", headers=edge_headers("2001:db8:1:3::1"), json={"password": password})
+    assert other.status_code == 204, "a different /64 has its own ip bucket"
+
+
 def test_repeated_real_ip_fields_skip_only_ip():
     identity = RateIdentity.from_headers(
         b"r" * 32,
