@@ -930,6 +930,12 @@ def test_image_alt_entities_outside_images_unchanged():
 def test_data_title_is_not_a_caption():
     assert app.render_post('<p><img src="/x" data-title="dt"></p>') == '<p><img src="/x" data-title="dt"></p>'
     assert "<figcaption>t</figcaption>" in app.render_post('<p><img src="/x" data-title="dt" title="t"></p>')
+    assert app.render_post('<p><img title="t" src="/x"></p>') == '<figure><img title="t" src="/x"><figcaption>t</figcaption></figure>'
+    assert app.render_post('<p><img data-title="dt" src="/x"></p>') == '<p><img data-title="dt" src="/x"></p>'
+
+
+def test_linked_image_alt_keeps_entities_and_escapes():
+    assert app.render_post("[![Tom &amp; \\* &lt;](/images/p.png)](/x)") == '<p><a href="/x"><img src="/images/p.png" alt="Tom &amp; * &lt;" /></a></p>\n'
 
 
 def h1s(page: str) -> list[str]:

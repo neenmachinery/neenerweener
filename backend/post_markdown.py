@@ -47,7 +47,7 @@ md.core.ruler.after("text_join", "image_alt_text", image_alt_text)
 
 
 # A paragraph holding only an image with a title, ![alt](src "caption"), becomes a figure with that caption.
-CAPTIONED = re.compile(r'<p>(<img [^>]*?\stitle="([^"]*)"[^>]*>)</p>')
+CAPTIONED = re.compile(r'<p>(<img\s(?:[^>]*?\s)?title="([^"]*)"[^>]*>)</p>')
 
 
 def caption_figures(html: str) -> str:

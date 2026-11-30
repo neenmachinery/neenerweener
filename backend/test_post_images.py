@@ -171,6 +171,9 @@ def test_resize_keeps_entities_and_escapes_in_alt():
     resized = edit(post_images.resize, body, A, 300)
     assert resized == f'<img src="/media/{A}/lg.webp" {rendered} width="300">\n'
     assert rendered in app.render_post(resized)
+    moved = edit(post_images.move, f"x\n\n{body}", A, 0)
+    assert moved.startswith(body) and images(moved)[A].alt == "Tom & Jerry * 5 < 6"
+    assert rendered in app.render_post(moved)
 
 
 def test_resized_captioned_image_stays_a_figure_and_still_moves_whole():
