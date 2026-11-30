@@ -117,11 +117,32 @@ it.each(["selection is not annotatable", "selection is ambiguous", "annotation o
 });
 
 it("uses two-step delete", async () => {
-  api.list.mockImplementation(() => ok([row()])); await render(article('<p><span class="ann" data-annotation-id="7"><span class="sidenote"></span></span></p>')); click("delete"); expect(api.remove).not.toHaveBeenCalled(); click("confirm delete"); await settle(); expect(api.remove).toHaveBeenCalledTimes(1);
+  api.list.mockImplementation(() => ok([row()])); await render(article('<p><span class="ann" data-annotation-id="7"><span class="sidenote"></span></span></p>')); expect(button("delete").textContent).toBe("delete"); click("delete"); expect(api.remove).not.toHaveBeenCalled(); click("confirm delete"); await settle(); expect(api.remove).toHaveBeenCalledTimes(1);
 });
 
 it("repairs with put semantics, keeps the note, and never creates", async () => {
   history.replaceState(null, "", "/posts/harness?repair=7"); api.list.mockImplementation(() => ok([row({ status: "orphaned", reason: "not-found" })])); const root = await render();
   expect((document.querySelector("textarea") as HTMLTextAreaElement).value).toBe("note text"); selectWord(root); click("save"); await settle();
   expect(api.repair).toHaveBeenCalledWith(7, "harness", expect.objectContaining({ block_text: "before selected after", start: 7, end: 15 }), expect.any(AbortSignal)); expect(api.create).not.toHaveBeenCalled(); expect(api.update).not.toHaveBeenCalled();
+});
+
+it("puts the control and editor right after the selected block and returns focus on cancel and Escape", async () => {
+  const root = await render(article("<p>before <em>selected</em> after</p><p>later</p>")); selectWord(root);
+  expect(root.querySelector("p")!.nextElementSibling!.querySelector("button")!.textContent).toBe("annotate selection");
+  act(() => button("annotate selection").focus()); click("annotate selection");
+  expect(document.activeElement).toBe(root.querySelector("p + .annotation-slot textarea"));
+  click("cancel"); expect(document.activeElement).toBe(button("annotate selection"));
+  click("annotate selection"); act(() => { document.activeElement!.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })); });
+  expect(document.querySelector("textarea")).toBeNull(); expect(document.activeElement).toBe(button("annotate selection"));
+});
+
+it("focuses the saved note's displayed marker, or the note after a failed save", async () => {
+  vi.spyOn(Element.prototype, "getClientRects").mockImplementation(function (this: Element) { return (this.matches("summary") ? [{}] : []) as unknown as DOMRectList; });
+  api.create.mockImplementationOnce(() => fail("selection is ambiguous")).mockImplementationOnce(() => ok(row({ id: 3 })));
+  const changed = '<p><span class="ann" data-annotation-id="3"><mark>selected</mark><sup class="ann-ref-wide"><a href="#note-1-narrow">1</a></sup></span></p><details class="ann-note" data-annotation-id="3"><summary>note 1</summary></details>';
+  const root = await render(article(), { onChanged: async () => { root.innerHTML = changed; } }); selectWord(root); click("annotate selection");
+  type(document.querySelector("textarea")!, "note text"); act(() => button("save").focus()); click("save"); await settle();
+  expect(document.activeElement).toBe(document.querySelector("textarea"));
+  click("save"); await settle();
+  expect(document.activeElement).toBe(root.querySelector("summary"));
 });
