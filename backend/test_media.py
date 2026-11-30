@@ -1,6 +1,7 @@
 import asyncio
 import concurrent.futures
 import io
+import json
 import logging
 import re
 import struct
@@ -616,20 +617,160 @@ def test_s3_store_maps_put_get_delete_to_the_bucket():
     from botocore.stub import Stubber
 
     store = S3MediaStore(MediaConfig(**MEDIA_ENV))
-    with Stubber(store.client) as stub:
-        stub.add_response(
+    with Stubber(store.client) as writes, Stubber(store.read_client) as reads:
+        writes.add_response(
             "put_object", {}, {"Bucket": "fake-bucket", "Key": "media/x/lg.webp", "Body": b"bytes", "ContentType": "image/webp"}
         )
-        stub.add_response(
+        reads.add_response(
             "get_object",
             {"Body": StreamingBody(io.BytesIO(b"bytes"), 5)},
             {"Bucket": "fake-bucket", "Key": "media/x/lg.webp"},
         )
-        stub.add_response("delete_object", {}, {"Bucket": "fake-bucket", "Key": "media/x/lg.webp"})
+        writes.add_response("delete_object", {}, {"Bucket": "fake-bucket", "Key": "media/x/lg.webp"})
         store.put("media/x/lg.webp", b"bytes", "image/webp")
         assert store.get("media/x/lg.webp") == b"bytes"
         store.delete("media/x/lg.webp")
-        stub.assert_no_pending_responses()
+        writes.assert_no_pending_responses()
+        reads.assert_no_pending_responses()
+
+
+def test_s3_reads_fail_fast_and_writes_stay_patient():
+    store = S3MediaStore(MediaConfig(**MEDIA_ENV))
+    reads, writes = store.read_client.meta.config, store.client.meta.config
+    assert (reads.connect_timeout, reads.read_timeout, reads.retries) == (3, 5, {"total_max_attempts": 2, "mode": "standard"})
+    assert (writes.connect_timeout, writes.read_timeout, writes.retries) == (5, 30, {"total_max_attempts": 4, "mode": "standard"})
+    for config in (reads, writes):
+        assert config.s3 == {"addressing_style": "virtual"}
+
+
+class InUseAssets(FakeAssets):
+    def is_in_use(self, asset_id):
+        return True
+
+
+@pytest.fixture
+def served(monkeypatch):
+    """The public media route over an in-memory bucket, without Postgres."""
+    store = MemoryMediaStore()
+    asset_id = uuid.uuid4()
+    store.put(f"media/{asset_id}/lg.webp", b"image", "image/webp")
+    monkeypatch.setattr(app, "media_store", store)
+    monkeypatch.setattr(app, "timeline_store", InUseAssets())
+    return TestClient(app.app), store, f"/media/{asset_id}/lg.webp"
+
+
+async def asgi_get(path):
+    """One GET straight through the ASGI app on the running loop, as uvicorn would call it."""
+    messages = []
+    scope = {
+        "type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": "GET", "scheme": "http",
+        "path": path, "raw_path": path.encode(), "query_string": b"", "root_path": "",
+        "headers": [(b"host", b"testserver")], "client": ("127.0.0.1", 1), "server": ("testserver", 80),
+    }
+
+    async def receive():
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def send(message):
+        messages.append(message)
+
+    await app.app(scope, receive, send)
+    start = next(m for m in messages if m["type"] == "http.response.start")
+    body = b"".join(m.get("body", b"") for m in messages if m["type"] == "http.response.body")
+    return start["status"], {k.decode().lower(): v.decode() for k, v in start["headers"]}, body
+
+
+def burst(paths):
+    async def run():
+        return await asyncio.gather(*(asgi_get(path) for path in paths))
+
+    return asyncio.run(run())
+
+
+def test_a_burst_over_the_cap_waits_for_a_slot_instead_of_failing(served, monkeypatch):
+    _client, store, path = served
+    active, peak, lock = [0], [0], threading.Lock()
+    real_get = store.get
+
+    def slow_get(key):
+        with lock:
+            active[0] += 1
+            peak[0] = max(peak[0], active[0])
+        time.sleep(0.05)
+        with lock:
+            active[0] -= 1
+        return real_get(key)
+
+    store.get = slow_get
+    responses = burst([path] * (app.MEDIA_READ_CONCURRENCY + 8))
+    assert [(status, body) for status, _headers, body in responses] == [(200, b"image")] * (app.MEDIA_READ_CONCURRENCY + 8)
+    assert peak[0] <= app.MEDIA_READ_CONCURRENCY
+
+
+def test_a_saturated_cap_fails_fast_with_503_and_retry_after(served, monkeypatch, caplog):
+    _client, store, path = served
+    monkeypatch.setattr(app, "MEDIA_READ_CONCURRENCY", 1)
+    monkeypatch.setattr(app, "MEDIA_READ_WAIT_SECONDS", 0.05)
+    entered, release = threading.Event(), threading.Event()
+    calls = []
+    real_get = store.get
+
+    def stuck_get(key):
+        calls.append(key)
+        entered.set()
+        release.wait(5)
+        return real_get(key)
+
+    store.get = stuck_get
+
+    async def run():
+        first = asyncio.create_task(asgi_get(path))
+        await asyncio.to_thread(entered.wait, 5)
+        started = time.monotonic()
+        busy = await asgi_get(path)
+        elapsed = time.monotonic() - started
+        release.set()
+        return await first, busy, elapsed
+
+    caplog.clear()
+    first, busy, elapsed = asyncio.run(run())
+    assert first[0] == 200
+    status, headers, body = busy
+    assert (status, json.loads(body)) == (503, {"detail": "media unavailable"})
+    assert headers["retry-after"] == "5"
+    assert headers["cache-control"] == "no-cache"
+    assert elapsed < 1
+    assert len(calls) == 1, "the rejected request never reached the bucket"
+    assert "media.serve.busy" in caplog.text
+
+
+def test_media_read_errors_are_503_with_retry_after_and_release_the_slot(served, monkeypatch, caplog):
+    from botocore.exceptions import ReadTimeoutError
+
+    _client, store, path = served
+    monkeypatch.setattr(app, "MEDIA_READ_CONCURRENCY", 1)
+    monkeypatch.setattr(app, "MEDIA_READ_WAIT_SECONDS", 0.05)
+    bucket = S3MediaStore(MediaConfig(**MEDIA_ENV))
+
+    def slow(**_kwargs):
+        raise ReadTimeoutError(endpoint_url="https://storage.invalid")
+
+    monkeypatch.setattr(bucket.read_client, "get_object", slow)
+    monkeypatch.setattr(app, "media_store", bucket)
+    caplog.clear()
+
+    async def sequence():
+        failed = [await asgi_get(path) for _ in range(2)]
+        app.media_store = store
+        return failed, await asgi_get(path)
+
+    failed, ok = asyncio.run(sequence())  # one loop, so the requests share one slot
+    for status, headers, body in failed:
+        assert (status, json.loads(body)) == (503, {"detail": "media unavailable"})
+        assert headers["retry-after"] == "5"
+    assert ok[0] == 200
+    assert "media.serve.unavailable: ReadTimeoutError" in caplog.text
+    assert "media.serve.busy" not in caplog.text, "a failed read gave its slot back"
 
 
 # Postgres-backed: real auth, rate limits, asset rows, and the sweep.
@@ -1695,7 +1836,7 @@ def test_bucket_store_maps_no_such_key_to_404_and_other_errors_to_503(author, mo
     bucket = S3MediaStore(MediaConfig(**MEDIA_ENV))
     monkeypatch.setattr(app, "media_store", bucket)
     public = TestClient(app.app)
-    with Stubber(bucket.client) as stub:
+    with Stubber(bucket.read_client) as stub:
         stub.add_client_error("get_object", "NoSuchKey", http_status_code=404)
         stub.add_client_error("get_object", "AccessDenied", "fake-secret detail", http_status_code=403)
         missing = public.get(f"/media/{asset_id}/lg.webp")
