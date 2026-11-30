@@ -57,11 +57,6 @@ RATE_WINDOW_MINUTES = 15
 EXCHANGE_GLOBAL_FAILURE_LIMIT = 1000
 # A request with no usable client IP has no per-IP bucket, so it keeps the old global cap.
 NO_IP_EXCHANGE_GLOBAL_FAILURE_LIMIT = 30
-# Failures count per (client IP, fingerprint), so failures from other IPs cannot lock a key
-# out. This per-fingerprint backstop does not block a request whose IP and (IP, fingerprint)
-# are under their own limits, so in effect it only caps requests without a client IP; the
-# per-IP and global limits bound verification work for requests with one.
-EXCHANGE_FINGERPRINT_FAILURE_LIMIT = 100
 MAX_REQUEST_BYTES = 16_384
 ARMORED_SIGNATURE = re.compile(
     r"\A-----BEGIN SSH SIGNATURE-----\n"
@@ -379,6 +374,8 @@ RateLimits = tuple[tuple["ColumnElement[bool] | None", int], ...]
 
 
 def _exchange_limits(ip_key: bytes | None, fingerprint_key: bytes | None) -> RateLimits:
+    """Failures count per (client IP, fingerprint), never per fingerprint alone, so other
+    IPs' failures cannot lock a key out; the per-IP and global caps bound verify work."""
     events = machine_auth_events.c
     global_limit = (
         EXCHANGE_GLOBAL_FAILURE_LIMIT if ip_key else NO_IP_EXCHANGE_GLOBAL_FAILURE_LIMIT
@@ -397,15 +394,6 @@ def _exchange_limits(ip_key: bytes | None, fingerprint_key: bytes | None) -> Rat
                 5,
             )
         )
-        # With a client IP, the per-IP and (IP, fingerprint) limits above already decide;
-        # other IPs' failures must not block it. Without one, the backstop applies.
-        if ip_key is None:
-            limits.append(
-                (
-                    events.fingerprint_key == fingerprint_key,
-                    EXCHANGE_FINGERPRINT_FAILURE_LIMIT,
-                )
-            )
     return tuple(limits)
 
 

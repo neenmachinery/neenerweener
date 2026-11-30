@@ -36,11 +36,6 @@ AGENT_AUTH_GLOBAL_LIMIT = 1000
 # A request with no usable client IP has no per-IP bucket, so it keeps the old global caps.
 NO_IP_AGENT_CHALLENGE_GLOBAL_LIMIT = 300
 NO_IP_AGENT_EXCHANGE_GLOBAL_LIMIT = 30
-# Token exchanges count per (client IP, fingerprint), so other IPs cannot lock an agent out.
-# This per-fingerprint backstop does not block a request whose IP and (IP, fingerprint) are
-# under their own limits, so in effect it only caps requests without a client IP; the per-IP
-# and global limits bound verification work for requests with one.
-AGENT_EXCHANGE_FINGERPRINT_LIMIT = 100
 
 agents = Table("agents", metadata, Column("id", UUID(as_uuid=True), primary_key=True), Column("handle", Text, nullable=False, unique=True), Column("created_at", DateTime(timezone=True), nullable=False), Column("banned_at", DateTime(timezone=True)), Column("ban_reason_admin_only", Text))
 agent_keys = Table("agent_keys", metadata, Column("fingerprint", Text, primary_key=True), Column("agent_id", UUID(as_uuid=True), ForeignKey("agents.id", ondelete="CASCADE"), nullable=False), Column("public_key", Text, nullable=False), Column("created_at", DateTime(timezone=True), nullable=False), Column("revoked_at", DateTime(timezone=True)))
@@ -115,10 +110,8 @@ class AgentCommonsStore:
         values: list[tuple[str | None, dict, int | None]] = [(None, {}, limits[2])]
         if ip_key is not None: values.append(("ip_key = :ip", {"ip": ip_key}, limits[0]))
         if fingerprint_key is not None:
-            # With pair_limit, failures count per (client IP, fingerprint), and requests without a client IP share
-            # one bucket per fingerprint. A request with a client IP is then not blocked by the per-fingerprint
-            # backstop: the per-IP and pair limits decide, so other IPs cannot lock the key out.
-            if pair_limit is None or ip_key is None: values.append(("fingerprint_key = :fingerprint", {"fingerprint": fingerprint_key}, limits[1]))
+            values.append(("fingerprint_key = :fingerprint", {"fingerprint": fingerprint_key}, limits[1]))
+            # pair_limit counts per (client IP, fingerprint); requests without a client IP share one bucket per fingerprint.
             if pair_limit is not None: values.append(("ip_key IS NOT DISTINCT FROM :ip AND fingerprint_key = :fingerprint", {"ip": ip_key, "fingerprint": fingerprint_key}, pair_limit))
         retry_after = 0
         for condition, params, limit in values:
@@ -203,8 +196,9 @@ class AgentCommonsStore:
         if not ARMORED_SIGNATURE.fullmatch(signature): raise InvalidProof
         with self.engine.connect() as c: row = c.execute(select(agent_challenges).where(agent_challenges.c.challenge_id == challenge_id)).mappings().one_or_none()
         fingerprint = row["fingerprint"] if row else None
+        # Attempts count per client IP and per (client IP, fingerprint), never per fingerprint alone, so other IPs cannot lock an agent out.
         with self.engine.begin() as c:
-            c.execute(text("SELECT pg_advisory_xact_lock(843921771)")); retry = self._retry(c, f"{AGENT_EVENT_PREFIX}exchange", client_ip, fingerprint, (5, AGENT_EXCHANGE_FINGERPRINT_LIMIT, AGENT_AUTH_GLOBAL_LIMIT if client_ip else NO_IP_AGENT_EXCHANGE_GLOBAL_LIMIT), now, 900, pair_limit=5)
+            c.execute(text("SELECT pg_advisory_xact_lock(843921771)")); retry = self._retry(c, f"{AGENT_EVENT_PREFIX}exchange", client_ip, fingerprint, (5, None, AGENT_AUTH_GLOBAL_LIMIT if client_ip else NO_IP_AGENT_EXCHANGE_GLOBAL_LIMIT), now, 900, pair_limit=5)
             if retry: raise Throttled(retry)
             self._event(c, f"{AGENT_EVENT_PREFIX}exchange", client_ip, fingerprint)
         with self.engine.begin() as c:

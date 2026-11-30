@@ -781,7 +781,11 @@ def test_successful_exchange_clears_ip_and_fingerprint_failures(machine_app):
     assert failures == []
 
 
-def _fill_fingerprint_cap(store, secret, fingerprint_key, count):
+# Failures for one key from many other IPs; above the old per-fingerprint limit of 5.
+OTHER_IP_FAILURES = 100
+
+
+def _fill_other_ip_failures(store, secret, fingerprint_key, count):
     """Insert failures for one key, one per IP (each IP under its own limits)."""
     with store.engine.begin() as connection:
         connection.execute(
@@ -809,18 +813,18 @@ def _exchange_failure_count(store, fingerprint_key):
         )
 
 
-@pytest.mark.parametrize("cap_filled", [False, True])
+@pytest.mark.parametrize("other_ips_failed", [False, True])
 def test_concurrent_exchanges_cannot_exceed_the_fingerprint_verify_limit(
-    machine_app, monkeypatch, cap_filled
+    machine_app, monkeypatch, other_ips_failed
 ):
     _private, _public, store, secret = machine_app
     config = MachineAuthConfig.from_env()
     fingerprint = next(iter(config.keys))
     fingerprint_key = rate_limit_key(secret, "fingerprint", fingerprint)
-    prefilled = machine_auth.EXCHANGE_FINGERPRINT_FAILURE_LIMIT if cap_filled else 0
+    prefilled = OTHER_IP_FAILURES if other_ips_failed else 0
     if prefilled:
-        # Past the per-fingerprint backstop, one IP is still held to its own limits.
-        _fill_fingerprint_cap(store, secret, fingerprint_key, prefilled)
+        # Many failures from other IPs do not change one IP's own limits.
+        _fill_other_ip_failures(store, secret, fingerprint_key, prefilled)
     challenge = store.issue_challenge(fingerprint, "198.51.100.1", config)
     condition = threading.Condition()
     release = threading.Event()
@@ -978,25 +982,24 @@ def test_attacker_ip_stays_limited_for_the_fingerprint_with_a_valid_proof(machin
     assert limited.headers["Retry-After"].isdigit()
 
 
-def test_fingerprint_cap_does_not_block_an_ip_under_its_own_limits(
+def test_other_ips_failures_do_not_block_an_ip_under_its_own_limits(
     machine_app, monkeypatch
 ):
     private, _public, store, secret = machine_app
     client = TestClient(app.app, base_url="http://127.0.0.1")
     fingerprint = next(iter(MachineAuthConfig.from_env().keys))
     fingerprint_key = rate_limit_key(secret, "fingerprint", fingerprint)
-    limit = machine_auth.EXCHANGE_FINGERPRINT_FAILURE_LIMIT
-    assert limit == 100
+    limit = OTHER_IP_FAILURES
     owner, attacker = "198.51.100.2", "203.0.113.1"
     challenge = client.post(
         "/api/cli/auth/challenge", json={"key_fingerprint": fingerprint}
     ).json()
-    # The owner mistypes once, then the cap is filled by other IPs: 5 from one
+    # The owner mistypes once, then other IPs fail for the key: 5 from one
     # attacker IP and the rest spread over many.
     assert _cli_token(client, challenge["challenge_id"], WRONG_SIGNATURE, owner).status_code == 401
     for _ in range(5):
         assert _cli_token(client, challenge["challenge_id"], WRONG_SIGNATURE, attacker).status_code == 401
-    _fill_fingerprint_cap(store, secret, fingerprint_key, limit - 6)
+    _fill_other_ip_failures(store, secret, fingerprint_key, limit - 6)
     assert _exchange_failure_count(store, fingerprint_key) == limit
     real_verify = machine_auth._verify_signature
     verifies = []
@@ -1014,7 +1017,7 @@ def test_fingerprint_cap_does_not_block_an_ip_under_its_own_limits(
     # A fresh IP is verified; a bad proof counts toward its own limits as usual.
     assert _cli_token(client, challenge["challenge_id"], WRONG_SIGNATURE, "198.51.100.3").status_code == 401
     assert verifies == [1]
-    # The owner, under its own limits, gets a token despite the filled cap.
+    # The owner, under its own limits, gets a token despite the other failures.
     assert _cli_token(client, challenge["challenge_id"], signature, owner).status_code == 200
     assert verifies == [1, 1]
 
@@ -1069,12 +1072,14 @@ def test_success_clears_only_its_own_ip_and_fingerprint_failures(machine_app):
     assert _cli_token(client, retry["challenge_id"], WRONG_SIGNATURE, attacker).status_code == 429
 
 
-def test_requests_without_ip_stay_under_the_fingerprint_cap():
-    fingerprint_key = b"f" * 32
+def test_exchange_limits_have_no_per_fingerprint_cap():
+    ip_key, fingerprint_key = b"i" * 32, b"f" * 32
+    with_ip = machine_auth._exchange_limits(ip_key, fingerprint_key)
     without_ip = machine_auth._exchange_limits(None, fingerprint_key)
-    with_ip = machine_auth._exchange_limits(b"i" * 32, fingerprint_key)
-    assert machine_auth.EXCHANGE_FINGERPRINT_FAILURE_LIMIT in [limit for _clause, limit in without_ip]
-    assert machine_auth.EXCHANGE_FINGERPRINT_FAILURE_LIMIT not in [limit for _clause, limit in with_ip]
+    # Global, per IP, per (IP, fingerprint); nothing per fingerprint alone.
+    assert [limit for _clause, limit in with_ip] == [machine_auth.EXCHANGE_GLOBAL_FAILURE_LIMIT, 5, 5]
+    # Without an IP: the no-IP global and the shared no-IP pair bucket.
+    assert [limit for _clause, limit in without_ip] == [machine_auth.NO_IP_EXCHANGE_GLOBAL_FAILURE_LIMIT, 5]
 
 
 def test_requests_without_ip_share_one_pair_bucket(machine_app):

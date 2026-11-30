@@ -533,7 +533,11 @@ def test_failed_agent_proofs_from_another_ip_do_not_lock_the_key_out(agent_app):
     assert _agent_token(client, challenge, sign(private, challenge["message"]), owner).status_code == 200
 
 
-def _fill_agent_exchange_cap(store, fingerprint, count):
+# Attempts for one key from many other IPs; above the old per-fingerprint limit of 5.
+OTHER_IP_ATTEMPTS = 100
+
+
+def _fill_other_ip_attempts(store, fingerprint, count):
     secret = store._secret()
     with store.engine.begin() as connection:
         connection.execute(
@@ -549,18 +553,17 @@ def _fill_agent_exchange_cap(store, fingerprint, count):
         )
 
 
-def test_agent_fingerprint_cap_does_not_block_a_renewing_agent(agent_app, monkeypatch):
+def test_other_ips_attempts_do_not_block_a_renewing_agent(agent_app, monkeypatch):
     client, store, private, public = agent_app
     identity = register(client, private, public, "capped_agent")
-    limit = agent_commons.AGENT_EXCHANGE_FINGERPRINT_LIMIT
-    assert limit == 100
+    limit = OTHER_IP_ATTEMPTS
     agent_ip, attacker = "198.51.100.2", "203.0.113.1"
-    # The agent got a token from its IP (a counted attempt), then the cap is filled.
+    # The agent got a token from its IP (a counted attempt), then other IPs try the key.
     first = _agent_challenge(client, identity["fingerprint"], agent_ip)
     assert _agent_token(client, first, sign(private, first["message"]), agent_ip).status_code == 200
     attack = _agent_challenge(client, identity["fingerprint"], attacker)
     assert [_agent_token(client, attack, WRONG_SIGNATURE, attacker).status_code for _ in range(5)] == [401] * 5
-    _fill_agent_exchange_cap(store, identity["fingerprint"], limit - 6)
+    _fill_other_ip_attempts(store, identity["fingerprint"], limit - 6)
     real_verify = agent_commons.verify_auth_signature
     verifies = []
 
@@ -581,16 +584,19 @@ def test_agent_fingerprint_cap_does_not_block_a_renewing_agent(agent_app, monkey
     assert verifies == [1]
 
 
-def test_agent_fingerprint_backstop_only_caps_requests_without_ip(agent_app):
+def test_agent_exchange_without_ip_is_capped_by_pair_and_no_ip_global(agent_app):
     client, store, private, public = agent_app
-    identity = register(client, private, public, "backstop_agent")
-    limit = agent_commons.AGENT_EXCHANGE_FINGERPRINT_LIMIT
-    _fill_agent_exchange_cap(store, identity["fingerprint"], limit)
-    now = datetime.now(timezone.utc)
-    event = f"{machine_auth.AGENT_EVENT_PREFIX}exchange"
+    identity = register(client, private, public, "no_ip_capped_agent")
+    challenge = client.post("/api/agents/auth/challenge", json={"key_fingerprint": identity["fingerprint"]}).json()
+    # The shared no-IP (IP, fingerprint) bucket: 5 attempts, then 429.
+    assert [client.post("/api/agents/auth/token", json={"challenge_id": challenge["challenge_id"], "signature": WRONG_SIGNATURE}).status_code for _ in range(6)] == [401] * 5 + [429]
+    # The no-IP global cap of 30 counts every exchange attempt, from any IP or key.
     with store.engine.begin() as connection:
-        assert store._retry(connection, event, None, identity["fingerprint"], (5, limit, None), now, 900, pair_limit=5)
-        assert store._retry(connection, event, "198.51.100.9", identity["fingerprint"], (5, limit, None), now, 900, pair_limit=5) is None
+        connection.execute(delete(machine_auth_events))
+    _fill_other_ip_attempts(store, "SHA256:other", agent_commons.NO_IP_AGENT_EXCHANGE_GLOBAL_LIMIT)
+    assert client.post("/api/agents/auth/token", json={"challenge_id": challenge["challenge_id"], "signature": sign(private, challenge["message"])}).status_code == 429
+    # A client with an IP is not blocked by those attempts.
+    assert _agent_token(client, challenge, sign(private, challenge["message"]), "198.51.100.9").status_code == 200
 
 
 def test_global_agent_auth_limits_above_old_ceilings_do_not_block_another_ip(agent_app):
