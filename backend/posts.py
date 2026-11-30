@@ -34,17 +34,15 @@ from sqlalchemy.engine import Connection, Engine
 from sqlalchemy.exc import IntegrityError
 
 from timeline import (
-    CONNECT_TIMEOUT_SECONDS,
-    POOL_TIMEOUT_SECONDS,
-    STATEMENT_TIMEOUT_MS,
+    IMAGE_IN_USE,
     TORONTO,
     InvalidAttachment,
     _lock_assets,
     _replace_media_ownership,
-    database_engine,
     media_assets,
     metadata,
     site_profile,
+    store_engine,
 )
 
 MAX_TITLE_CHARS = 200
@@ -54,6 +52,7 @@ MAX_TAGS = 20
 MAX_TAG_CHARS = 50
 SLUG = re.compile(r"[a-z0-9-]{1,100}\Z")
 MANAGED_MEDIA_REFERENCE = re.compile(r"/media/([0-9a-fA-F-]{36})/(?:sm|lg)\.webp\Z")
+IMAGE_ID_NOT_LOWERCASE = "image id must be lowercase"
 ACTIONS = ("save", "publish", "unpublish", "rename", "delete", "restore")
 
 web_posts = Table(
@@ -225,14 +224,17 @@ def _media_ids(rendered_html: str) -> list[uuid.UUID]:
             asset_id = uuid.UUID(managed.group(1))
         except ValueError as exc:
             raise InvalidAttachment("invalid local media image") from exc
-        if str(asset_id) != managed.group(1).lower() or asset_id in ids:
+        if str(asset_id) != managed.group(1):  # /media/ serves only the canonical form
+            if str(asset_id) == managed.group(1).lower():
+                raise InvalidAttachment(IMAGE_ID_NOT_LOWERCASE)
             raise InvalidAttachment("invalid local media image")
-        ids.append(asset_id)
+        if asset_id not in ids:  # one image shown twice still has one owner row
+            ids.append(asset_id)
     return ids
 
 
 def _default_renderer(body_markdown: str) -> str:
-    from app import render_post
+    from post_markdown import render_post
 
     return render_post(body_markdown)
 
@@ -246,15 +248,7 @@ class PostStore:
         reserved_slugs: Callable[[], Collection[str]] = lambda: (),
         renderer: Callable[[str], str] = _default_renderer,
     ):
-        self.engine = engine or database_engine(
-            database_url,
-            pool_pre_ping=True,
-            pool_timeout=POOL_TIMEOUT_SECONDS,
-            connect_args={
-                "connect_timeout": CONNECT_TIMEOUT_SECONDS,
-                "options": f"-c statement_timeout={STATEMENT_TIMEOUT_MS}",
-            },
-        )
+        self.engine = engine or store_engine(database_url)
         self.reserved_slugs = reserved_slugs
         self.renderer = renderer
 
@@ -698,5 +692,7 @@ def _raise_conflict(exc: IntegrityError) -> None:
     constraint = getattr(getattr(exc.orig, "diag", None), "constraint_name", None)
     if constraint in {"web_post_slugs_pkey", "uq_web_post_slugs_canonical_post"}:
         raise InvalidPost("slug already used") from exc
-    if constraint in {"web_post_media_asset_id_key", "web_post_media_pkey"}:
+    if constraint == "web_post_media_asset_id_key":
+        raise InvalidAttachment(IMAGE_IN_USE) from exc
+    if constraint == "web_post_media_pkey":
         raise InvalidAttachment from exc

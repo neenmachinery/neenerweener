@@ -9,6 +9,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy import delete, text
 
 import app
+import post_markdown
 from annotations import Annotation, AnnotationStore, Selector, _blocks, _markdown, post_annotations, render_with_annotations, resolve, validate_note, validate_selector
 
 
@@ -283,11 +284,8 @@ def test_rendered_mark_fragments_match_every_canonical_segment(body):
 
 
 @pytest.fixture
-def annotation_db():
-    url = os.environ.get("DATABASE_URL")
-    if not url:
-        pytest.skip("DATABASE_URL not configured")
-    store = AnnotationStore(url)
+def annotation_db(database_url):
+    store = AnnotationStore(database_url)
     post_annotations.metadata.create_all(store.engine)
     with store.engine.begin() as connection:
         connection.execute(delete(post_annotations))
@@ -528,3 +526,23 @@ def test_document_order_controls_note_numbers_and_long_notes_stay_visible():
 def test_note_newlines_are_preserved_in_both_copies():
     rendered = render_with_annotations("text", [Annotation(1, "sample", Selector("paragraph", 0, "text"), "one  two\nthree")]).html
     assert "one  two\nthree" in rendered
+
+
+@pytest.mark.parametrize("body", [(app.POSTS_DIR / "harness.md").read_text(), "## heading\n\n```python\nx = 1\n```\n\ntext"])
+def test_unresolved_annotations_render_like_a_plain_post(body, monkeypatch):
+    monkeypatch.setattr(app, "annotation_store", _FakeStore())
+    app.annotation_store.rows = [row(1, "no such text anywhere")]
+    monkeypatch.setattr(app, "post_catalog", _Catalog(body))
+    assert render_with_annotations(body, app.annotation_store.rows, app.md).html == app.md.render(body, {"heading_anchors": True})
+    assert app._get_post_data("sample")["html"] == app.render_post(body)
+
+
+def test_annotated_post_parses_the_body_at_most_twice(monkeypatch):
+    calls = []
+    parse = post_markdown.MarkdownIt.parse
+    monkeypatch.setattr(post_markdown.MarkdownIt, "parse", lambda self, *args, **kwargs: calls.append(1) or parse(self, *args, **kwargs))
+    monkeypatch.setattr(app, "annotation_store", _FakeStore())
+    app.annotation_store.rows = [row(1, "text")]
+    monkeypatch.setattr(app, "post_catalog", _Catalog("text"))
+    assert 'class="ann-note"' in app._get_post_data("sample")["html"]
+    assert len(calls) == 2  # one parse to render with heading anchors, one inside resolve

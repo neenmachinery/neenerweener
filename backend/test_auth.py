@@ -1,9 +1,13 @@
+import asyncio
 import concurrent.futures
+import json
 import logging
 import os
 import secrets
 import subprocess
 import sys
+import threading
+import time
 import uuid
 from datetime import datetime, timedelta, timezone
 
@@ -11,6 +15,8 @@ import app
 import pytest
 from auth import (
     DEVELOPMENT_COOKIE,
+    GLOBAL_FAILURE_LIMIT,
+    IP_FAILURE_LIMIT,
     PRODUCTION_COOKIE,
     AdminConfig,
     AuthStore,
@@ -21,7 +27,7 @@ from auth import (
     main,
 )
 from fastapi.testclient import TestClient
-from sqlalchemy import delete, event, inspect, select, text, update
+from sqlalchemy import delete, event, insert, inspect, select, text, update
 from sqlalchemy.exc import IntegrityError
 from posts import (
     PostStore,
@@ -31,7 +37,7 @@ from posts import (
     web_post_tags,
     web_posts,
 )
-from timeline import TimelineStore, timeline_entries
+from timeline import TimelineStore, media_assets, timeline_entries
 
 
 @pytest.fixture(scope="session")
@@ -55,10 +61,7 @@ def make_client():
 
 
 @pytest.fixture
-def configured_app(monkeypatch, admin_password):
-    database_url = os.environ.get("DATABASE_URL")
-    if not database_url:
-        pytest.skip("DATABASE_URL not configured")
+def configured_app(monkeypatch, admin_password, database_url):
     password, password_hash = admin_password
     auth_store = AuthStore(database_url)
     timeline_store = TimelineStore(database_url)
@@ -221,7 +224,7 @@ def test_login_rejects_unencodable_password_like_wrong_password(configured_app, 
     client = make_client(base_url="http://127.0.0.1")
 
     def attempt(value, ip):
-        headers = {"Origin": "http://127.0.0.1", "X-Forwarded-For": ip}
+        headers = {"Origin": "http://127.0.0.1", "X-Real-IP": ip}
         if "\ud800" in value:
             headers["Content-Type"] = "application/json"
             return client.post(
@@ -333,7 +336,7 @@ def test_signed_out_session_expiry_and_logout_clear_the_admin_hint(configured_ap
     assert_hint_cleared(secure.get("/api/admin/session"), secure=True)
 
 
-def test_session_persists_as_digests_and_survives_store_restart(configured_app, make_client):
+def test_session_persists_as_digests_and_survives_store_restart(configured_app, make_client, database_url):
     password, auth_store, _ = configured_app
     client, csrf = authenticated_client(password, make_client)
     cookie = client.cookies.get(DEVELOPMENT_COOKIE)
@@ -342,7 +345,7 @@ def test_session_persists_as_digests_and_survives_store_restart(configured_app, 
     stored = b"".join((row["token_digest"], row["csrf_digest"], row["password_hash_identity"]))
     assert cookie.encode() not in stored
     assert csrf.encode() not in stored
-    restarted = AuthStore(os.environ["DATABASE_URL"])
+    restarted = AuthStore(database_url)
     try:
         assert restarted.session(cookie, os.environ["ADMIN_PASSWORD_HASH"]).csrf_token == csrf
     finally:
@@ -450,9 +453,8 @@ def test_post_mutation_auth_precedes_body_parsing(configured_app, make_client):
 
 
 @pytest.fixture
-def configured_posts(configured_app, monkeypatch):
+def configured_posts(configured_app, monkeypatch, database_url):
     password, _, _ = configured_app
-    database_url = os.environ["DATABASE_URL"]
     store = PostStore(database_url, renderer=app.render_post)
     with store.engine.begin() as connection:
         connection.execute(delete(web_post_media))
@@ -656,6 +658,12 @@ def test_admin_post_rejects_outside_input(configured_posts, make_client, body):
             {"body_markdown": "![](/media/00000000-0000-4000-8000-000000000000/lg.webp)"},
             None,
         ),
+        (
+            "image id must be lowercase",
+            {"body_markdown": "![](/media/AAAAAAAA-0000-4000-8000-000000000000/lg.webp)"},
+            None,
+        ),
+        ("image is used elsewhere", {}, "owned image"),
     ],
 )
 def test_admin_post_returns_editor_validation_details(configured_posts, make_client, detail, changes, setup):
@@ -664,6 +672,12 @@ def test_admin_post_returns_editor_validation_details(configured_posts, make_cli
         store.reserved_slugs = lambda: {"fixture"}
     elif setup == "duplicate":
         store.create(title="fixture", slug="fixture")
+    elif setup == "owned image":
+        asset_id = uuid.uuid4()
+        with store.engine.begin() as connection:
+            connection.execute(insert(media_assets).values(id=asset_id, width=1, height=1, byte_size=1, sha256=b"x"))
+        changes = {"body_markdown": f"![](/media/{asset_id}/lg.webp)"}
+        store.create(title="fixture", slug="owner", **changes)
 
     client, csrf = authenticated_client(password, make_client)
     body = {"title": "fixture", "slug": "fixture", **changes}
@@ -750,7 +764,11 @@ def test_admin_schema_errors_are_generic_and_no_store(configured_app, make_clien
     password, _, _ = configured_app
     client, csrf = authenticated_client(password, make_client)
     cases = [
-        client.post("/api/admin/login", headers={"Origin": "http://127.0.0.1"}, content=b"{"),
+        client.post(
+            "/api/admin/login",
+            headers={"Origin": "http://127.0.0.1", "Content-Type": "application/json"},
+            content=b"{",
+        ),
         client.post(
             "/api/admin/timeline",
             headers=mutation_headers(csrf),
@@ -765,58 +783,39 @@ def test_admin_schema_errors_are_generic_and_no_store(configured_app, make_clien
 
 
 def rate_identity(ip: str | None = None, key: bytes = b"r" * 32) -> RateIdentity:
-    headers = [] if ip is None else [(b"x-forwarded-for", ip.encode())]
+    headers = [] if ip is None else [(b"x-real-ip", ip.encode())]
     return RateIdentity.from_headers(key, headers)
 
 
-def test_rightmost_forwarded_ip_wins_over_malicious_prefix(configured_app, make_client):
-    password, _, _ = configured_app
-    client = make_client(base_url="http://127.0.0.1")
-    for index in range(5):
-        response = client.post(
-            "/api/admin/login",
-            headers={
-                "Origin": "http://127.0.0.1",
-                "X-Forwarded-For": f"203.0.113.{index}, 198.51.100.10",
-            },
-            json={"password": password + secrets.token_hex(2)},
-        )
-        assert response.status_code == 401
-    limited = client.post(
-        "/api/admin/login",
-        headers={"Origin": "http://127.0.0.1", "X-Forwarded-For": "192.0.2.2, 198.51.100.10"},
-        json={"password": password + secrets.token_hex(2)},
-    )
-    assert limited.status_code == 429
-    assert limited.headers["Retry-After"].isdigit()
-    assert 1 <= int(limited.headers["Retry-After"]) <= 15 * 60
+def edge_headers(client_ip: str) -> dict[str, str]:
+    # What Railway's edge sends: XFF ends in a CDN node many visitors share; X-Real-IP is the client.
+    return {"Origin": "http://127.0.0.1", "X-Forwarded-For": f"{client_ip}, 198.51.100.200", "X-Real-IP": client_ip}
 
 
-def test_changing_rightmost_ip_uses_a_new_ip_bucket(configured_app, make_client):
+def test_clients_behind_one_cdn_node_get_separate_ip_buckets(configured_app, make_client):
     password, _, _ = configured_app
     client = make_client(base_url="http://127.0.0.1")
     for _ in range(5):
         response = client.post(
-            "/api/admin/login",
-            headers={"Origin": "http://127.0.0.1", "X-Forwarded-For": "malicious, 198.51.100.10"},
-            json={"password": password + secrets.token_hex(2)},
+            "/api/admin/login", headers=edge_headers("203.0.113.1"), json={"password": password + secrets.token_hex(2)}
         )
         assert response.status_code == 401
-    response = client.post(
-        "/api/admin/login",
-        headers={"Origin": "http://127.0.0.1", "X-Forwarded-For": "malicious, 198.51.100.11"},
-        json={"password": password + secrets.token_hex(2)},
+    limited = client.post(
+        "/api/admin/login", headers=edge_headers("203.0.113.1"), json={"password": password + secrets.token_hex(2)}
     )
-    assert response.status_code == 401
+    assert limited.status_code == 429
+    assert limited.headers["Retry-After"].isdigit()
+    assert 1 <= int(limited.headers["Retry-After"]) <= 15 * 60
+    other = client.post("/api/admin/login", headers=edge_headers("203.0.113.2"), json={"password": password})
+    assert other.status_code == 204, "a second client behind the same CDN node must not share the first one's lockout"
 
 
-def test_repeated_forwarded_fields_use_final_item():
+def test_repeated_real_ip_fields_skip_only_ip():
     identity = RateIdentity.from_headers(
         b"r" * 32,
-        [(b"x-forwarded-for", b"192.0.2.1"), (b"X-Forwarded-For", b"bad, 2001:0db8::1")],
+        [(b"x-forwarded-for", b"192.0.2.1, 198.51.100.200"), (b"x-real-ip", b"192.0.2.1"), (b"X-Real-IP", b"2001:db8::1")],
     )
-    assert identity.ip == rate_identity("2001:db8::1").ip
-    assert identity.ip != rate_identity("192.0.2.1").ip
+    assert identity.ip is None
 
 
 @pytest.mark.parametrize(
@@ -826,19 +825,18 @@ def test_repeated_forwarded_fields_use_final_item():
         (" 2001:0db8:0:0::1 ", "2001:db8::1"),
     ],
 )
-def test_forwarded_ip_is_canonical(value, canonical):
+def test_real_ip_is_canonical(value, canonical):
     assert rate_identity(value).ip == rate_identity(canonical).ip
 
 
 @pytest.mark.parametrize("value", [None, "", "unknown", '"192.0.2.1"', "192.0.2.1:80", "[2001:db8::1]", "fe80::1%eth0", "192.0.2.1\x00"])
-def test_missing_or_malformed_forwarded_ip_skips_only_ip(value):
+def test_missing_or_malformed_real_ip_skips_only_ip(value):
     identity = rate_identity(value)
     assert identity.ip is None
-    assert identity.account is not None
-    assert identity.global_ is not None
+    assert [bucket_type for bucket_type, _key, _limit in identity.buckets()] == ["account", "global"]
 
 
-def test_successful_login_clears_ip_and_account_but_not_global(configured_app, make_client):
+def test_successful_login_clears_ip_but_not_global(configured_app, make_client):
     password, auth_store, _ = configured_app
     identity = rate_identity("198.51.100.8")
     for _ in range(4):
@@ -846,7 +844,7 @@ def test_successful_login_clears_ip_and_account_but_not_global(configured_app, m
     client = make_client(base_url="http://127.0.0.1")
     response = client.post(
         "/api/admin/login",
-        headers={"Origin": "http://127.0.0.1", "X-Forwarded-For": "198.51.100.8"},
+        headers={"Origin": "http://127.0.0.1", "X-Real-IP": "198.51.100.8"},
         json={"password": password},
     )
     assert response.status_code == 204
@@ -855,26 +853,81 @@ def test_successful_login_clears_ip_and_account_but_not_global(configured_app, m
     assert [row["bucket_type"] for row in remaining] == ["global"]
 
 
-def test_account_limit_is_persistent_across_rotating_ips(configured_app):
+def test_rotating_ips_do_not_lock_out_another_ip(configured_app, make_client):
+    password, auth_store, _ = configured_app
+    for index in range(6):
+        for _ in range(5):
+            assert auth_store.record_failure(rate_identity(f"198.51.100.{index + 1}")) is None
+    assert auth_store.retry_after(rate_identity("198.51.100.1")) is not None
+    assert auth_store.retry_after(rate_identity("203.0.113.1")) is None
+    client = make_client(base_url="http://127.0.0.1")
+    response = client.post(
+        "/api/admin/login",
+        headers={"Origin": "http://127.0.0.1", "X-Real-IP": "203.0.113.1"},
+        json={"password": password},
+    )
+    assert response.status_code == 204
+
+
+def _fill_global_bucket(auth_store, identity):
+    with auth_store.engine.begin() as connection:
+        connection.execute(delete(admin_login_failures).where(admin_login_failures.c.bucket_type == "global"))
+        connection.execute(
+            admin_login_failures.insert().values(
+                bucket_key=identity.global_,
+                bucket_type="global",
+                window_start=datetime.now(timezone.utc),
+                failure_count=GLOBAL_FAILURE_LIMIT,
+            )
+        )
+
+
+def test_global_limit_is_persistent_across_rotating_ips(configured_app, database_url):
     _, auth_store, _ = configured_app
-    for index in range(30):
-        assert auth_store.record_failure(rate_identity(f"198.51.100.{index + 1}")) is None
+    _fill_global_bucket(auth_store, rate_identity("198.51.100.1"))
     retry = auth_store.retry_after(rate_identity("203.0.113.1"))
     assert isinstance(retry, int)
     assert retry > 0
-    restarted = AuthStore(os.environ["DATABASE_URL"])
+    restarted = AuthStore(database_url)
     try:
         assert restarted.retry_after(rate_identity("203.0.113.2")) is not None
     finally:
         restarted.close()
 
 
-def test_account_limit_remains_without_ip(configured_app):
-    _, auth_store, _ = configured_app
-    identity = rate_identity()
+def test_no_ip_login_keeps_the_old_account_limit(configured_app, make_client):
+    password, auth_store, _ = configured_app
+    client = make_client(base_url="http://127.0.0.1")
     for _ in range(30):
-        assert auth_store.record_failure(identity) is None
-    assert auth_store.retry_after(identity) is not None
+        response = client.post("/api/admin/login", headers={"Origin": "http://127.0.0.1"}, json={"password": password + "x"})
+        assert response.status_code == 401
+    limited = client.post("/api/admin/login", headers={"Origin": "http://127.0.0.1"}, json={"password": password + "x"})
+    assert limited.status_code == 429, "a request without an IP must keep the account limit of 30"
+    assert auth_store.retry_after(rate_identity("203.0.113.1")) is None
+    with auth_store.engine.begin() as connection:
+        connection.execute(
+            admin_login_failures.update()
+            .where(admin_login_failures.c.bucket_type == "account")
+            .values(failure_count=29)
+        )
+    response = client.post("/api/admin/login", headers={"Origin": "http://127.0.0.1"}, json={"password": password})
+    assert response.status_code == 204
+    with auth_store.engine.connect() as connection:
+        remaining = connection.execute(select(admin_login_failures)).mappings().all()
+    assert [(row["bucket_type"], row["failure_count"]) for row in remaining] == [("global", 30)]
+
+
+def test_no_ip_login_keeps_the_old_global_limit(configured_app):
+    _, auth_store, _ = configured_app
+    for index in range(60):
+        for _ in range(IP_FAILURE_LIMIT):
+            assert auth_store.record_failure(rate_identity(f"198.51.{index}.1")) is None
+    assert auth_store.retry_after(rate_identity()) is not None, "a request without an IP must keep the global limit of 300"
+    assert auth_store.record_failure(rate_identity()) is not None
+    assert auth_store.retry_after(rate_identity("203.0.113.1")) is None
+    with auth_store.engine.connect() as connection:
+        types = connection.execute(select(admin_login_failures.c.bucket_type).distinct()).scalars().all()
+    assert "account" not in types
 
 
 def test_retry_after_uses_latest_expiry_from_all_hit_buckets(configured_app):
@@ -893,10 +946,10 @@ def test_retry_after_uses_latest_expiry_from_all_hit_buckets(configured_app):
                     "failure_count": 5,
                 },
                 {
-                    "bucket_key": identity.account,
-                    "bucket_type": "account",
+                    "bucket_key": identity.global_,
+                    "bucket_type": "global",
                     "window_start": now - timedelta(minutes=1),
-                    "failure_count": 30,
+                    "failure_count": GLOBAL_FAILURE_LIMIT,
                 },
             ],
         )
@@ -911,7 +964,7 @@ def test_no_raw_identity_is_persisted(configured_app):
     auth_store.record_failure(rate_identity(raw_ip))
     with auth_store.engine.connect() as connection:
         rows = connection.execute(select(admin_login_failures)).mappings().all()
-    assert {row["bucket_type"] for row in rows} == {"ip", "account", "global"}
+    assert {row["bucket_type"] for row in rows} == {"ip", "global"}
     assert all(len(row["bucket_key"]) == 32 for row in rows)
     assert raw_ip.encode() not in b"".join(row["bucket_key"] for row in rows)
 
@@ -963,7 +1016,7 @@ def test_session_publish_failure_rolls_back_failure_clear(configured_app):
     with auth_store.engine.connect() as connection:
         failures = connection.execute(select(admin_login_failures)).all()
         sessions = connection.execute(select(admin_sessions)).all()
-    assert len(failures) == 3
+    assert len(failures) == 2
     assert sessions == []
 
 
@@ -974,6 +1027,79 @@ def test_concurrent_failures_cannot_exceed_ip_allowance(configured_app):
         results = list(executor.map(lambda _: auth_store.record_failure(identity), range(10)))
     assert sum(result is None for result in results) == 5
     assert sum(isinstance(result, int) for result in results) == 5
+
+
+def _wrong_login(make_client, ip):
+    client = make_client(base_url="http://127.0.0.1")
+    return client.post(
+        "/api/admin/login",
+        headers={"Origin": "http://127.0.0.1", "X-Real-IP": ip},
+        json={"password": "wrong"},
+    )
+
+
+def test_parallel_wrong_logins_reach_verify_at_most_ip_limit(configured_app, make_client, monkeypatch):
+    calls = []
+
+    def slow_verify(_password, _hash):
+        calls.append(1)
+        time.sleep(0.3)
+        return False
+
+    monkeypatch.setattr(app, "verify_password", slow_verify)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=10) as executor:
+        responses = list(executor.map(lambda _: _wrong_login(make_client, "198.51.100.50"), range(10)))
+    assert len(calls) <= 5, f"{len(calls)} parallel guesses reached argon2 verify"
+    assert sorted(response.status_code for response in responses) == [401] * 5 + [429] * 5
+
+
+def test_login_verify_concurrency_is_bounded(configured_app, make_client, monkeypatch):
+    lock = threading.Lock()
+    active = []
+    peak = []
+
+    def slow_verify(_password, _hash):
+        with lock:
+            active.append(1)
+            peak.append(len(active))
+        time.sleep(0.2)
+        with lock:
+            active.pop()
+        return False
+
+    monkeypatch.setattr(app, "verify_password", slow_verify)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=6) as executor:
+        responses = list(executor.map(lambda index: _wrong_login(make_client, f"198.51.100.{60 + index}"), range(6)))
+    assert max(peak) <= 2, f"{max(peak)} argon2 verifies ran at once"
+    assert [response.status_code for response in responses] == [401] * 6
+    assert app.LOGIN_VERIFY_CONCURRENCY == 2
+
+
+def test_login_fails_closed_when_verify_slots_are_busy(configured_app, make_client, monkeypatch):
+    slots = threading.BoundedSemaphore(1)
+    slots.acquire()
+    # raising=False so the unchanged base still reaches the status assertion
+    monkeypatch.setattr(app, "_LOGIN_VERIFY_SLOTS", slots, raising=False)
+    monkeypatch.setattr(app, "LOGIN_VERIFY_WAIT_SECONDS", 0.05, raising=False)
+    response = _wrong_login(make_client, "198.51.100.70")
+    assert response.status_code == 429
+    assert response.headers["retry-after"] == "1"
+
+
+def test_correct_login_after_wrong_ones_clears_reservations(configured_app, make_client):
+    password, auth_store, _ = configured_app
+    for _ in range(4):
+        assert _wrong_login(make_client, "198.51.100.80").status_code == 401
+    client = make_client(base_url="http://127.0.0.1")
+    response = client.post(
+        "/api/admin/login",
+        headers={"Origin": "http://127.0.0.1", "X-Real-IP": "198.51.100.80"},
+        json={"password": password},
+    )
+    assert response.status_code == 204
+    with auth_store.engine.connect() as connection:
+        remaining = connection.execute(select(admin_login_failures)).mappings().all()
+    assert [(row["bucket_type"], row["failure_count"]) for row in remaining] == [("global", 4)]
 
 
 def test_overview_counts_every_entry_and_needs_a_session(configured_app, make_client):
@@ -1105,9 +1231,8 @@ def test_hash_password_command_rejects_mismatch_without_output(monkeypatch, caps
     assert captured.err == "passwords do not match\n"
 
 
-@pytest.mark.skipif(not os.environ.get("DATABASE_URL"), reason="DATABASE_URL not configured")
-def test_auth_schema_has_expected_primary_keys_and_indexes():
-    inspector = inspect(AuthStore(os.environ["DATABASE_URL"]).engine)
+def test_auth_schema_has_expected_primary_keys_and_indexes(database_url):
+    inspector = inspect(AuthStore(database_url).engine)
     try:
         assert inspector.get_pk_constraint("admin_sessions")["constrained_columns"] == ["token_digest"]
         assert inspector.get_pk_constraint("admin_login_failures")["constrained_columns"] == ["bucket_key", "bucket_type"]
@@ -1131,3 +1256,81 @@ def test_auth_schema_has_expected_primary_keys_and_indexes():
         assert "admin_sessions_pkey" in session_plan
     finally:
         inspector.bind.dispose()
+
+
+def test_oversized_login_body_is_refused_before_rate_limit_or_argon2(configured_app, make_client, monkeypatch):
+    _, auth_store, _ = configured_app
+    reached = []
+    monkeypatch.setattr(auth_store, "record_failure", lambda *_args: reached.append("record_failure"))
+    monkeypatch.setattr(app, "verify_password", lambda *_args: reached.append("verify_password"))
+    response = make_client(base_url="http://127.0.0.1").post(
+        "/api/admin/login", headers={"Origin": "http://127.0.0.1"}, json={"password": "x" * 5000}
+    )
+    assert (response.status_code, response.json()) == (413, {"detail": "request too large"})
+    assert reached == []
+
+
+def _send_large_body(method: str, path: str, origin: bytes) -> tuple[int, int]:
+    """Send `method path` with an 8 MiB chunked body; return the status and the receive() count."""
+    reads = []
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": method,
+        "scheme": "http",
+        "path": path,
+        "raw_path": path.encode(),
+        "query_string": b"",
+        "root_path": "",
+        "headers": [
+            (b"host", b"127.0.0.1"),
+            (b"origin", origin),
+            (b"content-type", b"application/json"),
+            (b"transfer-encoding", b"chunked"),
+        ],
+        "client": ("127.0.0.1", 50000),
+        "server": ("127.0.0.1", 80),
+    }
+    messages = []
+
+    async def receive():
+        reads.append(1)
+        return {"type": "http.request", "body": b"x" * 1024 * 1024, "more_body": len(reads) < 8}
+
+    async def send(message):
+        messages.append(message)
+
+    asyncio.run(app.app(scope, receive, send))
+    return messages[0]["status"], len(reads)
+
+
+@pytest.fixture
+def admin_env(monkeypatch, admin_password):
+    monkeypatch.setenv("ADMIN_ORIGIN", "http://127.0.0.1")
+    monkeypatch.setenv("ADMIN_PASSWORD_HASH", admin_password[1])
+    monkeypatch.setenv("RATE_LIMIT_KEY", "r" * 32)
+
+
+@pytest.mark.parametrize("path", ["/api/admin/profile", "/api/admin/timeline/1"])
+def test_unauthenticated_patch_is_refused_without_reading_the_body(admin_env, path):
+    assert _send_large_body("PATCH", path, b"http://127.0.0.1") == (401, 0)
+
+
+def test_login_with_wrong_origin_is_refused_without_reading_the_body(admin_env):
+    assert _send_large_body("POST", "/api/admin/login", b"https://evil.example") == (403, 0)
+
+
+@pytest.mark.parametrize("headers", [{}, {"Content-Type": "text/plain"}, {"Content-Type": "application/x-www-form-urlencoded"}])
+def test_login_requires_json_content_type(configured_app, make_client, monkeypatch, headers):
+    password, auth_store, _ = configured_app
+    reached = []
+    monkeypatch.setattr(auth_store, "record_failure", lambda *_args: reached.append("record_failure"))
+    response = make_client(base_url="http://127.0.0.1").post(
+        "/api/admin/login",
+        headers={"Origin": "http://127.0.0.1", **headers},
+        content=json.dumps({"password": password}).encode(),
+    )
+    assert response.status_code == 415, "a non-JSON login must not log in"
+    assert response.json() == {"detail": "application/json required"}
+    assert reached == []

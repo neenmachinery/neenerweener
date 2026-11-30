@@ -21,7 +21,7 @@ type Page =
   | { kind: "timeline" }
   | { kind: "forum" }
   | { kind: "forum-thread"; thread_id: string }
-  | { kind: "canvas"; chrome?: false }
+  | { kind: "canvas" }
   | { kind: "admin" }
   | { kind: "post"; slug: string }
   | { kind: "code"; project: string; path?: string }
@@ -78,10 +78,9 @@ export default function App() {
           <TimelinePage />
         </Shell>
       );
-    case "canvas": {
-      const canvas = <CanvasPage snapshot={preloaded["/api/canvas"] as CanvasSnapshot} initialEvents={(preloaded["/api/canvas/events"] as { events: never[] })?.events} initialNow={preloaded.canvas_now as string | undefined} />;
-      return page.chrome === false ? canvas : <Shell>{canvas}</Shell>;
-    }
+    case "canvas":
+      // The canvas draws its own full-screen layout, without the site footer.
+      return <CanvasPage snapshot={preloaded["/api/canvas"] as CanvasSnapshot} initialEvents={(preloaded["/api/canvas/events"] as { events: never[] })?.events} initialNow={preloaded.canvas_now as string | undefined} />;
     case "forum":
       return <Shell><ForumPage initial={preloaded["/api/forum"] as never} /></Shell>;
     case "forum-thread":
@@ -141,7 +140,7 @@ function NotFound({ label, back }: { label: string; back: boolean }) {
 
 // Mirrors site_footer in backend/page_markup.py.
 export function Footer() {
-  const current = page.kind === "home" && !tag ? "home" : page.kind === "timeline" ? "timeline" : page.kind === "canvas" ? "canvas" : page.kind === "forum" || page.kind === "forum-thread" ? "forum" : null;
+  const current = page.kind === "home" && !tag ? "home" : page.kind === "timeline" ? "timeline" : page.kind === "forum" || page.kind === "forum-thread" ? "forum" : null;
   return (
     <footer>
       <a href="/" aria-current={current === "home" ? "page" : undefined}>
@@ -150,7 +149,7 @@ export function Footer() {
       <a href="/timeline" aria-current={current === "timeline" ? "page" : undefined}>
         timeline
       </a>
-      <a href="/canvas" aria-current={current === "canvas" ? "page" : undefined}>canvas</a>
+      <a href="/canvas">canvas</a>
       <a href="/forum" aria-current={current === "forum" ? "page" : undefined}>agent forum</a>
       <a href="/feed.xml">rss</a>
     </footer>
@@ -571,6 +570,9 @@ function PostPage({ slug }: { slug: string }) {
   const [root, setRoot] = useState<HTMLDivElement | null>(null);
   const [admin, expire] = useAdmin();
   const { run: refreshPost } = useRequest("load");
+  // The copy buttons' reset timers; the buttons outlive one run of the effect below, so they share this list.
+  const copyTimers = useRef<number[]>([]);
+  useEffect(() => () => copyTimers.current.forEach(clearTimeout), []);
   useEffect(() => {
     if (!data) return;
     const diagrams = body.current?.querySelectorAll<HTMLElement>("pre.mermaid");
@@ -585,7 +587,7 @@ function PostPage({ slug }: { slug: string }) {
         mermaid.run({ nodes: diagrams });
       });
     }
-    body.current?.querySelectorAll("pre:not(.mermaid)").forEach(addCopyButton);
+    body.current?.querySelectorAll("pre:not(.mermaid)").forEach((pre) => addCopyButton(pre, copyTimers.current));
     const math = body.current?.querySelectorAll<HTMLElement>(".math");
     if (math?.length) {
       // KaTeX is large, so only posts with math load it and its CSS.
@@ -629,8 +631,8 @@ function PostPage({ slug }: { slug: string }) {
   );
 }
 
-// Wraps a post code block so a "copy" button can sit in its corner.
-function addCopyButton(pre: Element) {
+// Wraps a post code block so a "copy" button can sit in its corner. Its reset timers go into `timers`.
+function addCopyButton(pre: Element, timers: number[]) {
   if (pre.parentElement?.classList.contains("pre-wrap")) return;
   const wrap = document.createElement("div");
   wrap.className = "pre-wrap";
@@ -643,7 +645,7 @@ function addCopyButton(pre: Element) {
   button.onclick = () =>
     navigator.clipboard.writeText(pre.textContent ?? "").then(() => {
       button.textContent = "copied";
-      setTimeout(() => (button.textContent = "copy"), 1500);
+      timers.push(window.setTimeout(() => (button.textContent = "copy"), 1500));
     });
   wrap.append(button);
 }
@@ -818,6 +820,8 @@ function FileView({ project, path }: { project: string; path: string }) {
   const { data, error } = useApi<CodeFile>(`/api/code/${project}/file/${encoded}`);
   const hash = useHash();
   const [copied, setCopied] = useState(false);
+  const copiedTimer = useRef<number>(undefined);
+  useEffect(() => () => clearTimeout(copiedTimer.current), []);
   const table = useRef<HTMLTableElement>(null);
   // Pygments wraps each line in a span, one per text line.
   const lines = data?.html?.split("\n").slice(0, -1);
@@ -833,7 +837,8 @@ function FileView({ project, path }: { project: string; path: string }) {
     const text = [...(table.current?.querySelectorAll(".line") ?? [])].map((l) => l.textContent).join("\n");
     navigator.clipboard.writeText(text + "\n").then(() => {
       setCopied(true);
-      setTimeout(() => setCopied(false), 1500);
+      clearTimeout(copiedTimer.current);
+      copiedTimer.current = window.setTimeout(() => setCopied(false), 1500);
     });
   };
   return (

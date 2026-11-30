@@ -1,9 +1,9 @@
 // The one script of the admin post preview. It runs only inside the sandboxed preview frame (opaque origin, see
-// postPreview.ts), loaded by the frame's one nonce script; nothing else there may run. The frame loads once per
+// postPreview.ts), the frame's one nonce script; nothing else there may run. The frame loads once per
 // editor; each rendering then arrives by postMessage and replaces the article. It draws mermaid diagrams and gives
 // each managed web-post image move and resize controls. It never edits the post itself: it tells the parent "move
 // image X before block N" or "make image X N px wide"; the server rewrites only that image's source.
-// The parent imports this module only for its URL; importing it does nothing.
+// The parent imports this module only for its URL; importing it there does nothing.
 
 export type FrameImage = { id: string; block: number; standalone: boolean; width: number | null };
 export type FrameStart = {
@@ -37,9 +37,21 @@ const MIN_WIDTH = 16;
 let channel: FrameStart;
 // Escape cancels whatever drag or resize is running; a new rendering cancels it too.
 let cancel: (() => void) | null = null;
+// Where the last press began, if it began on a fully shown tools bar; a tools button takes a pointer click only if
+// its press began on that button.
+let pressed: EventTarget | null = null;
 
 function start(s: FrameStart) {
   channel = s;
+  addEventListener(
+    "pointerdown",
+    (e) => {
+      // Fully shown: its fade-in is over (opacity 1), so a press during the fade, like a double tap's second, is no choice.
+      const tools = e.target instanceof Element ? e.target.closest(".ween-tools") : null;
+      pressed = tools && getComputedStyle(tools).opacity === "1" ? e.target : null;
+    },
+    true,
+  );
   addEventListener("keydown", (e) => {
     if (e.key === "Escape" && cancel) {
       e.preventDefault();
@@ -64,6 +76,18 @@ function draw(s: FrameRender) {
   const parsed = document.createElement("template");
   parsed.innerHTML = s.html;
   parsed.content.querySelectorAll("meta[http-equiv]").forEach((m) => m.remove());
+  const managed = new Map<string, HTMLImageElement>();
+  for (const meta of s.images) {
+    const img = [...parsed.content.querySelectorAll("img")].find((i) => i.getAttribute("src") === `/media/${meta.id}/lg.webp`);
+    if (!img) continue;
+    managed.set(meta.id, img);
+  }
+  // Every copy of a pasted image (a repeat is not managed) gets its data: URL while still inert: once in the
+  // document, WebKit would fetch the /media URL, which 404s until a saved post uses the image.
+  for (const img of parsed.content.querySelectorAll("img")) {
+    const id = /^\/media\/([^/]+)\//.exec(img.getAttribute("src") ?? "")?.[1];
+    if (id && Object.hasOwn(s.local, id)) img.src = s.local[id];
+  }
   article.replaceChildren(parsed.content);
 
   const diagrams = document.querySelectorAll<HTMLElement>("pre.mermaid");
@@ -89,9 +113,8 @@ function draw(s: FrameRender) {
   }
 
   for (const meta of s.images) {
-    const img = [...article.querySelectorAll("img")].find((i) => i.getAttribute("src") === `/media/${meta.id}/lg.webp`);
+    const img = managed.get(meta.id);
     if (!img) continue;
-    if (s.local[meta.id]) img.src = s.local[meta.id];
     // Each move lands just before block `earlier` or `later`; for an image alone in its block, landing next to
     // itself is no move.
     const earlier = meta.standalone ? meta.block - 1 : meta.block;
@@ -112,9 +135,10 @@ function draw(s: FrameRender) {
     const step = () => Math.max(1, Math.round(widest() / 10));
     // A size step waits for the image: until it loads there is no width to start from.
     const loaded = (then: () => void) => (img.complete && img.naturalWidth ? then() : img.addEventListener("load", then, { once: true }));
-    const resize = (width: number, control: Control) => {
+    // `from` is the width before the change; a drag passes its start width, as shown() already follows the pointer.
+    const resize = (width: number, control: Control, from = meta.width ?? shown()) => {
       const next = Math.round(Math.min(widest(), Math.max(MIN_WIDTH, width)));
-      if (next !== (meta.width ?? shown())) post({ id: meta.id, width: next, control });
+      if (next !== from) post({ id: meta.id, width: next, control });
     };
 
     const tools = document.createElement("span");
@@ -125,7 +149,10 @@ function draw(s: FrameRender) {
       button.textContent = label;
       button.dataset.control = control;
       button.disabled = (control === "earlier" && !canLand(earlier)) || (control === "later" && !canLand(later));
-      button.addEventListener("click", () => {
+      button.addEventListener("click", (e) => {
+        // On a touch screen the tap that shows the bar gets its click on the bar it just drew (inside the image,
+        // under the finger), so a pointer click whose press did not begin on this shown button is not its. Keys: detail 0.
+        if (e.detail && !(pressed instanceof Node && button.contains(pressed))) return;
         if (control === "earlier" || control === "later") post({ id: meta.id, move_to: control === "earlier" ? earlier : later, control });
         else loaded(() => resize(shown() + (control === "larger" ? step() : -step()), control));
       });
@@ -152,6 +179,37 @@ function draw(s: FrameRender) {
       loaded(() => resize(shown() + sign * step(), "width"));
     });
     box.append(tools, handle);
+    // The one owner of the tools bar's place: the only code that reads its geometry and sets its classes. It never
+    // covers another image. Candidates: above, below, inside the top of the image; a bar wider than its image (an
+    // image narrower than the widest button) also tries the same three hung past the image's left edge (.ween-end).
+    // The first that stays in the frame and covers no other image wins. If none does (a tiny image boxed in by
+    // images, a thin banner between two), .ween-fit keeps the bar inside its own image box and scrolls what does not
+    // fit; on an image shorter than one row of buttons that row shows cut to the image's height (Tab reaches all).
+    const place = () => {
+      box.classList.remove("ween-end", "ween-fit"); // measure the bar as it is at the start edge: as wide as the image
+      const r = box.getBoundingClientRect();
+      const [w, h] = [tools.offsetWidth, tools.offsetHeight];
+      const others = [...article.querySelectorAll("img")].filter((other) => other !== img).map((other) => other.getBoundingClientRect());
+      const clear = (left: number, top: number) => others.every((o) => left + w <= o.left || left >= o.right || top + h <= o.top || top >= o.bottom);
+      const fits = (left: number, side: string | null) =>
+        left >= 0 && left + w <= document.documentElement.clientWidth && (side !== null || r.top + scrollY >= h) && (side !== "ween-inside" || h <= r.height);
+      const sides: [string | null, number][] = [
+        [null, r.top - h],
+        ["ween-below", r.bottom],
+        ["ween-inside", r.top],
+      ];
+      const edges: [boolean, number][] = w > Math.round(r.width) /* offsetWidth is rounded */ ? [[false, r.left], [true, r.right - w]] : [[false, r.left]];
+      const best = edges.flatMap(([end, left]) => sides.map(([side, top]) => ({ end, side, ok: fits(left, side) && clear(left, top) }))).find((c) => c.ok);
+      const side = best ? best.side : "ween-inside";
+      box.classList.toggle("ween-below", side === "ween-below");
+      box.classList.toggle("ween-inside", side === "ween-inside");
+      box.classList.toggle("ween-end", !!best?.end);
+      box.classList.toggle("ween-fit", !best);
+    };
+    box.addEventListener("pointerenter", place);
+    box.addEventListener("focusin", place);
+    // Placed once it has a size too: a hidden bar still widens the frame's scroll area (a sideways pan) if it hangs past the frame.
+    loaded(place);
 
     // Resize: the corner handle follows the pointer; one width is sent on release.
     handle.addEventListener("pointerdown", (e) => {
@@ -170,7 +228,7 @@ function draw(s: FrameRender) {
         handle.removeEventListener("pointerup", up);
         handle.removeEventListener("pointercancel", lost);
         cancel = null;
-        if (commit && Math.round(width) !== from) resize(width, "width");
+        if (commit && Math.round(width) !== from) resize(width, "width", from);
         else img.style.width = "";
       };
       const up = () => end(true);
@@ -246,5 +304,9 @@ function edgeOf(marker: Node): () => number {
   };
 }
 
-// One object, so the bundler keeps start in this chunk although only the frame calls it.
-export const frame = { url: import.meta.url, start };
+// The shell loads this module as the frame's one nonce script (an external 'self' script, so the site policy
+// that the srcdoc frame inherits allows it too), with its start data in a JSON block. Only the opaque-origin frame
+// starts: in the admin page, which imports this module for its URL, nothing runs.
+const startData = self.origin === "null" ? document.getElementById("ween-frame-start") : null;
+if (startData) start(JSON.parse(startData.textContent!) as FrameStart);
+export const frameUrl = import.meta.url;

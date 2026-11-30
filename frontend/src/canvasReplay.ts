@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type RefObject } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react";
 import { fetchWithSignal } from "./request";
 import { applyCanvasEvents, drawCanvas, type CanvasEvent, type CanvasMode, type CanvasSnapshot, type EventResponse } from "./canvasLive";
 
@@ -8,7 +8,9 @@ export function replayPositionToRevision(history: CanvasEvent[], position: numbe
 export function replayStep(position: number, delta: number, length: number): number {
   return Math.max(0, Math.min(length, position + delta));
 }
-export function replayDelay(speed: number): number { return 35 / speed; }
+// Browsers clamp short timers to ~4 ms, so fast speeds apply several events per ~16 ms tick instead of shortening the delay.
+export function replayBatch(speed: number): number { return Math.max(1, Math.ceil(16 * speed / 35)); }
+export function replayDelay(speed: number): number { return 35 * replayBatch(speed) / speed; }
 
 export async function loadCanvasHistory(fetchPage: (after: number) => Promise<EventResponse>, signal: AbortSignal): Promise<CanvasEvent[]> {
   let cursor = 0;
@@ -42,14 +44,21 @@ export function useCanvasReplay({ mode, live, canvas, reduced }: {
   const [speed, setSpeed] = useState(1);
   const replayController = useRef<AbortController | undefined>(undefined);
   const playButton = useRef<HTMLButtonElement>(null);
+  const replayButton = useRef<HTMLButtonElement>(null);
   const wasPlaying = useRef(false);
+  const frame = useRef<{ list: CanvasEvent[]; at: number; pixels: Uint8Array } | undefined>(undefined);
 
   const drawAt = (at: number, list = history) => {
-    const pixels = applyCanvasEvents(new Uint8Array(live.snapshot.width * live.snapshot.height).fill(255), list.slice(0, at));
-    if (canvas.current) drawCanvas(canvas.current, live.snapshot, pixels);
+    let current = frame.current;
+    // Moving forward applies only the new events; a backward seek or a new history rebuilds from blank.
+    if (!current || current.list !== list || at < current.at) current = { list, at: 0, pixels: new Uint8Array(live.snapshot.width * live.snapshot.height).fill(255) };
+    current = { list, at, pixels: applyCanvasEvents(current.pixels, list.slice(current.at, at)) };
+    frame.current = current;
+    if (canvas.current) drawCanvas(canvas.current, live.snapshot, current.pixels);
   };
 
   const start = async () => {
+    live.reportStatus("");
     live.enterReplay();
     setActive(true);
     setPlaying(!reduced);
@@ -72,7 +81,9 @@ export function useCanvasReplay({ mode, live, canvas, reduced }: {
       if (loaded.length && !reduced) setPosition(1);
       requestAnimationFrame(() => playButton.current?.focus());
     } catch (error) {
-      if ((error as Error).name !== "AbortError") { setPlaying(false); live.reportStatus("replay failed; retrying"); }
+      if ((error as Error).name === "AbortError") return;
+      await stop();
+      live.reportStatus("replay failed");
     }
   };
 
@@ -84,11 +95,17 @@ export function useCanvasReplay({ mode, live, canvas, reduced }: {
   };
 
   useEffect(() => () => { replayController.current?.abort(); }, []);
+  const wasActive = useRef(false);
+  useLayoutEffect(() => {
+    // Stopping unmounts the transport; give focus back to the replay button if it was in there.
+    if (wasActive.current && !active && (!document.activeElement || document.activeElement === document.body)) replayButton.current?.focus();
+    wasActive.current = active;
+  }, [active]);
   useEffect(() => {
     if (!active || !playing || !history.length) return;
     const timer = window.setTimeout(() => setPosition((value) => {
       if (value >= history.length) { setPlaying(false); return value; }
-      return value + 1;
+      return Math.min(history.length, value + replayBatch(speed));
     }), replayDelay(speed));
     return () => window.clearTimeout(timer);
   }, [active, playing, position, speed, history.length]);
@@ -105,7 +122,7 @@ export function useCanvasReplay({ mode, live, canvas, reduced }: {
   const endSeek = () => { if (wasPlaying.current && position < history.length) setPlaying(true); wasPlaying.current = false; };
 
   return {
-    active, playing, history, position, speed, playButton,
+    active, playing, history, position, speed, playButton, replayButton,
     revision: replayPositionToRevision(history, position),
     start, stop, seek, keySeek, beginSeek, endSeek,
     togglePlaying: () => setPlaying((value) => !value),

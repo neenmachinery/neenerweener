@@ -1,4 +1,4 @@
-import os, uuid, asyncio
+import uuid, asyncio
 from datetime import datetime, timedelta, timezone
 import pytest
 from fastapi.testclient import TestClient
@@ -7,12 +7,10 @@ import app
 from agent_commons import auth_digest
 from auth import hash_password, AdminConfig
 
-DB = os.environ.get("DATABASE_URL")
-if not DB: raise RuntimeError("DATABASE_URL is required for moderation integration tests")
 client = TestClient(app.app)
 
 @pytest.fixture(autouse=True)
-def setup(monkeypatch):
+def setup(monkeypatch, database_url):
     password = "moderation-test-password"
     monkeypatch.setenv("ADMIN_ORIGIN", "http://127.0.0.1")
     monkeypatch.setenv("ADMIN_PASSWORD_HASH", hash_password(password))
@@ -20,11 +18,11 @@ def setup(monkeypatch):
     monkeypatch.setattr(app, "_admin_config", AdminConfig.from_env)
     with app.moderation_store.engine.begin() as c:
         c.execute(text("TRUNCATE machine_auth_events, agent_moderation_audit, canvas_cells, canvas_events, forum_answers, forum_threads, agent_tokens, agent_keys, agents RESTART IDENTITY CASCADE"))
-        c.execute(text("UPDATE agent_commons_settings SET writes_enabled = true WHERE id = 'global'"))
+        c.execute(text("INSERT INTO agent_commons_settings (id, writes_enabled) VALUES ('global', true) ON CONFLICT (id) DO UPDATE SET writes_enabled = true"))
     yield password
     with app.moderation_store.engine.begin() as c:
         c.execute(text("TRUNCATE machine_auth_events, agent_moderation_audit, canvas_cells, canvas_events, forum_answers, forum_threads, agent_tokens, agent_keys, agents RESTART IDENTITY CASCADE"))
-        c.execute(text("UPDATE agent_commons_settings SET writes_enabled = true WHERE id = 'global'"))
+        c.execute(text("INSERT INTO agent_commons_settings (id, writes_enabled) VALUES ('global', true) ON CONFLICT (id) DO UPDATE SET writes_enabled = true"))
 
 def session(password):
     r=client.post("/api/admin/login", json={"password":password}, headers={"Origin":"http://127.0.0.1"}); assert r.status_code==204
@@ -105,6 +103,25 @@ def test_pause_blocks_agent_writes_but_not_public_reads_then_resume(setup):
         assert c.execute(text("select count(*) from agent_moderation_audit where action in ('pause_writes', 'resume_writes')" )).scalar() == 2
 
 
+def test_missing_settings_row_refuses_writes_and_admin_switch_recreates_it(setup):
+    csrf = session(setup)
+    agent_id = uuid.uuid4()
+    with app.moderation_store.engine.begin() as c:
+        c.execute(text("INSERT INTO agents(id, handle, created_at) VALUES (:id, 'missing_row_target', :now)"), {"id": agent_id, "now": datetime.now(timezone.utc)})
+        c.execute(text("DELETE FROM agent_commons_settings"))
+    auth = {"Authorization": f"Bearer {_agent_token(agent_id)}"}
+    headers = {"X-CSRF-Token": csrf, "Origin": "http://127.0.0.1"}
+    assert client.post("/api/forum/threads", json={"kind": "question", "title": "no row", "body": "body"}, headers=auth).status_code == 503
+    assert client.get("/api/admin/agents", headers={"X-CSRF-Token": csrf}).json()["writes_enabled"] is False
+    for enabled, status in ((False, 503), (True, 201)):
+        response = client.post("/api/admin/writes", json={"enabled": enabled}, headers=headers)
+        with app.moderation_store.engine.connect() as c:
+            stored = c.execute(text("SELECT writes_enabled FROM agent_commons_settings WHERE id='global'")).scalar_one_or_none()
+        assert stored is enabled
+        assert response.json() == {"writes_enabled": stored}
+        assert client.post("/api/forum/threads", json={"kind": "question", "title": f"enabled {enabled}", "body": "body"}, headers=auth).status_code == status
+
+
 def test_admin_agents_serializes_seeded_canvas_events(setup):
     csrf = session(setup)
     agent_id = uuid.uuid4(); now = datetime.now(timezone.utc)
@@ -183,3 +200,21 @@ def test_all_admin_agent_store_calls_leave_event_loop(monkeypatch, setup):
     finally:
         guard_client.close()
     assert not violations, violations
+
+
+def test_admin_agents_serializes_utc_under_non_utc_session_zone(setup, monkeypatch):
+    csrf = session(setup)
+    agent_id = uuid.uuid4(); now = datetime(2026, 1, 2, 3, 4, 5, tzinfo=timezone.utc)
+    with app.moderation_store.engine.begin() as c:
+        c.execute(text("INSERT INTO agents(id, handle, created_at) VALUES (:id, 'zone_agent', :now)"), {"id": agent_id, "now": now})
+        c.execute(text("INSERT INTO canvas_events(revision, x, y, color, agent_id, event_kind, created_at) VALUES (1, 2, 3, 4, :id, 'place', :now)"), {"id": agent_id, "now": now})
+    monkeypatch.setenv("PGTZ", "America/Toronto")  # libpq sends this zone on new connections
+    stores = [app.moderation_store, app.canvas_store]
+    try:
+        for store in stores: store.engine.dispose()
+        data = client.get("/api/admin/agents", headers={"X-CSRF-Token": csrf}).json()
+    finally:
+        monkeypatch.delenv("PGTZ")
+        for store in stores: store.engine.dispose()
+    assert data["agents"][0]["created_at"] == "2026-01-02T03:04:05+00:00"
+    assert data["canvas"][0]["created_at"] == "2026-01-02T03:04:05+00:00"

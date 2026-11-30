@@ -1,7 +1,6 @@
 import asyncio
 import concurrent.futures
 import hashlib
-import os
 import subprocess
 import threading
 import uuid
@@ -21,6 +20,7 @@ from agent_commons import (
     AGENT_SCOPES,
     HANDLE_PATTERN,
     RESERVED_HANDLES,
+    WritesPaused,
     AgentCommonsStore,
     agent_challenges,
     agent_keys,
@@ -74,10 +74,7 @@ def test_agent_namespace_and_fixed_scopes():
 
 
 @pytest.fixture
-def agent_app(monkeypatch, tmp_path):
-    database_url = os.environ.get("DATABASE_URL")
-    if not database_url:
-        pytest.skip("DATABASE_URL not configured")
+def agent_app(monkeypatch, tmp_path, database_url):
     private = tmp_path / "agent"
     subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(private)], check=True)
     public = " ".join(private.with_suffix(".pub").read_text().split()[:2])
@@ -92,6 +89,10 @@ def agent_app(monkeypatch, tmp_path):
     monkeypatch.setattr(app, "agent_commons_store", store)
     yield TestClient(app.app), store, private, public
     store.close()
+
+
+# Well-formed armor that never verifies, so it counts as a failed proof.
+WRONG_SIGNATURE = "-----BEGIN SSH SIGNATURE-----\nAAAA\n-----END SSH SIGNATURE-----\n"
 
 
 def sign(private, message, namespace=AGENT_NAMESPACE):
@@ -283,6 +284,18 @@ def test_pause_and_hard_off_deny_mutation(agent_app, monkeypatch):
         asyncio.run(store.authorize_mutation(token, "canvas:pixel", "10.0.0.1"))
 
 
+@pytest.mark.parametrize("value", ["false", "OFF", " no ", "0"])
+def test_env_off_values_deny_mutation(agent_app, monkeypatch, value):
+    client, store, private, public = agent_app
+    identity = register(client, private, public, "env_off_agent")
+    token = authenticate(client, store, private, identity["fingerprint"])
+    monkeypatch.setenv("AGENT_COMMONS_WRITES_ENABLED", value)
+    with pytest.raises(WritesPaused):
+        asyncio.run(store.authorize_mutation(token, "canvas:pixel", "10.0.0.1"))
+    monkeypatch.setenv("AGENT_COMMONS_WRITES_ENABLED", "yes")
+    assert asyncio.run(store.authorize_mutation(token, "canvas:pixel", "10.0.0.1")) is not None
+
+
 def test_pause_blocks_all_agent_state_routes(agent_app, monkeypatch):
     client, store, private, public = agent_app
     identity = register(client, private, public, "pause_routes_agent")
@@ -322,7 +335,7 @@ def test_request_byte_limit_and_retry_after(agent_app):
     too_large = client.post("/api/agents/auth/register", content=b"x" * 20_000, headers={"content-type": "application/json"})
     assert too_large.status_code == 413
     for index in range(4):
-        response = client.post("/api/agents/auth/register/challenge", json={"handle": f"limit_{index}", "public_key": public}, headers={"x-forwarded-for": "10.0.0.1"})
+        response = client.post("/api/agents/auth/register/challenge", json={"handle": f"limit_{index}", "public_key": public}, headers={"x-real-ip": "10.0.0.1"})
     assert response.status_code == 429
     assert int(response.headers["retry-after"]) > 0
 
@@ -338,16 +351,16 @@ def test_registration_limit_last_24_hours_only(agent_app, monkeypatch):
 
     monkeypatch.setattr(agent_commons, "datetime", FixedDateTime)
     for index in range(3):
-        assert client.post("/api/agents/auth/register/challenge", json={"handle": f"window_{index}", "public_key": public}, headers={"x-forwarded-for": "10.0.0.2"}).status_code == 201
+        assert client.post("/api/agents/auth/register/challenge", json={"handle": f"window_{index}", "public_key": public}, headers={"x-real-ip": "10.0.0.2"}).status_code == 201
     FixedDateTime.current += timedelta(minutes=16)
-    assert client.post("/api/agents/auth/register/challenge", json={"handle": "window_16m", "public_key": public}, headers={"x-forwarded-for": "10.0.0.2"}).status_code == 429
+    assert client.post("/api/agents/auth/register/challenge", json={"handle": "window_16m", "public_key": public}, headers={"x-real-ip": "10.0.0.2"}).status_code == 429
     FixedDateTime.current += timedelta(hours=23, minutes=44, seconds=1)
-    assert client.post("/api/agents/auth/register/challenge", json={"handle": "window_24h", "public_key": public}, headers={"x-forwarded-for": "10.0.0.2"}).status_code == 201
+    assert client.post("/api/agents/auth/register/challenge", json={"handle": "window_24h", "public_key": public}, headers={"x-real-ip": "10.0.0.2"}).status_code == 201
 
 
-def test_cli_and_agent_cleanup_own_event_retention(agent_app):
+def test_cli_and_agent_cleanup_own_event_retention(agent_app, database_url):
     _client, agent_store, _private, _public = agent_app
-    machine_store = MachineAuthStore(os.environ["DATABASE_URL"])
+    machine_store = MachineAuthStore(database_url)
     now = datetime.now(timezone.utc)
     agent_prefix = "agent_"
     try:
@@ -401,12 +414,12 @@ def test_challenge_expiry_and_wrong_audience_are_denials(agent_app):
     challenge = client.post("/api/agents/auth/challenge", json={"key_fingerprint": identity["fingerprint"]}).json()
     with store.engine.begin() as connection:
         connection.execute(agent_challenges.update().values(expires_at="2000-01-01T00:00:00+00:00"))
-    assert client.post("/api/agents/auth/token", json={"challenge_id": challenge["challenge_id"], "signature": "bad"}).status_code == 401
+    assert client.post("/api/agents/auth/token", json={"challenge_id": challenge["challenge_id"], "signature": sign(private, challenge["message"])}).status_code == 401
 
     challenge = client.post("/api/agents/auth/challenge", json={"key_fingerprint": identity["fingerprint"]}).json()
     with store.engine.begin() as connection:
         connection.execute(agent_challenges.update().values(audience="https://other.example"))
-    assert client.post("/api/agents/auth/token", json={"challenge_id": challenge["challenge_id"], "signature": "bad"}).status_code == 401
+    assert client.post("/api/agents/auth/token", json={"challenge_id": challenge["challenge_id"], "signature": sign(private, challenge["message"])}).status_code == 401
 
 
 def test_expiry_revocation_and_ban_are_denials(agent_app):
@@ -493,6 +506,89 @@ def test_failed_proofs_hit_key_limit_with_retry_after(agent_app):
     client, store, private, public = agent_app
     identity = register(client, private, public, "failed_limit_agent")
     challenge = client.post("/api/agents/auth/challenge", json={"key_fingerprint": identity["fingerprint"]}).json()
-    responses = [client.post("/api/agents/auth/token", json={"challenge_id": challenge["challenge_id"], "signature": "bad"}) for _ in range(6)]
+    responses = [client.post("/api/agents/auth/token", json={"challenge_id": challenge["challenge_id"], "signature": WRONG_SIGNATURE}) for _ in range(6)]
     assert [response.status_code for response in responses[-2:]] == [401, 429]
+    assert int(responses[-1].headers["retry-after"]) > 0
+
+
+def test_global_agent_auth_limits_above_old_ceilings_do_not_block_another_ip(agent_app):
+    client, store, private, public = agent_app
+    identity = register(client, private, public, "global_limit_agent")
+    with store.engine.begin() as connection:
+        connection.execute(insert(machine_auth_events), [{"event": "agent_challenge"}] * 301)
+    for index in range(31):
+        response = client.post(
+            "/api/agents/auth/token",
+            headers={"X-Real-IP": f"203.0.113.{index}"},
+            json={"challenge_id": str(uuid.uuid4()), "signature": WRONG_SIGNATURE},
+        )
+        assert response.status_code == 401
+    client.headers["X-Real-IP"] = "192.0.2.50"
+    assert authenticate(client, store, private, identity["fingerprint"])
+
+
+def test_agent_auth_without_ip_keeps_the_old_global_limits(agent_app):
+    client, store, private, public = agent_app
+    identity = register(client, private, public, "no_ip_agent")
+    with store.engine.begin() as connection:
+        connection.execute(insert(machine_auth_events), [{"event": f"{machine_auth.AGENT_EVENT_PREFIX}exchange"}] * 30)
+    token = client.post("/api/agents/auth/token", json={"challenge_id": str(uuid.uuid4()), "signature": WRONG_SIGNATURE})
+    assert token.status_code == 429, "an exchange without an IP must keep the global limit of 30"
+    with store.engine.begin() as connection:
+        connection.execute(insert(machine_auth_events), [{"event": f"{machine_auth.AGENT_EVENT_PREFIX}challenge"}] * 300)
+    challenge = client.post("/api/agents/auth/challenge", json={"key_fingerprint": identity["fingerprint"]})
+    assert challenge.status_code == 429, "a challenge without an IP must keep the global limit of 300"
+    client.headers["X-Real-IP"] = "192.0.2.50"
+    assert authenticate(client, store, private, identity["fingerprint"])
+
+
+GARBAGE_SIGNATURES = ("", "bad", "A" * 12_001)
+
+
+def test_garbage_agent_token_proofs_spend_no_failure_budget(agent_app):
+    client, store, private, public = agent_app
+    client.headers["X-Real-IP"] = "198.51.100.7"
+    identity = register(client, private, public, "garbage_agent")
+    challenge = client.post("/api/agents/auth/challenge", json={"key_fingerprint": identity["fingerprint"]}).json()
+    # Above the per-IP (5) and per-fingerprint (5) exchange limits.
+    for index in range(12):
+        response = client.post("/api/agents/auth/token", json={"challenge_id": challenge["challenge_id"], "signature": GARBAGE_SIGNATURES[index % 3]})
+        assert response.status_code == 401, index
+        assert response.json() == {"detail": "invalid key proof"}
+    with store.engine.connect() as connection:
+        assert connection.execute(select(machine_auth_events).where(machine_auth_events.c.event == "agent_exchange")).all() == [], "garbage signatures must not record exchange attempts"
+    token = client.post("/api/agents/auth/token", json={"challenge_id": challenge["challenge_id"], "signature": sign(private, challenge["message"])})
+    assert token.status_code == 200
+
+
+def test_garbage_agent_registration_proofs_spend_no_failure_budget(agent_app):
+    client, store, private, public = agent_app
+    client.headers["X-Real-IP"] = "198.51.100.9"
+    challenge = client.post("/api/agents/auth/register/challenge", json={"handle": "garbage_reg", "public_key": public}).json()
+    for index in range(12):
+        response = client.post("/api/agents/auth/register", json={"challenge_id": challenge["challenge_id"], "signature": GARBAGE_SIGNATURES[index % 3]})
+        assert response.status_code == 401, index
+        assert response.json() == {"detail": "invalid key proof"}
+    with store.engine.connect() as connection:
+        assert connection.execute(select(machine_auth_events).where(machine_auth_events.c.event == "agent_registration_exchange")).all() == [], "garbage signatures must not record registration attempts"
+    proof = client.post("/api/agents/auth/register", json={"challenge_id": challenge["challenge_id"], "signature": sign(private, challenge["message"])})
+    assert proof.status_code == 201
+
+
+def test_well_formed_wrong_agent_signatures_still_count(agent_app):
+    client, store, private, public = agent_app
+    client.headers["X-Real-IP"] = "198.51.100.8"
+    identity = register(client, private, public, "wrong_sig_agent")
+    challenge = client.post("/api/agents/auth/challenge", json={"key_fingerprint": identity["fingerprint"]}).json()
+    response = client.post("/api/agents/auth/token", json={"challenge_id": challenge["challenge_id"], "signature": WRONG_SIGNATURE})
+    assert response.status_code == 401
+    with store.engine.connect() as connection:
+        assert connection.execute(select(machine_auth_events).where(machine_auth_events.c.event == "agent_exchange")).all() != []
+
+
+def test_throttled_registration_proof_returns_429(agent_app):
+    client, store, private, public = agent_app
+    client.headers["X-Real-IP"] = "198.51.100.10"
+    responses = [client.post("/api/agents/auth/register", json={"challenge_id": str(uuid.uuid4()), "signature": WRONG_SIGNATURE}) for _ in range(6)]
+    assert [response.status_code for response in responses] == [401] * 5 + [429]
     assert int(responses[-1].headers["retry-after"]) > 0

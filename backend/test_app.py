@@ -8,6 +8,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import app
+import page_markup
+import code_browser
+import file_posts
 from timeline import serialize_entry
 import pytest
 from fastapi.testclient import TestClient
@@ -76,11 +79,8 @@ def test_admin_spa_is_noindex_and_public_pages_do_not_link_to_it(tmp_path, monke
         assert missing.headers["X-Content-Type-Options"] == "nosniff"
         assert missing.headers["Referrer-Policy"] == "strict-origin-when-cross-origin"
         assert missing.headers["X-Frame-Options"] == "DENY"
-        assert missing.headers["Content-Security-Policy-Report-Only"] == (
-            "default-src 'self'; script-src 'self' 'sha256-qOhFsq0QMV2REqNwk5hGH5bZE9SkX6gt6yeyKdYPv+U='; "
-            "img-src 'self' blob:; connect-src 'self'; object-src 'none'; "
-            "base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
-        )
+        assert missing.headers["Content-Security-Policy"].startswith("default-src 'self'; script-src 'self' 'sha256-")
+        assert "Content-Security-Policy-Report-Only" not in missing.headers
         assert client.head("/admin").headers["X-Robots-Tag"] == "noindex"
         for path in ("/", "/timeline"):
             public = client.get(path)
@@ -355,7 +355,7 @@ def code_dir(tmp_path, monkeypatch):
     (project / "data.bin").write_bytes(b"\xff\xfe\x00")
     (project / "labels.idx").write_bytes(b"\x00\x00\x08\x01")
     (code / ".sync-tmp").mkdir()
-    monkeypatch.setattr(app, "CODE_DIR", code)
+    monkeypatch.setattr(code_browser, "CODE_DIR", code)
     return code
 
 
@@ -468,6 +468,67 @@ def test_code_containment(code_dir):
         r = c.get(path)
         assert r.status_code == 404, path
         assert "outside secret" not in r.text, path
+
+
+def _counting(monkeypatch, owner, name):
+    calls = []
+    original = getattr(owner, name)
+    monkeypatch.setattr(owner, name, lambda *args, **kwargs: calls.append(args) or original(*args, **kwargs))
+    return calls
+
+
+def test_file_posts_parsed_and_rendered_once_until_the_file_changes(tmp_path, monkeypatch):
+    posts = tmp_path / "posts"
+    posts.mkdir()
+    post = posts / "memo.md"
+    post.write_text("---\ntitle: First\ndate: 2026-01-01\n---\nmemo body one")
+    monkeypatch.setattr(app, "POSTS_DIR", posts)
+    parses = _counting(monkeypatch, file_posts, "split_frontmatter")
+    renders = _counting(monkeypatch, app.md, "render")
+    c = TestClient(app.app)
+    for _ in range(3):
+        assert c.get("/api/posts/memo").json()["title"] == "First"
+        assert c.get("/api/posts").json()[0]["title"] == "First"
+    assert len(parses) == 1, f"parsed {len(parses)} times for 6 requests"
+    assert len(renders) == 1, f"rendered {len(renders)} times for 3 requests"
+
+    post.write_text("---\ntitle: Second\ndate: 2026-01-01\n---\nmemo body two")
+    assert c.get("/api/posts/memo").json()["title"] == "Second"
+    assert "memo body two" in c.get("/api/posts/memo").json()["html"]
+
+
+def test_code_project_scanned_once_per_snapshot(code_dir, monkeypatch, tmp_path):
+    dist = tmp_path / "dist"
+    dist.mkdir()
+    (dist / "index.html").write_text(INDEX)
+    monkeypatch.setattr(app, "FRONTEND_DIST", dist)
+    scans = _counting(monkeypatch, code_browser, "project_files")
+    readmes = _counting(monkeypatch, code_browser, "readme_html")
+    c = TestClient(app.app)
+    for _ in range(2):
+        assert c.get("/code/demo").status_code == 200
+        assert c.get("/code/demo/main.py").status_code == 200
+        assert c.get("/api/code/demo").status_code == 200
+    assert (len(scans), len(readmes)) == (1, 1), f"{len(scans)} scans, {len(readmes)} readme renders for 6 requests"
+
+    # make code-sync swaps in a new directory: the new snapshot is served.
+    project = code_dir / "demo"
+    project.rename(code_dir / "old")
+    project.mkdir()
+    (project / "new.py").write_text("x = 1\n")
+    assert c.get("/api/code/demo").json()["files"] == ["new.py"]
+
+
+def test_code_page_preloads_the_project(code_dir, monkeypatch, tmp_path):
+    dist = tmp_path / "dist"
+    dist.mkdir()
+    (dist / "index.html").write_text(INDEX)
+    monkeypatch.setattr(app, "FRONTEND_DIST", dist)
+    c = TestClient(app.app)
+    for url in ("/code/demo", "/code/demo/main.py"):
+        page = c.get(url).text
+        preload = json.loads(re.search(r'<script id="preload" type="application/json">(.*?)</script>', page)[1])
+        assert preload.get("/api/code/demo") == c.get("/api/code/demo").json(), url
 
 
 def run_sync(tmp_path, repo, *args):
@@ -768,7 +829,7 @@ def _image(n: int, width: int = 2048, height: int = 1536, alt: str = "") -> dict
 
 @pytest.mark.parametrize("count", [1, 2, 3, 4])
 def test_entry_images_reserve_their_box_and_load_lazily(count):
-    markup = app.media_markup([_image(n, alt=f"photo {n}") for n in range(count)])
+    markup = page_markup.media_markup([_image(n, alt=f"photo {n}") for n in range(count)])
     assert markup.startswith(f'<div class="media media-{count}">')
     imgs = re.findall(r"<img [^>]*>", markup)
     assert len(imgs) == count
@@ -781,7 +842,7 @@ def test_entry_images_reserve_their_box_and_load_lazily(count):
         assert f'alt="photo {n}"' in img
         # one image: its own shape, at most 512px tall; a grid cell: the stored size, cropped by CSS
         assert ('width="683" height="512"' if count == 1 else 'width="2048" height="1536"') in img
-        assert ('sizes="(max-width: 778.5px) calc(100vw - 95.5px), 683px"' if count == 1 else f'sizes="{app.GRID_SIZES}"') in img
+        assert ('sizes="(max-width: 778.5px) calc(100vw - 95.5px), 683px"' if count == 1 else f'sizes="{page_markup.GRID_SIZES}"') in img
 
 
 def _css_px(css: str, pattern: str) -> float:
@@ -793,7 +854,7 @@ def _css_px(css: str, pattern: str) -> float:
 def test_media_sizes_follow_the_css():
     """The sizes hints are the widths index.css gives the images; a CSS change that moves them fails here."""
     def sizes(media):
-        return re.findall(r'sizes="([^"]*)"', app.media_markup(media))
+        return re.findall(r'sizes="([^"]*)"', page_markup.media_markup(media))
 
     # The images sit right of the 44px avatar and its 12px gap: 18.75px main padding each side + 56 + 2px border.
     assert sizes([_image(1, 2048, 1152)]) == ["(max-width: 780px) calc(100vw - 95.5px), 684.5px"]
@@ -802,7 +863,8 @@ def test_media_sizes_follow_the_css():
     css = (Path(__file__).parents[1] / "frontend/src/index.css").read_text()
     rem = _css_px(css, r":root \{[^}]*font: ([\d.]+)px/")
     main = re.search(r"\nmain \{([^}]*)\}", css).group(1)
-    page = _css_px(main, r"max-width: ([\d.]+)rem;") * rem
+    assert "max-width: var(--main-width);" in main
+    page = _css_px(css, r":root \{[^}]*--main-width: ([\d.]+)rem;") * rem
     entry = re.search(r"\n\.timeline-entry,\n\.composer \{([^}]*)\}", css).group(1)
     avatar = _css_px(entry, r"grid-template-columns: ([\d.]+)px minmax\(0, 1fr\);") + _css_px(entry, r"column-gap: ([\d.]+)px;")
     padding = 2 * _css_px(main, r"padding: [\d.]+rem ([\d.]+)rem") * rem + avatar
@@ -819,7 +881,7 @@ def test_media_sizes_follow_the_css():
 
 
 def test_entry_image_alt_is_escaped_text_and_empty_alt_stays_empty():
-    markup = app.media_markup([_image(1, alt='<script>alert("x")</script> & "q"'), _image(2)])
+    markup = page_markup.media_markup([_image(1, alt='<script>alert("x")</script> & "q"'), _image(2)])
     assert "<script>" not in markup
     assert 'alt="&lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt; &amp; &quot;q&quot;"' in markup
     assert 'alt="" ' in markup
@@ -828,8 +890,8 @@ def test_entry_image_alt_is_escaped_text_and_empty_alt_stays_empty():
 
 
 def test_small_image_has_one_srcset_candidate_and_text_only_entry_has_no_media():
-    assert 'srcset="/media/00000000-0000-4000-8000-000000000001/sm.webp 300w" ' in app.media_markup([_image(1, 300, 200)])
-    assert app.media_markup([]) == ""
+    assert 'srcset="/media/00000000-0000-4000-8000-000000000001/sm.webp 300w" ' in page_markup.media_markup([_image(1, 300, 200)])
+    assert page_markup.media_markup([]) == ""
     page = {"entries": [TEXT_ENTRY], "next_cursor": None, "now": NOW}
     assert 'class="media' not in app.timeline_markup(page, PROFILE)
 
@@ -841,12 +903,12 @@ TIME_CASES = json.loads((Path(__file__).parents[1] / "frontend/src/time_cases.js
 def test_full_time_is_toronto_with_the_serializers_zone(instant, zone, expected):
     entry = serialize_entry({"id": 1, "body_markdown": "x", "created_at": datetime.fromisoformat(instant), "edited_at": None, "media": []})
     assert entry["created_zone"] == zone
-    assert app.full_timestamp(entry["created_at"], entry["created_zone"]) == expected
+    assert page_markup.full_timestamp(entry["created_at"], entry["created_zone"]) == expected
 
 
 @pytest.mark.parametrize(("instant", "now", "expected"), TIME_CASES["compact"])
 def test_compact_time_is_age_then_toronto_date(instant, now, expected):
-    assert app.compact_timestamp(instant, now) == expected
+    assert page_markup.compact_timestamp(instant, now) == expected
 
 
 def test_image_caption():
@@ -919,7 +981,7 @@ def test_ssr_route_heading_table(tmp_path, monkeypatch, url, expected_h1s):
     (code / "hello.py").write_text("print('hello')")
     monkeypatch.setattr(app, "FRONTEND_DIST", dist)
     monkeypatch.setattr(app, "POSTS_DIR", posts)
-    monkeypatch.setattr(app, "CODE_DIR", tmp_path / "code")
+    monkeypatch.setattr(code_browser, "CODE_DIR", tmp_path / "code")
 
     class Store:
         def list(self, before, limit):
@@ -928,3 +990,28 @@ def test_ssr_route_heading_table(tmp_path, monkeypatch, url, expected_h1s):
     monkeypatch.setattr(app, "timeline_store", Store())
     page = TestClient(app.app).get(url).text
     assert len(h1s(page)) == expected_h1s
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "/x%00y",
+        "/" + "a" * 5000,
+        "/code/demo/a%00b",
+        "/code/demo/" + "a" * 5000,
+        "/api/code/demo/file/a%00",
+        "/api/code/demo/file/" + "a" * 5000,
+        "/code-raw/demo/a%00",
+        "/code-raw/demo/" + "a" * 5000,
+        "/images/a%00b",
+        "/images/" + "a" * 5000,
+    ],
+    ids=lambda url: url[:30],
+)
+def test_malformed_paths_are_404(url, code_dir, tmp_path, monkeypatch):
+    dist = tmp_path / "dist"
+    dist.mkdir()
+    (dist / "index.html").write_text('<html><head><title>t</title></head><body><div id="root"></div></body></html>')
+    monkeypatch.setattr(app, "FRONTEND_DIST", dist)
+    response = TestClient(app.app, raise_server_exceptions=False).get(url)
+    assert response.status_code == 404

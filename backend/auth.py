@@ -39,13 +39,20 @@ from sqlalchemy import (
 )
 from sqlalchemy.engine import Engine
 
-from timeline import database_engine, metadata
+from client_identity import railway_client_ip
+from timeline import metadata, store_engine
 
 SESSION_HOURS = 12
 RATE_WINDOW_MINUTES = 15
 IP_FAILURE_LIMIT = 5
-ACCOUNT_FAILURE_LIMIT = 30
-GLOBAL_FAILURE_LIMIT = 300
+# No account-wide lock for requests with an IP: it let a few IPs lock Henry out. The global
+# ceiling only caps distributed guessing; argon2 verifies run at most LOGIN_VERIFY_CONCURRENCY
+# at once (app.py).
+GLOBAL_FAILURE_LIMIT = 1000
+# A request with no usable client IP has no per-IP bucket, so it keeps the stricter limits:
+# an account bucket counted only by such requests, and a lower cap on the shared global counter.
+NO_IP_ACCOUNT_FAILURE_LIMIT = 30
+NO_IP_GLOBAL_FAILURE_LIMIT = 300
 PRODUCTION_COOKIE = "__Host-ween_session"
 DEVELOPMENT_COOKIE = "ween_session_dev"
 CSRF_HEADER = "X-CSRF-Token"
@@ -180,7 +187,7 @@ class RateIdentity:
 
     @classmethod
     def from_headers(cls, secret: bytes, raw_headers: list[tuple[bytes, bytes]]) -> RateIdentity:
-        canonical_ip = _rightmost_forwarded_ip(raw_headers)
+        canonical_ip = railway_client_ip(raw_headers)
         return cls(
             ip=_rate_bucket(secret, b"ip", canonical_ip.encode("ascii")) if canonical_ip else None,
             account=_rate_bucket(secret, b"account", b"admin"),
@@ -188,26 +195,9 @@ class RateIdentity:
         )
 
     def buckets(self) -> tuple[tuple[str, bytes, int], ...]:
-        buckets = [("account", self.account, ACCOUNT_FAILURE_LIMIT), ("global", self.global_, GLOBAL_FAILURE_LIMIT)]
         if self.ip is not None:
-            buckets.insert(0, ("ip", self.ip, IP_FAILURE_LIMIT))
-        return tuple(buckets)
-
-
-def _rightmost_forwarded_ip(raw_headers: list[tuple[bytes, bytes]]) -> str | None:
-    final = None
-    for name, value in raw_headers:
-        if name.lower() == b"x-forwarded-for":
-            final = value.split(b",")[-1]
-    if final is None or any(byte < 32 or byte == 127 for byte in final if byte not in (9,)):
-        return None
-    try:
-        candidate = final.decode("ascii").strip(" \t")
-        if not candidate or "%" in candidate:
-            return None
-        return ipaddress.ip_address(candidate).compressed
-    except (UnicodeDecodeError, ValueError):
-        return None
+            return (("ip", self.ip, IP_FAILURE_LIMIT), ("global", self.global_, GLOBAL_FAILURE_LIMIT))
+        return (("account", self.account, NO_IP_ACCOUNT_FAILURE_LIMIT), ("global", self.global_, NO_IP_GLOBAL_FAILURE_LIMIT))
 
 
 def _rate_bucket(secret: bytes, domain: bytes, value: bytes) -> bytes:
@@ -294,12 +284,7 @@ class AuthStore:
     """Own all session and login-throttle database state."""
 
     def __init__(self, database_url: str, engine: Engine | None = None):
-        self.engine = engine or database_engine(
-            database_url,
-            pool_pre_ping=True,
-            pool_timeout=1,
-            connect_args={"connect_timeout": 2, "options": "-c statement_timeout=2000"},
-        )
+        self.engine = engine or store_engine(database_url)
 
     def create_session(self, password_hash: str, identity: RateIdentity) -> tuple[str, Session]:
         token = secrets.token_urlsafe(32)
@@ -311,6 +296,14 @@ class AuthStore:
             if identity.ip is not None:
                 cleared.append(identity.ip)
             connection.execute(delete(admin_login_failures).where(admin_login_failures.c.bucket_key.in_(cleared)))
+            # Login reserves one global failure before verify; a success gives it back.
+            is_global = (admin_login_failures.c.bucket_key == identity.global_) & (admin_login_failures.c.bucket_type == "global")
+            connection.execute(delete(admin_login_failures).where(is_global, admin_login_failures.c.failure_count == 1))
+            connection.execute(
+                admin_login_failures.update()
+                .where(is_global)
+                .values(failure_count=admin_login_failures.c.failure_count - 1)
+            )
             connection.execute(
                 insert(admin_sessions).values(
                     token_digest=token_digest(token),
@@ -332,9 +325,6 @@ class AuthStore:
             if row is None:
                 return None
             if row["expires_at"] <= now or not hmac.compare_digest(row["password_hash_identity"], hash_identity(password_hash)):
-                connection.execute(delete(admin_sessions).where(admin_sessions.c.token_digest == digest))
-                return None
-            if not hmac.compare_digest(row["csrf_digest"], token_digest(csrf_token)):
                 connection.execute(delete(admin_sessions).where(admin_sessions.c.token_digest == digest))
                 return None
             return Session(csrf_token, row["expires_at"])

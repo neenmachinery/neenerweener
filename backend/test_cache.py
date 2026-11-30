@@ -101,3 +101,30 @@ def test_timeline_html_is_identical_with_hint_and_session_cookies(
     assert authenticated_response.headers.get_list("set-cookie") == []
 
     assert anonymous_response.content == hinted_response.content == authenticated_response.content
+
+
+def test_conditional_requests_only_revalidate_success_pages(tmp_path, monkeypatch):
+    from test_app import INDEX
+
+    dist = tmp_path / "dist"
+    dist.mkdir()
+    (dist / "index.html").write_text(INDEX)
+    posts = tmp_path / "posts"
+    posts.mkdir()
+    (posts / "hello.md").write_text("---\ntitle: Hello\ndate: 2026-01-01\n---\nbody")
+    monkeypatch.setattr(app, "FRONTEND_DIST", dist)
+    monkeypatch.setattr(app, "POSTS_DIR", posts)
+    with TestClient(app.app) as client:
+        missing = client.get("/posts/missing", headers={"If-None-Match": "*"})
+        assert missing.status_code == 404
+        assert missing.headers["cache-control"] == "no-cache"
+        missing_etag = client.get("/posts/missing").headers["etag"]
+        assert client.get("/posts/missing", headers={"If-None-Match": missing_etag}).status_code == 404
+
+        page = client.get("/posts/hello")
+        assert page.status_code == 200
+        for condition in (page.headers["etag"], "*"):
+            cached = client.get("/posts/hello", headers={"If-None-Match": condition})
+            assert cached.status_code == 304
+            assert cached.headers.get("cache-control") == page.headers["cache-control"] == "no-cache"
+            assert cached.headers["etag"] == page.headers["etag"]

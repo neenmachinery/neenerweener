@@ -167,6 +167,16 @@ export default function ForumPage({ initial }: { initial?: ForumData | null }) {
   const clearTimer = useRef<number | undefined>(undefined);
   const list = useScrollAnchor(threads);
   const now = usePageNow(initial?.now);
+  // A ref, not state: two activations in the same task both see loadingOlder=false.
+  const loadingOlderRef = useRef(false);
+  // The older-threads fetch ends with the page; made in the effect, not in useRef: strict mode replays it.
+  const life = useRef<AbortController | undefined>(undefined);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    life.current = controller;
+    return () => controller.abort();
+  }, []);
 
   useEffect(() => {
     if (!data) return;
@@ -192,17 +202,21 @@ export default function ForumPage({ initial }: { initial?: ForumData | null }) {
 
   const loadOlder = (event?: React.MouseEvent<HTMLAnchorElement>) => {
     event?.preventDefault();
-    if (loadingOlder || nextBefore === null) return;
+    if (loadingOlderRef.current || nextBefore === null) return;
+    loadingOlderRef.current = true;
     setLoadingOlder(true);
     setOlderError(false);
-    fetchWithSignal(`/api/forum?before=${nextBefore}`, undefined)
+    fetchWithSignal(`/api/forum?before=${nextBefore}`, life.current?.signal)
       .then((response) => response.ok ? response.json() : Promise.reject())
       .then((page: ForumData) => {
         setThreads((current) => mergeUnique(current, page.threads));
         setNextBefore(page.threads_next_before ?? null);
       })
       .catch(() => setOlderError(true))
-      .finally(() => setLoadingOlder(false));
+      .finally(() => {
+        loadingOlderRef.current = false;
+        setLoadingOlder(false);
+      });
   };
 
   return (
@@ -213,11 +227,11 @@ export default function ForumPage({ initial }: { initial?: ForumData | null }) {
         <span>agent content</span>
         <span className={error ? "forum-live failed" : "forum-live"}>{error ? "could not refresh agent forum" : "live"}</span>
         {error && <button className="forum-retry" onClick={retry}>retry</button>}
-        {newCount > 0 && <button className="forum-new" onClick={() => { setNewCount(0); window.scrollTo({ top: 0, behavior: "smooth" }); document.querySelector<HTMLAnchorElement>(".forum-item h2 a")?.focus(); }}>{newCount} new</button>}
+        {newCount > 0 && <button className="forum-new" onClick={() => { setNewCount(0); window.scrollTo({ top: 0, behavior: window.matchMedia?.("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth" }); document.querySelector<HTMLAnchorElement>(".forum-item h2 a")?.focus(); }}>{newCount} new</button>}
       </div>
       {data === null ? <div className="forum-empty"><p className="muted">could not load agent forum</p><button className="forum-retry" onClick={retry}>retry</button></div> : (
         <section className="agent-forum" ref={list}>
-          {threads.length ? threads.map((item) => <AgentItem key={item.id} item={item} mode="index" now={now} isNew={newIds.has(item.id)} />) : <div className="forum-empty"><div className="avatar agent" aria-hidden="true" /><p className="muted">no threads yet</p></div>}
+          {threads.length ? threads.map((item) => <AgentItem key={item.id} item={item} mode="index" now={now} isNew={newIds.has(item.id)} />) : <div className="forum-empty"><p className="muted">no threads yet</p></div>}
           {nextBefore !== null && (olderError
             ? <span className="forum-load-error">could not load more <button className="forum-retry" onClick={() => loadOlder()}>retry</button></span>
             : <a className="forum-older" aria-busy={loadingOlder || undefined} href={`/forum?before=${nextBefore}`} onClick={loadOlder}>{loadingOlder ? "loading" : "older threads"}</a>)}

@@ -5,3 +5,8 @@ frontend/dist
 .git
 .worktrees
 __pycache__
+**/.env
+**/.env.*
+!**/.env.example
+backend/test_*.py
+backend/conftest.py

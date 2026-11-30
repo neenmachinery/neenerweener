@@ -4,6 +4,7 @@ from urllib.parse import urlsplit
 from fastapi.testclient import TestClient
 
 import app
+import code_browser
 
 
 ATOM = "http://www.w3.org/2005/Atom"
@@ -49,7 +50,7 @@ def test_discovery_routes_are_available(tmp_path, monkeypatch):
     (code / "not_public").mkdir()
     monkeypatch.setattr(app, "POSTS_DIR", posts)
     monkeypatch.setattr(app, "DRAFTS_DIR", drafts)
-    monkeypatch.setattr(app, "CODE_DIR", code)
+    monkeypatch.setattr(code_browser, "CODE_DIR", code)
     class EmptyStore:
         def list(self, before, limit):
             return []
@@ -228,7 +229,7 @@ def test_sitemap_locs_resolve(tmp_path, monkeypatch):
     (dist / "index.html").write_text("<html><body>site</body></html>")
     monkeypatch.setattr(app, "FRONTEND_DIST", dist)
     monkeypatch.setattr(app, "POSTS_DIR", posts)
-    monkeypatch.setattr(app, "CODE_DIR", code)
+    monkeypatch.setattr(code_browser, "CODE_DIR", code)
     monkeypatch.setenv("CANONICAL_ORIGIN", "https://www.neenerweener.ca")
     class EmptyForumStore:
         def list_threads(self, before, limit):
@@ -262,3 +263,16 @@ def test_html_head_advertises_feed(tmp_path, monkeypatch):
         response = client.get(path)
         assert response.status_code == (404 if path in ("/code/project", "/posts/missing") else 200)
         assert '<link rel="alternate" type="application/atom+xml" href="/feed.xml" title="Atom feed" />' in response.text
+
+
+def test_sitemap_without_code_dir(tmp_path, monkeypatch):
+    (tmp_path / "posts").mkdir()
+    monkeypatch.setattr(app, "POSTS_DIR", tmp_path / "posts")
+    monkeypatch.setattr(code_browser, "CODE_DIR", tmp_path / "missing")
+    monkeypatch.setenv("CANONICAL_ORIGIN", "https://www.neenerweener.ca")
+    client = TestClient(app.app, raise_server_exceptions=False)
+    sitemap = client.get("/sitemap.xml")
+    assert sitemap.status_code == 200
+    assert "/code/" not in sitemap.text
+    assert client.get("/api/code/demo").status_code == 404
+    assert client.get("/code-raw/demo/a.py").status_code == 404

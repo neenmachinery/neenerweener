@@ -2,8 +2,8 @@ import asyncio
 import base64
 import concurrent.futures
 import json
-import os
 import subprocess
+import uuid
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -36,6 +36,8 @@ from machine_auth import (
 from timeline import TimelineStore, timeline_entries
 
 SCOPES = ["timeline:create", "timeline:read"]
+# Well-formed armor that never verifies, so it counts as a failed proof.
+WRONG_SIGNATURE = "-----BEGIN SSH SIGNATURE-----\nAAAA\n-----END SSH SIGNATURE-----\n"
 
 
 @pytest.fixture
@@ -49,10 +51,7 @@ def key_pair(tmp_path):
 
 
 @pytest.fixture
-def machine_app(monkeypatch, key_pair):
-    database_url = os.environ.get("DATABASE_URL")
-    if not database_url:
-        pytest.skip("DATABASE_URL not configured")
+def machine_app(monkeypatch, key_pair, database_url):
     private, public = key_pair
     rate_secret = b"r" * 32
     monkeypatch.setenv("ADMIN_ORIGIN", "http://127.0.0.1")
@@ -337,19 +336,87 @@ def test_malformed_exchange_fields_are_generic(machine_app):
         assert response.json() == {"detail": "invalid key proof"}
 
 
-def test_malformed_exchange_is_persistently_rate_limited(machine_app):
-    _private, _public, _store, _secret = machine_app
+def test_garbage_exchange_bodies_spend_no_failure_budget(machine_app):
+    private, _public, store, _secret = machine_app
     client = TestClient(app.app, base_url="http://127.0.0.1")
-    headers = {"X-Forwarded-For": "198.51.100.7"}
-    body = {"challenge_id": "not-a-uuid", "signature": "bad"}
-    for _ in range(5):
-        assert (
-            client.post("/api/cli/auth/token", headers=headers, json=body).status_code
-            == 401
+    fingerprint = next(iter(MachineAuthConfig.from_env().keys))
+    headers = {"X-Real-IP": "198.51.100.7"}
+    challenge = client.post(
+        "/api/cli/auth/challenge", headers=headers, json={"key_fingerprint": fingerprint}
+    ).json()
+    challenge_id = challenge["challenge_id"]
+    garbage = (
+        {"content": b"not json", "headers": {"Content-Type": "application/json"}},
+        {"json": {"challenge_id": "not-a-uuid", "signature": WRONG_SIGNATURE}},
+        {"json": {"challenge_id": challenge_id}},
+        {"json": {"challenge_id": challenge_id, "signature": ""}},
+        {"json": {"challenge_id": challenge_id, "signature": "bad"}},
+        {"json": {"challenge_id": challenge_id, "signature": "A" * 12_001}},
+    )
+    # Above the old global (30), per-IP (5) and per-fingerprint (5) failure limits.
+    for index in range(31):
+        kwargs = garbage[index % len(garbage)]
+        ip = "198.51.100.7" if index % 2 else f"203.0.113.{index}"
+        response = client.post(
+            "/api/cli/auth/token",
+            **{**kwargs, "headers": {**kwargs.get("headers", {}), "X-Real-IP": ip}},
         )
-    limited = client.post("/api/cli/auth/token", headers=headers, json=body)
-    assert limited.status_code == 429
-    assert limited.headers["Retry-After"].isdigit()
+        assert response.status_code == 401, index
+        assert response.json() == {"detail": "invalid key proof"}
+    with store.engine.connect() as connection:
+        assert connection.execute(select(machine_auth_events).where(machine_auth_events.c.event == "exchange_failure")).all() == []
+    valid = client.post(
+        "/api/cli/auth/token",
+        headers=headers,
+        json={"challenge_id": challenge_id, "signature": sign(private, challenge["message"])},
+    )
+    assert valid.status_code == 200
+
+
+def test_global_exchange_failures_above_old_limit_do_not_block_another_ip(machine_app):
+    private, _public, _store, _secret = machine_app
+    client = TestClient(app.app, base_url="http://127.0.0.1", headers={"X-Real-IP": "192.0.2.50"})
+    for index in range(31):
+        response = client.post(
+            "/api/cli/auth/token",
+            headers={"X-Real-IP": f"203.0.113.{index}"},
+            json={"challenge_id": str(uuid.uuid4()), "signature": WRONG_SIGNATURE},
+        )
+        assert response.status_code == 401
+    _challenge, token = challenge_and_token(client, private)
+    assert token.status_code == 200
+
+
+def test_exchange_without_ip_keeps_the_old_global_limit(machine_app):
+    private, _public, _store, _secret = machine_app
+    client = TestClient(app.app, base_url="http://127.0.0.1")
+    for index in range(30):
+        response = client.post(
+            "/api/cli/auth/token",
+            headers={"X-Real-IP": f"203.0.113.{index}"},
+            json={"challenge_id": str(uuid.uuid4()), "signature": WRONG_SIGNATURE},
+        )
+        assert response.status_code == 401
+    limited = client.post(
+        "/api/cli/auth/token",
+        json={"challenge_id": str(uuid.uuid4()), "signature": WRONG_SIGNATURE},
+    )
+    assert limited.status_code == 429, "an exchange without an IP must keep the global limit of 30"
+    client.headers["X-Real-IP"] = "192.0.2.50"
+    _challenge, token = challenge_and_token(client, private)
+    assert token.status_code == 200
+
+
+def test_global_exchange_failure_limit_still_blocks(machine_app):
+    private, _public, store, _secret = machine_app
+    client = TestClient(app.app, base_url="http://127.0.0.1")
+    with store.engine.begin() as connection:
+        connection.execute(
+            insert(machine_auth_events),
+            [{"event": "exchange_failure"}] * machine_auth.EXCHANGE_GLOBAL_FAILURE_LIMIT,
+        )
+    _challenge, token = challenge_and_token(client, private)
+    assert token.status_code == 429
 
 
 def test_wrong_namespace_and_signature_are_generic(machine_app):
@@ -373,7 +440,7 @@ def test_wrong_namespace_and_signature_are_generic(machine_app):
         assert response.json() == {"detail": "invalid key proof"}
 
 
-def test_challenge_is_one_use_concurrently_and_survives_restart(machine_app):
+def test_challenge_is_one_use_concurrently_and_survives_restart(machine_app, database_url):
     private, _public, store, _secret = machine_app
     client = TestClient(app.app, base_url="http://127.0.0.1")
     fingerprint = next(iter(MachineAuthConfig.from_env().keys))
@@ -381,7 +448,7 @@ def test_challenge_is_one_use_concurrently_and_survives_restart(machine_app):
         "/api/cli/auth/challenge", json={"key_fingerprint": fingerprint}
     ).json()
     signature = sign(private, challenge["message"])
-    restarted = MachineAuthStore(os.environ["DATABASE_URL"])
+    restarted = MachineAuthStore(database_url)
     try:
 
         def exchange(_):
@@ -553,7 +620,7 @@ def test_bearer_create_and_authorization_precedence(machine_app, monkeypatch):
         )
     login = client.post(
         "/api/admin/login",
-        headers={"Origin": "http://127.0.0.1", "X-Forwarded-For": "198.51.100.7"},
+        headers={"Origin": "http://127.0.0.1", "X-Real-IP": "198.51.100.7"},
         json={"password": password},
     )
     assert login.status_code == 204
@@ -639,7 +706,7 @@ def test_challenge_and_exchange_rates_persist(machine_app):
     _private, _public, _store, _secret = machine_app
     client = TestClient(app.app, base_url="http://127.0.0.1")
     fingerprint = next(iter(MachineAuthConfig.from_env().keys))
-    headers = {"X-Forwarded-For": "spoofed, 198.51.100.7"}
+    headers = {"X-Forwarded-For": "spoofed, 192.0.2.9", "X-Real-IP": "198.51.100.7"}
     challenges = [
         client.post(
             "/api/cli/auth/challenge",
@@ -661,7 +728,7 @@ def test_challenge_and_exchange_rates_persist(machine_app):
             client.post(
                 "/api/cli/auth/token",
                 headers=headers,
-                json={"challenge_id": first["challenge_id"], "signature": "bad"},
+                json={"challenge_id": first["challenge_id"], "signature": WRONG_SIGNATURE},
             ).status_code
             == 401
         )
@@ -669,7 +736,7 @@ def test_challenge_and_exchange_rates_persist(machine_app):
         client.post(
             "/api/cli/auth/token",
             headers=headers,
-            json={"challenge_id": first["challenge_id"], "signature": "bad"},
+            json={"challenge_id": first["challenge_id"], "signature": WRONG_SIGNATURE},
         ).status_code
         == 429
     )
@@ -679,7 +746,7 @@ def test_successful_exchange_clears_ip_and_fingerprint_failures(machine_app):
     private, _public, store, _secret = machine_app
     client = TestClient(app.app, base_url="http://127.0.0.1")
     fingerprint = next(iter(MachineAuthConfig.from_env().keys))
-    headers = {"X-Forwarded-For": "198.51.100.7"}
+    headers = {"X-Real-IP": "198.51.100.7"}
     challenge = client.post(
         "/api/cli/auth/challenge",
         headers=headers,
@@ -690,7 +757,7 @@ def test_successful_exchange_clears_ip_and_fingerprint_failures(machine_app):
             client.post(
                 "/api/cli/auth/token",
                 headers=headers,
-                json={"challenge_id": challenge["challenge_id"], "signature": "bad"},
+                json={"challenge_id": challenge["challenge_id"], "signature": WRONG_SIGNATURE},
             ).status_code
             == 401
         )
@@ -712,26 +779,22 @@ def test_successful_exchange_clears_ip_and_fingerprint_failures(machine_app):
     assert failures == []
 
 
-def test_client_identity_final_field_hmac_and_no_raw_ip(machine_app):
+def test_client_identity_real_ip_hmac_and_no_raw_ip(machine_app):
     _private, _public, store, secret = machine_app
-    from starlette.requests import Request
-
     cases = [
         ([], None),
-        ([(b"x-forwarded-for", b"198.51.100.7")], "198.51.100.7"),
-        ([(b"x-forwarded-for", b"attacker, 198.51.100.7")], "198.51.100.7"),
-        (
-            [(b"x-forwarded-for", b"attacker"), (b"x-forwarded-for", b"2001:0db8::1")],
-            "2001:db8::1",
-        ),
-        ([(b"x-forwarded-for", b"198.51.100.7,")], None),
-        ([(b"x-forwarded-for", b"unknown")], None),
-        ([(b"x-forwarded-for", b"198.51.100.7:443")], None),
-        ([(b"x-forwarded-for", b"[2001:db8::1]")], None),
+        ([(b"x-real-ip", b"198.51.100.7")], "198.51.100.7"),
+        ([(b"x-forwarded-for", b"attacker, 192.0.2.9"), (b"x-real-ip", b"198.51.100.7")], "198.51.100.7"),
+        ([(b"x-forwarded-for", b"198.51.100.7")], None),
+        ([(b"x-real-ip", b"198.51.100.7"), (b"x-real-ip", b"2001:0db8::1")], None),
+        ([(b"x-real-ip", b"198.51.100.7,")], None),
+        ([(b"x-real-ip", b"unknown")], None),
+        ([(b"x-real-ip", b"198.51.100.7:443")], None),
+        ([(b"x-real-ip", b"[2001:db8::1]")], None),
+        ([(b"x-real-ip", b"2001:0db8::1")], "2001:db8::1"),
     ]
     for headers, expected in cases:
-        request = Request({"type": "http", "headers": headers})
-        assert railway_client_ip(request) == expected
+        assert railway_client_ip(headers) == expected
     config = MachineAuthConfig.from_env()
     store.issue_challenge(next(iter(config.keys)), "198.51.100.7", config)
     with store.engine.connect() as connection:

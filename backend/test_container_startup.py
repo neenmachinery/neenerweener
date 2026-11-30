@@ -23,3 +23,10 @@ def test_image_installs_and_checks_toronto_zone_data():
     dockerfile = (ROOT / "Dockerfile").read_text()
     assert "apt-get install -y --no-install-recommends openssh-client tzdata" in dockerfile
     assert """ZoneInfo("America/Toronto")""" in dockerfile
+
+
+def test_image_context_leaves_out_env_files_and_tests():
+    # COPY backend/ and frontend/ would otherwise ship a local .env (secrets) and the test files.
+    ignored = (ROOT / ".dockerignore").read_text().splitlines()
+    for pattern in ("**/.env", "**/.env.*", "!**/.env.example", "backend/test_*.py", "backend/conftest.py"):
+        assert pattern in ignored, pattern

@@ -3,6 +3,7 @@ import re
 import pytest
 
 import app
+import file_posts
 import post_images
 
 # Synthetic, non-shipping fixtures: placeholder words only.
@@ -78,7 +79,7 @@ def assert_outside_unchanged(before: str, after: str, token: str) -> None:
 def corpus():
     paths = sorted(app.POSTS_DIR.glob("*.md"))
     assert paths, "no tracked posts found"
-    return [pytest.param(app.load(path)["body"], id=path.name) for path in paths]
+    return [pytest.param(file_posts.load(path)["body"], id=path.name) for path in paths]
 
 
 @pytest.mark.parametrize("body", corpus())
@@ -217,3 +218,14 @@ def test_raw_img_span_ends_at_its_own_tag_when_src_is_the_last_attribute(body, t
     assert body[span.start : span.end] == tag
     for target in (0, blocks(body)):
         assert_outside_unchanged(body, edit(post_images.move, body, A, target), tag)
+
+
+@pytest.mark.parametrize("newline", ["\n", "\r\n"])
+def test_resizing_an_image_with_no_width_changes_only_that_image(newline):
+    # What a resize drag sends for an image with no width yet: every byte before and after the image stays.
+    body = MIXED.replace("\n", newline)
+    before, after = body.split(IMAGE)
+    resized = edit(post_images.resize, body, A, 412)
+    assert resized == before + f'<img src="/media/{A}/lg.webp" alt="" width="412">' + after
+    assert images(resized)[A].width == 412
+    assert images(edit(post_images.resize, resized, A, 300))[A].width == 300

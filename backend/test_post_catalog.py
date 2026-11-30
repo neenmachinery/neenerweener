@@ -7,6 +7,8 @@ import pytest
 from fastapi.testclient import TestClient
 
 import app
+import code_browser
+import file_posts
 from post_catalog import PostCatalog
 
 
@@ -81,7 +83,7 @@ def _site(tmp_path, monkeypatch, records, redirects=None, file_slug="file-post")
     )
     monkeypatch.setattr(app, "POSTS_DIR", posts)
     monkeypatch.setattr(app, "DRAFTS_DIR", drafts)
-    monkeypatch.setattr(app, "CODE_DIR", code)
+    monkeypatch.setattr(code_browser, "CODE_DIR", code)
     monkeypatch.setattr(app, "FRONTEND_DIST", dist)
     monkeypatch.delenv("SHOW_DRAFTS", raising=False)
     store = PublicStore(records, redirects)
@@ -260,3 +262,70 @@ def test_deploy_preflight_reports_first_collision_and_database_failure(monkeypat
     monkeypatch.setattr(app, "post_catalog", PostCatalog(lambda: [], FailingStore()))
     with pytest.raises(RuntimeError, match="database unavailable"):
         app.require_post_catalog_ready()
+
+
+def test_post_database_outage_serves_home_html_with_file_posts(tmp_path, monkeypatch):
+    client, _store = _site(tmp_path, monkeypatch, _records())
+    monkeypatch.setattr(app, "post_catalog", PostCatalog(lambda: app.all_posts(), FailingStore()))
+
+    home = client.get("/")
+    assert (home.status_code, home.headers["content-type"]) == (503, "text/html; charset=utf-8")
+    assert [post["slug"] for post in _preload(home.text)["/api/posts"]] == ["file-post"]
+    assert "file fixture" in home.text
+
+
+def test_post_database_outage_serves_html_for_unknown_and_file_posts(tmp_path, monkeypatch):
+    client, _store = _site(tmp_path, monkeypatch, _records())
+    monkeypatch.setattr(app, "post_catalog", PostCatalog(lambda: app.all_posts(), FailingStore()))
+
+    unknown = client.get("/posts/web-live")
+    assert (unknown.status_code, unknown.headers["content-type"]) == (503, "text/html; charset=utf-8")
+    assert _preload(unknown.text)["page"] == {"kind": "not-found", "label": "posts unavailable", "back": True}
+    assert "<title>posts unavailable</title>" in unknown.text
+
+    file_post = client.get("/posts/file-post")
+    assert file_post.status_code == 200
+    assert '<img src="/images/fixture.png"' in file_post.text
+
+
+def test_annotation_store_outage_serves_plain_file_post(tmp_path, monkeypatch):
+    class BrokenAnnotations:
+        def list_for_post(self, _slug):
+            raise RuntimeError("database down")
+
+    client, _store = _site(tmp_path, monkeypatch, _records())
+    monkeypatch.setattr(app, "annotation_store", BrokenAnnotations())
+
+    page = client.get("/posts/file-post")
+    assert (page.status_code, page.headers["content-type"]) == (200, "text/html; charset=utf-8")
+    assert _preload(page.text)["/api/posts/file-post"]["html"] == app.render_post(file_posts.load(app.POSTS_DIR / "file-post.md")["body"])
+    assert client.get("/api/posts/file-post").status_code == 200
+
+
+def test_annotation_render_error_is_not_hidden_as_storage_outage(tmp_path, monkeypatch):
+    class OneAnnotation:
+        def list_for_post(self, _slug):
+            return [object()]
+
+    def broken_render(*_args):
+        raise ValueError("renderer bug")
+
+    _client, _store = _site(tmp_path, monkeypatch, _records())
+    client = TestClient(app.app, raise_server_exceptions=False)
+    monkeypatch.setattr(app, "annotation_store", OneAnnotation())
+    monkeypatch.setattr(app, "render_with_annotations", broken_render)
+
+    for path in ["/api/posts/file-post", "/posts/file-post"]:
+        assert client.get(path).status_code == 500, path
+
+
+@pytest.mark.parametrize("path", ["/", "/posts/web-live"])
+def test_database_outage_503_ignores_if_none_match(tmp_path, monkeypatch, path):
+    client, _store = _site(tmp_path, monkeypatch, _records())
+    monkeypatch.setattr(app, "post_catalog", PostCatalog(lambda: app.all_posts(), FailingStore()))
+
+    first = client.get(path)
+    assert first.status_code == 503
+    for tag in [first.headers["etag"], "*"]:
+        again = client.get(path, headers={"If-None-Match": tag})
+        assert (again.status_code, again.text) == (503, first.text), tag
