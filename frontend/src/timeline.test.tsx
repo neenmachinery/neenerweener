@@ -642,6 +642,59 @@ test("cancel and Escape close the edit box without a request", { timeout: 5000 }
   expect(calls.filter(([, init]) => init?.method === "PATCH")).toHaveLength(0);
 });
 
+test("Escape in an alt text field keeps the edit; Escape with no changes closes it without asking", { timeout: 5000 }, async () => {
+  const ask = vi.fn((_message?: string) => true);
+  vi.stubGlobal("confirm", ask);
+  await openAdmin(true, admin());
+  await showsControls();
+  press("edit entry 4");
+  await settle();
+  const altText = document.querySelector<HTMLInputElement>("form .attachment input")!;
+  expect(altText.value).toBe("kept");
+  act(() => altText.focus());
+  escape();
+  expect(editBox(4)).not.toBeNull();
+  // A changed alt text, then Escape in it: still open, nothing asked.
+  alt(0, "described");
+  act(() => altText.focus());
+  escape();
+  expect(editBox(4)).not.toBeNull();
+  expect(ask).not.toHaveBeenCalled();
+  // Back to what was opened: Escape in the text closes without asking.
+  alt(0, "kept");
+  act(() => editBox(4)!.focus());
+  escape();
+  expect(editBox(4)).toBeNull();
+  expect(ask).not.toHaveBeenCalled();
+});
+
+test("Escape on a changed edit asks first and closes only when confirmed", { timeout: 5000 }, async () => {
+  const ask = vi.fn((_message?: string) => false);
+  vi.stubGlobal("confirm", ask);
+  const calls = await openAdmin(true, admin());
+  await showsControls();
+  press("edit entry 4");
+  await settle();
+  fill(editBox(4)!, "changed");
+  act(() => editBox(4)!.focus());
+  escape();
+  expect(ask).toHaveBeenCalledWith("discard unsaved changes?");
+  expect(editBox(4)?.value).toBe("changed");
+  // A changed alt text alone also asks, from the text box.
+  fill(editBox(4)!, "entry 4 *md*");
+  alt(0, "described");
+  act(() => editBox(4)!.focus());
+  escape();
+  expect(ask).toHaveBeenCalledTimes(2);
+  expect(editBox(4)).not.toBeNull();
+  ask.mockReturnValue(true);
+  escape();
+  expect(ask).toHaveBeenCalledTimes(3);
+  expect(editBox(4)).toBeNull();
+  expect(document.activeElement).toBe(control("edit entry 4"));
+  expect(calls.filter(([, init]) => init?.method === "PATCH")).toHaveLength(0);
+});
+
 test("a save failure keeps the draft and shows the server's detail", { timeout: 5000 }, async () => {
   await openAdmin(
     true,
