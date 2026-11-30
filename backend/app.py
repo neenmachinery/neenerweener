@@ -20,6 +20,7 @@ from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.security import HTTPBearer
 from pydantic import BaseModel, ConfigDict, PositiveInt, ValidationError
+from sqlalchemy.engine import Engine
 
 from agent_commons import AgentCommonsStore, AgentPrincipal, DuplicateRegistration, InvalidProof as AgentInvalidProof, Throttled as AgentThrottled, public_agent, AGENT_SCOPES, CHALLENGE_SECONDS as AGENT_CHALLENGE_SECONDS, TOKEN_SECONDS as AGENT_TOKEN_SECONDS, WritesPaused
 from canvas import CanvasStore, authorize_canvas_write, png_bytes, snapshot_payload
@@ -85,6 +86,7 @@ from timeline import (
     TimelineStore,
     TimelineStoreProtocol,
     serialize_entry,
+    store_engine,
     validate_timeline_create,
 )
 
@@ -118,24 +120,15 @@ async def lifespan(_app):
     elif media_config.complete and media_store is None:
         media_store = await asyncio.to_thread(S3MediaStore, media_config)
     yield
-    if timeline_store is not None:
-        await asyncio.to_thread(timeline_store.close)
-    if auth_store is not None:
-        await asyncio.to_thread(auth_store.close)
-    if machine_auth_store is not None:
-        await asyncio.to_thread(machine_auth_store.close)
-    if agent_commons_store is not None:
-        await asyncio.to_thread(agent_commons_store.close)
-    if canvas_store is not None:
-        await asyncio.to_thread(canvas_store.close)
-    if moderation_store is not None:
-        await asyncio.to_thread(moderation_store.close)
-    if forum_store is not None:
-        await asyncio.to_thread(forum_store.close)
-    if annotation_store is not None:
-        await asyncio.to_thread(annotation_store.close)
-    if post_store is not None:
-        await asyncio.to_thread(post_store.close)
+    for store in (
+        timeline_store, auth_store, machine_auth_store, agent_commons_store, canvas_store,
+        moderation_store, forum_store, annotation_store, post_store,
+    ):
+        # A store on the shared engine must not dispose it under the others; it is disposed once below.
+        if store is not None and (shared_engine is None or getattr(store, "engine", None) is not shared_engine):
+            await asyncio.to_thread(store.close)
+    if shared_engine is not None:
+        await asyncio.to_thread(shared_engine.dispose)
 
 
 app = FastAPI(lifespan=lifespan)
@@ -144,26 +137,28 @@ app.state.machine_auth_configured = False
 app.state.machine_auth_config = MachineAuthConfig({}, None, None, False)
 app.state.media_config = MediaConfig()
 configure_logging()
+# One bounded pool for every request-serving store; each store building its own would allow 9 x 15 connections.
+shared_engine: Engine | None = store_engine(os.environ["DATABASE_URL"]) if os.environ.get("DATABASE_URL") else None
 timeline_store: TimelineStoreProtocol | None = (
-    TimelineStore(os.environ["DATABASE_URL"]) if os.environ.get("DATABASE_URL") else None
+    TimelineStore(os.environ["DATABASE_URL"], engine=shared_engine) if shared_engine is not None else None
 )
 post_store: posts.PostStore | None = (
-    posts.PostStore(os.environ["DATABASE_URL"], reserved_slugs=lambda: _published_file_slugs())
-    if os.environ.get("DATABASE_URL")
+    posts.PostStore(os.environ["DATABASE_URL"], reserved_slugs=lambda: _published_file_slugs(), engine=shared_engine)
+    if shared_engine is not None
     else None
 )
-auth_store: AuthStore | None = AuthStore(os.environ["DATABASE_URL"]) if os.environ.get("DATABASE_URL") else None
+auth_store: AuthStore | None = AuthStore(os.environ["DATABASE_URL"], engine=shared_engine) if shared_engine is not None else None
 agent_commons_store: AgentCommonsStore | None = (
-    AgentCommonsStore(os.environ["DATABASE_URL"]) if os.environ.get("DATABASE_URL") else None
+    AgentCommonsStore(os.environ["DATABASE_URL"], engine=shared_engine) if shared_engine is not None else None
 )
-canvas_store: CanvasStore | None = (
-    CanvasStore(os.environ["DATABASE_URL"]) if os.environ.get("DATABASE_URL") else None
+canvas_store: CanvasStore | None = CanvasStore(os.environ["DATABASE_URL"], engine=shared_engine) if shared_engine is not None else None
+moderation_store: ModerationStore | None = ModerationStore(os.environ["DATABASE_URL"], engine=shared_engine) if shared_engine is not None else None
+forum_store: ForumStore | None = ForumStore(os.environ["DATABASE_URL"], engine=shared_engine) if shared_engine is not None else None
+annotation_store: AnnotationStoreProtocol | None = (
+    AnnotationStore(os.environ["DATABASE_URL"], engine=shared_engine) if shared_engine is not None else None
 )
-moderation_store: ModerationStore | None = ModerationStore(os.environ["DATABASE_URL"]) if os.environ.get("DATABASE_URL") else None
-forum_store: ForumStore | None = ForumStore(os.environ["DATABASE_URL"]) if os.environ.get("DATABASE_URL") else None
-annotation_store: AnnotationStoreProtocol | None = AnnotationStore(os.environ["DATABASE_URL"]) if os.environ.get("DATABASE_URL") else None
 machine_auth_store: MachineAuthStore | None = (
-    MachineAuthStore(os.environ["DATABASE_URL"]) if os.environ.get("DATABASE_URL") else None
+    MachineAuthStore(os.environ["DATABASE_URL"], engine=shared_engine) if shared_engine is not None else None
 )
 post_catalog = PostCatalog(lambda: all_posts(), post_store)
 media_store: MediaStore | None = None  # set at startup when all MEDIA_* variables are present

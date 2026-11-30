@@ -1,7 +1,10 @@
 import asyncio
 import json
 import logging
+import os
 import re
+import subprocess
+import sys
 import threading
 import time
 from datetime import datetime, timezone
@@ -147,6 +150,58 @@ def test_lifespan_closes_stores_sequentially_off_event_loop(monkeypatch):
 
     assert [name for name, _ in close_calls] == ["timeline", "auth", "posts"]
     assert all(thread_id != loop_thread for _, thread_id in close_calls)
+
+
+def test_stores_share_one_bounded_engine():
+    # Engines connect lazily, so an unreachable URL is enough to inspect the pool app.py builds.
+    script = """
+import app
+stores = [app.timeline_store, app.post_store, app.auth_store, app.agent_commons_store, app.canvas_store,
+          app.moderation_store, app.forum_store, app.annotation_store, app.machine_auth_store]
+assert app.shared_engine is not None
+assert all(store.engine is app.shared_engine for store in stores), [type(s).__name__ for s in stores if s.engine is not app.shared_engine]
+pool = app.shared_engine.pool
+assert (pool.size(), pool._max_overflow, pool.timeout()) == (10, 10, 1), (pool.size(), pool._max_overflow, pool.timeout())
+assert pool.size() + pool._max_overflow < 100
+"""
+    env = {**os.environ, "DATABASE_URL": "postgresql://nobody@127.0.0.1:9/unused_test"}
+    result = subprocess.run([sys.executable, "-c", script], cwd=Path(__file__).parent, env=env, capture_output=True, text=True, timeout=60)
+    assert result.returncode == 0, result.stderr
+
+
+def test_lifespan_disposes_shared_engine_once_and_closes_only_private_stores(monkeypatch):
+    events = []
+
+    class Engine:
+        def dispose(self):
+            events.append("dispose shared")
+
+    shared = Engine()
+
+    class SharedStore:
+        engine = shared
+
+        def close(self):
+            raise AssertionError("a store on the shared engine must not dispose it")
+
+    class PrivateStore:
+        engine = object()
+
+        def close(self):
+            events.append("close private")
+
+    monkeypatch.setattr(app, "shared_engine", shared)
+    for name in ("timeline_store", "post_store", "auth_store", "agent_commons_store", "canvas_store",
+                 "moderation_store", "forum_store", "annotation_store"):
+        monkeypatch.setattr(app, name, SharedStore())
+    monkeypatch.setattr(app, "machine_auth_store", PrivateStore())
+
+    async def run_lifespan():
+        async with app.lifespan(app.app):
+            pass
+
+    asyncio.run(run_lifespan())
+    assert events == ["close private", "dispose shared"]
 
 
 def test_spa_index_symlink_blocked(tmp_path, monkeypatch):

@@ -295,7 +295,7 @@ def test_every_store_engine_bounds_statements(module, name):
     try:
         with store.engine.connect() as connection:
             assert connection.execute(text('SHOW statement_timeout')).scalar() == '2s', f"{name} has no statement timeout"
-        assert store.engine.pool.timeout() == 1
+        assert (store.engine.pool.size(), store.engine.pool._max_overflow, store.engine.pool.timeout()) == (10, 10, 1)
     finally:
         store.engine.dispose()
 
