@@ -216,61 +216,144 @@ test("the overview count is current after a post and a delete on the timeline pa
   expect(count()).toBe("timeline1 entry");
 });
 
-// The timeline answers with whatever entries currently holds, and holds its answer while gate is set.
+// The timeline answers with whatever entries currently holds (or fails while fail is set), and holds its answer while
+// gate is set. Post, edit and delete answer as the server would.
 function liveTimeline(first: unknown[]) {
-  const state = { entries: first, gate: undefined as Promise<void> | undefined };
+  const state = {
+    entries: first,
+    cursor: null as number | null,
+    fail: false,
+    gate: undefined as Promise<void> | undefined,
+    posted: undefined as unknown,
+    saved: undefined as unknown,
+  };
   const base = server();
   const fetch = vi.fn(async (url: string, init?: RequestInit) => {
     if (url === "/api/timeline") {
+      // Read before waiting: the answer is what the server had when the request arrived.
+      const [entries, cursor, fail] = [state.entries, state.cursor, state.fail];
       await state.gate;
-      return ok({ entries: state.entries, next_cursor: null, now: "2026-01-03T00:00:00Z" });
+      return fail ? bad(503) : ok({ entries, next_cursor: cursor, now: "2026-01-03T00:00:00Z" });
     }
+    if (url === "/api/admin/timeline" && init?.method === "POST") return ok(state.posted);
+    if (url.startsWith("/api/admin/timeline/") && init?.method === "DELETE") return { ok: true, status: 204, headers: new Headers(), json: () => Promise.reject() };
+    if (url === "/api/admin/timeline/1" && init?.method === "PATCH") return ok(state.saved);
     if (url === "/api/admin/timeline/1" && init?.method === "GET") return ok({ ...entry, body_markdown: "fixture markdown" });
     return base(url);
   });
-  return { state, fetch };
+  // Holds the next timeline answers until the returned function is called.
+  const hold = () => {
+    let open = () => {};
+    state.gate = new Promise((resolve) => (open = resolve));
+    return async () => {
+      await act(async () => open());
+      for (let i = 0; i < 3; i++) await flush();
+    };
+  };
+  return { state, fetch, hold };
 }
 const second = { ...entry, id: 2, html: "<p>fixture second</p>" };
+const third = { ...entry, id: 3, html: "<p>fixture third</p>" };
 const shownEntries = () => visible(".timeline-entry").map((e) => e.id);
 const typeInto = (el: HTMLTextAreaElement, value: string) =>
   act(async () => {
     Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(el, value);
     el.dispatchEvent(new Event("input", { bubbles: true }));
   });
+const named = (name: string) => visible("button").find((b) => b.getAttribute("aria-label") === name)!;
+const away = async () => {
+  await click(navLink("overview"));
+  await click(navLink("timeline"));
+};
 
 test("showing the timeline page again fetches it again, quietly, and shows an entry added elsewhere", async () => {
-  const { state, fetch } = liveTimeline([entry]);
+  const { state, fetch, hold } = liveTimeline([entry]);
   await render("/admin/timeline", fetch);
   expect(shownEntries()).toEqual(["entry-1"]);
-  await click(navLink("overview"));
   // Posted with the tweet CLI or from another tab while the page was hidden.
   state.entries = [second, entry];
-  let open = () => {};
-  state.gate = new Promise((resolve) => (open = resolve));
-  await click(navLink("timeline"));
+  const release = hold();
+  await away();
   expect(fetch.mock.calls.filter(([url]) => url === "/api/timeline")).toHaveLength(2);
   // While the refresh runs, the shown entries stay and no loading line shows.
   expect(shownEntries()).toEqual(["entry-1"]);
   expect(visible(".entries .admin-state")).toEqual([]);
-  await act(async () => open());
-  await flush();
+  await release();
   expect(shownEntries()).toEqual(["entry-2", "entry-1"]);
 });
 
-test("a timeline refresh keeps an open edit's unsaved text and the compose draft", async () => {
-  const { state, fetch } = liveTimeline([entry]);
+test("a timeline refresh keeps an open edit's unsaved text and the compose draft, and shows changes made elsewhere", async () => {
+  const { state, fetch } = liveTimeline([second, entry]);
   await render("/admin/timeline", fetch);
   await typeInto(visible('[aria-label="new entry"]')[0] as HTMLTextAreaElement, "unsaved draft");
-  await click(visible("button").find((b) => b.getAttribute("aria-label") === "edit entry 1")!);
+  await click(named("edit entry 1"));
   const box = () => visible('[aria-label="edit entry 1"]')[0] as HTMLTextAreaElement | undefined;
   expect(box()?.value).toBe("fixture markdown");
   await typeInto(box()!, "unsaved edit");
-  await click(navLink("overview"));
-  state.entries = [second, { ...entry, html: "<p>fixture changed</p>" }];
-  await click(navLink("timeline"));
-  expect(shownEntries()).toEqual(["entry-2", "entry-1"]);
+  state.entries = [third, { ...second, html: "<p>fixture changed</p>", edited_at: "2026-01-02T05:00:00Z" }, entry];
+  await away();
+  expect(shownEntries()).toEqual(["entry-3", "entry-2", "entry-1"]);
+  expect(visible("#entry-2")[0].textContent).toContain("fixture changed");
   expect(box()?.value).toBe("unsaved edit");
   expect((visible('[aria-label="new entry"]')[0] as HTMLTextAreaElement).value).toBe("unsaved draft");
+});
+
+test("an entry deleted here while a timeline refresh runs stays deleted", async () => {
+  const { fetch, hold } = liveTimeline([second, entry]);
+  await render("/admin/timeline", fetch);
+  const release = hold();
+  await away();
+  await click(named("delete entry 2"));
+  await click(named("confirm delete entry 2"));
+  expect(shownEntries()).toEqual(["entry-1"]);
+  // The refresh was answered before the delete, so it still has entry 2.
+  await release();
+  expect(shownEntries()).toEqual(["entry-1"]);
+});
+
+test("an entry posted here while a timeline refresh runs stays on top, in order with the refreshed ones", async () => {
+  const { state, fetch, hold } = liveTimeline([entry]);
+  await render("/admin/timeline", fetch);
+  state.entries = [second, entry];
+  const release = hold();
+  await away();
+  state.posted = third;
+  await typeInto(visible('[aria-label="new entry"]')[0] as HTMLTextAreaElement, "fixture third");
+  await click(visible("button").find((b) => b.textContent?.startsWith("post"))!);
+  expect(shownEntries()).toEqual(["entry-3", "entry-1"]);
+  await release();
+  expect(shownEntries()).toEqual(["entry-3", "entry-2", "entry-1"]);
+});
+
+test("an edit saved here while a timeline refresh runs is not reverted by the refresh", async () => {
+  const { state, fetch, hold } = liveTimeline([entry]);
+  await render("/admin/timeline", fetch);
+  await click(named("edit entry 1"));
+  const release = hold();
+  await away();
+  state.saved = { ...entry, html: "<p>fixture saved</p>", edited_at: "2026-01-03T00:00:00Z", edited_zone: "EST", body_markdown: "fixture saved" };
+  await typeInto(visible('[aria-label="edit entry 1"]')[0] as HTMLTextAreaElement, "fixture saved");
+  await click(named("save entry 1"));
+  expect(visible("#entry-1")[0].textContent).toContain("fixture saved");
+  await release();
+  expect(visible("#entry-1")[0].textContent).toContain("fixture saved");
+});
+
+test("a failed timeline refresh keeps the entries and load more, and shows the error with a retry", async () => {
+  const { state, fetch } = liveTimeline([second]);
+  state.cursor = 2;
+  await render("/admin/timeline", fetch);
+  state.fail = true;
+  await away();
+  expect(shownEntries()).toEqual(["entry-2"]);
+  const alerts = () => visible(".entries .admin-state [role='alert']");
+  expect(alerts()).toHaveLength(1);
+  expect(alerts()[0].textContent).not.toBe("");
+  expect(visible("button").some((b) => b.textContent?.startsWith("load more"))).toBe(true);
+  state.fail = false;
+  await click(visible("button").find((b) => b.textContent?.startsWith("retry"))!);
+  expect(alerts()).toHaveLength(0);
+  expect(shownEntries()).toEqual(["entry-2"]);
 });
 
 // Each overview request waits until the test answers it with a count.

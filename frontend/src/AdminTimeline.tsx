@@ -10,21 +10,34 @@ import { useRequest } from "./useRequest";
 // The shown entries and the cursor of the page after them, kept together so a refresh can merge into both at once.
 type Feed = { entries: Entry[]; cursor: number | null };
 
-// Merges a fresh first page into the shown entries. New entries go on top, shown ones take the fresh copy (an open
-// edit form keeps its own text), and older pages already loaded stay. Entries removed elsewhere stay until an action
-// on them says "entry not found". If the fresh page is all newer than everything shown, entries may be missing
-// between them, so the fresh page replaces the list, as on a first load.
-export function mergeFirstPage(feed: Feed, page: Timeline): Feed {
-  const top = Math.max(...feed.entries.map((e) => e.id));
-  if (page.next_cursor !== null && page.entries.every((e) => e.id > top)) return { entries: page.entries, cursor: page.next_cursor };
-  const fresh = new Map(page.entries.map((e) => [e.id, e]));
-  const shown = new Set(feed.entries.map((e) => e.id));
+// The later of two copies of one entry: a save here after the refresh was sent beats the refresh's older copy.
+const edited = (e: Entry) => (e.edited_at ? Date.parse(e.edited_at) : 0);
+
+// Every entry of both lists once, newest first, without the ones deleted here. On equal edit times the first list wins.
+function union(fresh: Entry[], shown: Entry[], removed: ReadonlySet<number>) {
+  const byId = new Map<number, Entry>();
+  for (const e of [...fresh, ...shown]) {
+    const had = byId.get(e.id);
+    if (!had || edited(e) > edited(had)) byId.set(e.id, e);
+  }
+  return [...byId.values()].filter((e) => !removed.has(e.id)).sort((x, y) => y.id - x.id);
+}
+
+// Whether a fresh first page may leave a hole below it: it has more after it, and all of it is newer than top,
+// the newest entry shown when the refresh was sent.
+export const leavesGap = (page: Timeline, top: number) => page.next_cursor !== null && page.entries.every((e) => e.id > top);
+
+// Merges a fresh first page into the shown entries (see leavesGap for top; removed: ids deleted in this tab).
+// Normally every shown entry stays, including older pages from "load more" and entries removed elsewhere (an action
+// on them says "entry not found"), and the cursor stays. On a gap, only shown entries newer than the page's end stay
+// and the cursor moves to it, as on a first load, so "load more" skips nothing.
+export function mergeFirstPage(feed: Feed, page: Timeline, top: number, removed: ReadonlySet<number>): Feed {
+  if (leavesGap(page, top)) {
+    const end = page.next_cursor!;
+    return { entries: union(page.entries, feed.entries.filter((e) => e.id > end), removed), cursor: end };
+  }
   return {
-    entries: [
-      ...page.entries.filter((e) => e.id > top),
-      ...feed.entries.map((e) => fresh.get(e.id) ?? e),
-      ...page.entries.filter((e) => e.id < top && !shown.has(e.id)),
-    ],
+    entries: union(page.entries, feed.entries, removed),
     cursor: page.next_cursor === null || feed.cursor === null ? null : Math.min(feed.cursor, page.next_cursor),
   };
 }
@@ -36,6 +49,8 @@ export default function AdminTimeline({ send, expire, profile, loadProfile, acti
   const setEntries = (update: (prev: Entry[]) => Entry[]) => setFeed((f) => ({ ...f, entries: update(f.entries) }));
   const [list, setList] = useState<"loading" | "ok" | "failed">("loading");
   const [listError, setListError] = useState("");
+  // A failed quiet refresh: the entries and "load more" stay, with this error and a retry above them.
+  const [refreshError, setRefreshError] = useState("");
   // The first page's clock, which every entry here is shown with.
   const [now, setNow] = useState<string | null>(null);
   const [draft, setDraft] = useState("");
@@ -50,13 +65,19 @@ export default function AdminTimeline({ send, expire, profile, loadProfile, acti
   const compose = useRef<HTMLTextAreaElement>(null);
   // Index of the entry whose edit button gets focus after a delete removes the focused one.
   const focusAt = useRef<number | null>(null);
+  // Ids deleted in this tab, so a page fetched before the delete cannot bring one back.
+  const removed = useRef(new Set<number>());
+  // Bumped when a refresh moves the cursor, so a "load more" sent with the old cursor is dropped.
+  const generation = useRef(0);
 
-  // Appends one older page.
+  // Appends one older page, unless a refresh moved the cursor while it loaded.
   const page = async (before: number, signal?: AbortSignal) => {
+    const sent = generation.current;
     const r = await send<Timeline>("GET", `/api/timeline?before=${before}`, undefined, signal);
+    if (generation.current !== sent) return "stale";
     if (!r.ok) return r;
     setFeed((f) => ({
-      entries: [...f.entries, ...r.data.entries.filter((e) => !f.entries.some((p) => p.id === e.id))],
+      entries: [...f.entries, ...r.data.entries.filter((e) => !removed.current.has(e.id) && !f.entries.some((p) => p.id === e.id))],
       cursor: r.data.next_cursor,
     }));
     return r;
@@ -66,21 +87,27 @@ export default function AdminTimeline({ send, expire, profile, loadProfile, acti
   // arrives and then merges it in (mergeFirstPage), so no loading flash and no lost edit, draft or older page.
   const first = async () => {
     const quiet = now !== null;
+    const top = Math.max(...entries.map((e) => e.id));
     if (!quiet) setList("loading");
     const [r, p] = await loadRun((signal) =>
       Promise.all([send<Timeline>("GET", "/api/timeline", undefined, signal), loadProfile()]),
     );
     if (r.ok) {
       const data = r.data;
+      if (quiet && leavesGap(data, top)) generation.current++;
       setNow(data.now);
       setFeed((f) =>
         quiet
-          ? mergeFirstPage(f, data)
+          ? mergeFirstPage(f, data, top, removed.current)
           : // Entries posted while the first page loaded stay on top.
-            { entries: [...f.entries, ...data.entries.filter((e) => !f.entries.some((p) => p.id === e.id))], cursor: data.next_cursor },
+            {
+              entries: [...f.entries, ...data.entries.filter((e) => !removed.current.has(e.id) && !f.entries.some((p) => p.id === e.id))],
+              cursor: data.next_cursor,
+            },
       );
     }
     const failed = [r, p].find((x) => !x.ok);
+    if (quiet) return setRefreshError(failed && !failed.ok ? failed.message : "");
     if (failed && !failed.ok) {
       setListError(failed.message);
       setList("failed");
@@ -108,6 +135,7 @@ export default function AdminTimeline({ send, expire, profile, loadProfile, acti
       setStatus("loading");
       return page(cursor, signal);
     });
+    if (r === "stale") return setStatus("");
     setListError(r.ok ? "" : r.message);
     setStatus(r.ok ? `${r.data.entries.length} more loaded` : r.message);
   };
@@ -129,6 +157,7 @@ export default function AdminTimeline({ send, expire, profile, loadProfile, acti
   const remove = (id: number, message: string) => {
     const index = entries.findIndex((e) => e.id === id);
     if (listRef.current?.contains(document.activeElement)) focusAt.current = index;
+    removed.current.add(id);
     setEntries((prev) => prev.filter((e) => e.id !== id));
     setStatus(message);
   };
@@ -158,10 +187,10 @@ export default function AdminTimeline({ send, expire, profile, loadProfile, acti
       <section className="admin-section entries">
         <h2>entries</h2>
         {list === "loading" && <p className="admin-state muted">loading</p>}
-        {list === "failed" && (
+        {(list === "failed" || refreshError) && (
           <div className="admin-state admin-row">
             <p className="error" role="alert">
-              {listError}
+              {list === "failed" ? listError : refreshError}
             </p>
             <Button onClick={first} label="retry" />
           </div>
