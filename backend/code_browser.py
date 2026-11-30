@@ -1,4 +1,5 @@
 import functools
+import io
 import os
 import posixpath
 import re
@@ -6,7 +7,6 @@ from pathlib import Path
 
 from fastapi import APIRouter, HTTPException
 from fastapi.responses import FileResponse
-from pygments import highlight as pygments_highlight
 from pygments.formatters import HtmlFormatter
 from pygments.lexers import TextLexer, get_lexer_for_filename
 from pygments.util import ClassNotFound
@@ -134,13 +134,28 @@ def get_code_file(project: str, path: str):
         code = None
     if code is None or "\0" in code:  # NUL: git's binary check, catches ASCII-only data files
         return {"path": path, "binary": True}
+    return {"path": path, "html": "".join(f'<span class="line">{line}</span>\n' for line in highlighted_lines(file.name, code))}
+
+
+def highlighted_lines(name: str, code: str) -> list[str]:
+    """One HTML line per line of code, numbered as /code-raw and editors number them: split on \\n only (CRLF counts as one
+    line end), and a final newline adds no empty line."""
     try:
-        lexer = get_lexer_for_filename(file.name, code)
+        lexer = get_lexer_for_filename(name, code)
     except ClassNotFound:
         lexer = TextLexer()
-    # Pygments closes its spans at each line end, so every line can be wrapped for CSS line numbers.
-    lines = pygments_highlight(code, lexer, HtmlFormatter(nowrap=True)).splitlines()
-    return {"path": path, "html": "".join(f'<span class="line">{line}</span>\n' for line in lines)}
+    text = code.replace("\r\n", "\n")
+    if not text.endswith("\n"):
+        text += "\n"
+    # get_tokens would strip leading and trailing blank lines and turn a lone \r into a line break, so lex the text as is.
+    tokens = [(token, value) for _, token, value in lexer.get_tokens_unprocessed(text)]
+    if "".join(value for _, value in tokens) != text:  # a lexer that rewrites its input (RobotFramework splits on \x0c and U+2028)
+        tokens = [(token, value) for _, token, value in TextLexer().get_tokens_unprocessed(text)]
+    out = io.StringIO()
+    # Pygments closes its spans at each \n, so every line can be wrapped for CSS line numbers.
+    HtmlFormatter(nowrap=True).format(tokens, out)
+    # An HTML parser would read a lone \r as a line break; &#13; keeps it inside its line.
+    return out.getvalue().replace("\r", "&#13;").split("\n")[:-1]
 
 
 # Only images keep their own type. Anything else served with a guessed type (text/html, text/javascript, ...)

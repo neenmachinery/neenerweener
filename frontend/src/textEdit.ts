@@ -35,8 +35,16 @@ export function replaceText(el: HTMLTextAreaElement, next: string): void {
     el.style.visibility = "visible";
     el.focus({ preventScroll: true });
     el.setSelectionRange(start, end);
-    // Where the browser has no undoable insert, the text still changes (without an undo step).
-    if (!document.execCommand(insert ? "insertText" : "delete", false, insert) || el.value !== next) el.value = next;
+    // Where the browser has no undoable insert, the text still changes (without an undo step). A textarea under a
+    // display:none ancestor (another admin page, the sign-in form) takes no focus, and the insert would go into
+    // whatever has it, so write the value then.
+    if (
+      document.activeElement !== el ||
+      !document.execCommand(insert ? "insertText" : "delete", false, insert) ||
+      el.value !== next
+    ) {
+      el.value = next;
+    }
   } finally {
     el.inert = inert;
     el.readOnly = readOnly;
