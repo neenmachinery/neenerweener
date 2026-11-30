@@ -578,6 +578,55 @@ def test_code_sync(tmp_path):
     assert run_sync(tmp_path, leaky, "--name", "Bad_Name").returncode == 2
 
 
+@pytest.mark.parametrize("content", [
+    b'{"password": "hunter2hunter2hunter2"}\n',
+    b"AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY\n",
+    b"GITHUB_TOKEN=ghp_abcdefghijklmnopqrstuvwxyz0123456789\n",
+    b'apiKey = "AKIAIOSFODNN7EXAMPLE"\n',
+    b"aws = AKIAIOSFODNN7EXAMPLE\n",
+    b"slack: xoxb-1234567890-abcdefghij\n",
+    b"github_pat_11ABCDEFG0123456789abcdefgh\n",
+    b"-----BEGIN OPENSSH PRIVATE KEY-----\n",
+    "# caf\u00e9\npassword = 'hunter2hunter2hunter2'\n".encode("latin-1"),
+])
+def test_code_sync_refuses_secrets(tmp_path, content):
+    repo = make_repo(tmp_path / "leaky", {"conf.txt": b"ok\n" + content})
+    r = run_sync(tmp_path, repo)
+    assert r.returncode == 1, r.stdout + r.stderr
+    assert "conf.txt:" in r.stderr
+    secret = content.decode("latin-1").splitlines()[-1].split()[-1].strip("\"'}")
+    assert secret not in r.stdout + r.stderr  # file and line only, never the value
+    assert not (tmp_path / "code" / "leaky").exists()
+
+
+def test_code_sync_allows_secret_words_in_code(tmp_path):
+    repo = make_repo(tmp_path / "fine", {
+        "a.py": b'password = ""\ntoken: str\ndef token(self):\n    return self.get_token_from_request(x)\n'
+                b'tokenizer = "bert-base-uncased"\nif token == "abcdefghijklmnopq":\n    pass\n',
+        "bin.dat": b"\0password = 'hunter2hunter2hunter2'\n",
+    })
+    r = run_sync(tmp_path, repo)
+    assert r.returncode == 0, r.stderr
+    assert (tmp_path / "code" / "fine" / "a.py").exists()
+
+
+def test_code_sync_refuses_outside_symlink(tmp_path):
+    import os
+
+    repo = tmp_path / "links"
+    make_repo(repo, {"a.py": b"x = 1\n"})
+    os.symlink("../../etc/passwd", repo / "up")
+    import subprocess
+
+    subprocess.run(["git", "-C", repo, "add", "up"], check=True)
+    subprocess.run(["git", "-C", repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "y"], check=True)
+    r = run_sync(tmp_path, repo)
+    assert r.returncode == 1
+    assert "error: up links outside the snapshot" in r.stderr
+    assert "Traceback" not in r.stderr
+    assert [p.name for p in (tmp_path / "code").iterdir()] == []
+
+
 def test_tags(tmp_path, monkeypatch, caplog):
     (tmp_path / "list.md").write_text("---\ntitle: List\ndate: 2026-01-02\ntags: [ML, cuda, ml, 3]\n---\nbody")
     (tmp_path / "one.md").write_text("---\ntitle: One\ndate: 2026-01-01\ntags: notes\n---\nbody")

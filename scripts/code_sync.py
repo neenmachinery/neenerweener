@@ -20,9 +20,23 @@ NAME = re.compile(r"[a-z0-9-]+")
 PERSONAL = re.compile(
     r"github\.com/hwang2409|hwang2409|henryuni|henry wang|git@|[\w.+-]+@[\w-]+\.[a-z]{2,}\b", re.I
 )
-SECRET = re.compile(
-    r"\bsk-[\w-]{16,}|BEGIN [A-Z ]*PRIVATE KEY|(api_key|secret|token|password)\s*[:=]\s*[\"'][^\"']{12,}", re.I
+# Values whose shape alone gives them away.
+TOKEN = (
+    r"(?-i:BEGIN [A-Z0-9 ]*PRIVATE KEY)"
+    r"|\bsk-[\w-]{16,}"
+    r"|\bgh[pousr]_[A-Za-z0-9]{20,}|\bgithub_pat_\w{20,}"
+    r"|\b(?-i:(?:AKIA|ASIA)[0-9A-Z]{16})\b"
+    r"|\bxox[abprs]-[A-Za-z0-9-]{10,}"
 )
+# A key whose name ends in a secret word (any case, so apiKey and AWS_SECRET_ACCESS_KEY match),
+# an optional closing quote, then := or : or = (not ==).
+KEY = r"[\w.-]*?(?:api[_-]?key|secret|token|passw(?:or)?d|pwd|access[_-]?key|private[_-]?key|credentials?)[\"']?\s*(?::=|=>|[:=](?!=))\s*"
+# Quoted: 12+ characters without spaces that are not a ${...}/<...>/%...% placeholder.
+QUOTED = r"[\"'`](?![$<{%])[^\"'`\s]{12,}[\"'`]"
+# Unquoted: 16+ token characters with a letter and a digit, ending the word, so code like
+# `token = request.get_token()` or `password: str` does not match.
+BARE = r"(?=[\w/+=.-]*[A-Za-z])(?=[\w/+=.-]*\d)[\w/+=.-]{16,}(?![\w/+=.(\[-])"
+SECRET = re.compile(rf"{TOKEN}|\b{KEY}(?:{QUOTED}|{BARE})", re.I)
 
 
 def git(repo: Path, *args: str) -> bytes:
@@ -33,16 +47,17 @@ def scan(root: Path) -> list[str]:
     """Print personal-info matches as warnings; return secret matches."""
     secrets = []
     for path in sorted(p for p in root.rglob("*") if p.is_file() and not p.is_symlink()):
-        try:
-            lines = path.read_text(encoding="utf-8").splitlines()
-        except UnicodeDecodeError:
-            continue
+        data = path.read_bytes()
+        if b"\0" in data:
+            continue  # binary
+        # Non-UTF-8 text (Latin-1 and the like) is still scanned; ASCII key names survive the replacement.
+        lines = data.decode("utf-8", errors="replace").splitlines()
         for number, line in enumerate(lines, 1):
-            where = f"{path.relative_to(root)}:{number}: {line.strip()[:160]}"
+            where = f"{path.relative_to(root)}:{number}"
             if SECRET.search(line):
-                secrets.append(where)
+                secrets.append(where)  # never print the line: it holds the secret
             elif PERSONAL.search(line):
-                print(f"warning: personal info: {where}")
+                print(f"warning: personal info: {where}: {line.strip()[:160]}")
     return secrets
 
 
@@ -70,7 +85,14 @@ def main() -> int:
                 if member.isfile() and member.size > MAX_BYTES:
                     print(f"skipped: {member.name} ({member.size / MAX_BYTES:.1f} MB)")
                     continue
-                tar.extract(member, tmp, filter="data")
+                try:
+                    tar.extract(member, tmp, filter="data")
+                except (tarfile.LinkOutsideDestinationError, tarfile.AbsoluteLinkError):
+                    print(f"error: {member.name} links outside the snapshot", file=sys.stderr)
+                    return 1
+                except tarfile.FilterError as e:
+                    print(f"error: {member.name}: {e}", file=sys.stderr)
+                    return 1
         if secrets := scan(tmp):
             print("error: secret-looking lines, snapshot not written:", *secrets, sep="\n", file=sys.stderr)
             return 1
