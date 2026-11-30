@@ -116,13 +116,18 @@ main > footer,
   position: sticky;
   bottom: 0;
   order: 2;
-  display: flex;
-  flex-wrap: wrap;
-  gap: 1.5rem;
   padding-block: 1.1rem calc(1.1rem + env(safe-area-inset-bottom));
   border-top: 1px solid color-mix(in srgb, var(--fg) 8%, transparent);
   background: var(--bg);
   font-size: 0.9em;
+}
+
+/* The footer's links are in a nav landmark, which lays them out in a row. */
+main > footer > nav,
+.admin-content > footer > nav {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 1.5rem;
 }
 
 /* The admin page is the scroll column beside the rail; its footer must occupy document space, not cover rows. */
@@ -1991,7 +1996,7 @@ article :is(h2, h3, h4, h5, h6) .anchor:focus-visible {
     overflow-wrap: anywhere;
   }
 
-  main > footer {
+  main > footer > nav {
     gap: 1rem;
   }
 }

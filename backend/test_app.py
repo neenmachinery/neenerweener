@@ -114,7 +114,7 @@ def test_only_admin_page_has_no_javascript_notice(tmp_path, monkeypatch):
             visible = re.sub(r"<noscript>.*?</noscript>", "", page, flags=re.S)
             assert visible.count("<h1") == page.count("<h1") == 1
             assert '<article class="admin"><div class="admin-head"><h1>admin</h1></div>' in visible
-            assert '<footer><a href="/">neenerweener</a><a href="/timeline">timeline</a><a href="/feed.xml">rss</a></footer>' in visible
+            assert '<footer><nav aria-label="site"><a href="/">neenerweener</a><a href="/timeline">timeline</a><a href="/feed.xml">rss</a></nav></footer>' in visible
         for path in ("/", "/timeline", "/posts/hello"):
             page = client.get(path)
             assert page.status_code in (200, 503)  # 503: /timeline has no database in tests
@@ -515,6 +515,58 @@ def test_code_raw_head(code_dir):
         assert head.headers["content-security-policy"] == "sandbox"
 
 
+@pytest.mark.parametrize(
+    "name, body, expected",
+    [
+        ("evil.js", b"alert(document.domain)\n", "text/plain; charset=utf-8"),
+        ("page.html", b"<script>alert(1)</script>\n", "text/plain; charset=utf-8"),
+        ("style.css", b"body{}\n", "text/plain; charset=utf-8"),
+        ("main.py", b"x = 1\n", "text/plain; charset=utf-8"),
+        ("pic.svg", b'<svg xmlns="http://www.w3.org/2000/svg"/>', "image/svg+xml"),
+        ("pic.PNG", PNG, "image/png"),
+        ("pic.jpeg", b"\xff\xd8\xff", "image/jpeg"),
+        ("pic.gif", b"GIF89a", "image/gif"),
+        ("pic.webp", b"RIFF\x00\x00\x00\x00WEBP", "image/webp"),
+        ("pic.avif", b"\x00\x00\x00\x1cftypavif", "image/avif"),
+        ("favicon.ico", b"\x00\x00\x01\x00", "image/x-icon"),
+        ("data.bin", b"\xff\xfe\x00", "application/octet-stream"),
+        ("labels.html", b"\x00\x00<script>", "application/octet-stream"),  # NUL: binary even if it decodes
+    ],
+)
+def test_code_raw_serves_only_images_with_their_own_type(code_dir, name, body, expected):
+    (code_dir / "demo" / name).write_bytes(body)
+    c = TestClient(app.app)
+    for response in (c.get(f"/code-raw/demo/{name}"), c.head(f"/code-raw/demo/{name}")):
+        assert response.status_code == 200
+        assert response.headers["content-type"] == expected
+        assert response.headers["x-content-type-options"] == "nosniff"
+        assert response.headers["content-security-policy"] == "sandbox"
+    assert c.get(f"/code-raw/demo/{name}").content == body
+
+
+def test_code_raw_symlinked_project_is_not_served(code_dir, tmp_path):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "secret.txt").write_text("outside secret")
+    (outside / "README.md").write_text("# outside\n")
+    (code_dir / "linkproj").symlink_to(outside)
+    (code_dir / "inner").symlink_to(code_dir / "demo")  # a link to a real project is still a link
+    c = TestClient(app.app)
+    for path in [
+        "/code-raw/linkproj/secret.txt",
+        "/api/code/linkproj",
+        "/api/code/linkproj/file/secret.txt",
+        "/code/linkproj",
+        "/code/linkproj/secret.txt",
+        "/code-raw/inner/main.py",
+        "/api/code/inner",
+    ]:
+        r = c.get(path)
+        assert r.status_code == 404, path
+        assert "outside secret" not in r.text, path
+    assert code_browser.project_names() == ["demo"]
+
+
 def test_readme_markdown_headings_are_demoted_with_source_classes(code_dir):
     readme = code_dir / "demo" / "README.md"
     readme.write_text("# one\n\n## two\n\n### three\n\n#### four\n\n##### five\n\n###### six\n")
@@ -767,7 +819,7 @@ def test_server_rendered_pages(tmp_path, monkeypatch):
     assert page.count("<title>") == 1
     assert '<meta property="og:description" content="First para here." />' in page
     assert '<div id="root"><main><article><div class="has-back post-head">' in page
-    assert '<footer><a href="/">neenerweener</a><a href="/timeline">timeline</a><a href="/feed.xml">rss</a></footer>' in page
+    assert '<footer><nav aria-label="site"><a href="/">neenerweener</a><a href="/timeline">timeline</a><a href="/feed.xml">rss</a></nav></footer>' in page
     assert '<a href="/?tag=a">#a</a>' in page
     preload = page.split('<script id="preload" type="application/json">')[1].split("</script>")[0]
     assert "<" not in preload  # post text cannot close the script tag
@@ -787,7 +839,7 @@ def test_server_rendered_pages(tmp_path, monkeypatch):
     assert '>jan 1<' in timeline
     # this store has no profile, so the page shows the migration's defaults instead of failing
     assert '<div class="avatar" aria-hidden="true">N</div><div class="entry-main"><header><span class="name">neenerweener</span><span class="when">' in timeline
-    assert '<footer><a href="/">neenerweener</a><a href="/timeline" aria-current="page">timeline</a><a href="/feed.xml">rss</a></footer>' in timeline
+    assert '<footer><nav aria-label="site"><a href="/">neenerweener</a><a href="/timeline" aria-current="page">timeline</a><a href="/feed.xml">rss</a></nav></footer>' in timeline
     assert "first &amp; &lt;safe&gt;" in timeline
     assert '"/api/timeline"' in timeline
     assert "<" not in timeline.split('<script id="preload" type="application/json">')[1].split("</script>")[0]
