@@ -51,7 +51,8 @@ function clearHint() {
 function failure(status: number, detail: unknown, retryAfter?: number): string {
   if (status === 401) return "";
   if (status === 403) return "request refused, reload the page";
-  if (status === 404) return "entry not found";
+  // Generic: a caller that knows what is missing (an entry, a post) says so itself.
+  if (status === 404) return "not found";
   // The server's validation message is a short functional one; schema errors come as a list.
   if ((status === 409 || status === 413 || status === 422) && typeof detail === "string") return detail;
   if (status === 422) return "invalid text";
@@ -127,3 +128,16 @@ export const createTimeline = (body_markdown: string, attachments: Attachment[],
     { body_markdown, ...(attachments.length > 0 && { attachments }) },
     signal,
   );
+
+export type AnnotationSelector = { block_kind: string; block_index: number; exact: string; prefix?: string; suffix?: string };
+export type AnnotationAnchor = { block_text: string; start: number; end: number; block_kind: string; block_id: string };
+export type Annotation = { id: number; post_slug: string; selector: AnnotationSelector; note_text: string; status: string; reason: string | null; created_at: string | null; updated_at: string | null };
+export const listAnnotations = (slug: string | undefined, signal: AbortSignal) =>
+  request<Annotation[]>("GET", `/api/admin/annotations${slug ? `?slug=${encodeURIComponent(slug)}` : ""}`, undefined, signal);
+export const createAnnotation = (post_slug: string, anchor: AnnotationAnchor, note_text: string, signal: AbortSignal) =>
+  request<Annotation>("POST", "/api/admin/annotations", { post_slug, anchor, note_text }, signal);
+export const updateAnnotation = (id: number, note_text: string, signal: AbortSignal) =>
+  request<Annotation>("PATCH", `/api/admin/annotations/${id}`, { note_text }, signal);
+export const repairAnnotation = (id: number, post_slug: string, anchor: AnnotationAnchor, signal: AbortSignal) =>
+  request<Annotation>("PUT", `/api/admin/annotations/${id}/anchor`, { post_slug, anchor }, signal);
+export const deleteAnnotation = (id: number, signal: AbortSignal) => request<void>("DELETE", `/api/admin/annotations/${id}`, undefined, signal);
