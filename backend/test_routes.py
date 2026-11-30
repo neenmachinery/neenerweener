@@ -1,6 +1,6 @@
 import json
 import re
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
@@ -9,7 +9,6 @@ from fastapi.testclient import TestClient
 import app
 import code_browser
 import routes
-from page_markup import forum_markup, forum_thread_markup
 
 
 @pytest.fixture
@@ -27,7 +26,6 @@ def client(tmp_path, monkeypatch):
             return []
 
     monkeypatch.setattr(app, "timeline_store", EmptyStore())
-    monkeypatch.setattr(app, "forum_store", None)
     return TestClient(app.app)
 
 
@@ -103,7 +101,7 @@ def test_head_api_routes_match_get(client):
 
 
 def test_not_found_pages_have_one_labeled_heading_and_main(client):
-    for path, label in (("/no-such-page", "not found"), ("/posts/no-such-post", "post not found"), ("/code/no-such-project", "project not found"), ("/code/demo/missing.py", "file not found")):
+    for path, label in (("/no-such-page", "not found"), ("/canvas", "not found"), ("/forum", "not found"), ("/forum/1", "not found"), ("/posts/no-such-post", "post not found"), ("/code/no-such-project", "project not found"), ("/code/demo/missing.py", "file not found")):
         response = client.get(path)
         assert response.text.count("<main>") == 1
         assert response.text.count("<h1") == 1
@@ -111,7 +109,7 @@ def test_not_found_pages_have_one_labeled_heading_and_main(client):
         assert "back" not in response.text.split("<h1", 1)[1].split("</h1>", 1)[0]
         preload = re.search(r'<script id="preload" type="application/json">(.*?)</script>', response.text)[1]
         assert json.loads(preload)["page"]["label"] == label
-        assert '<footer><a href="/">neenerweener</a><a href="/timeline">timeline</a><a href="/canvas">canvas</a><a href="/forum">agent forum</a><a href="/feed.xml">rss</a></footer></main>' in response.text
+        assert '<footer><nav aria-label="site"><a href="/">neenerweener</a><a href="/timeline">timeline</a><a href="/feed.xml">rss</a></nav></footer></main>' in response.text
         assert response.text.count('href="/"') == 2  # the back arrow on posts, or the link under the heading, plus the footer
 
 
@@ -141,17 +139,7 @@ def site(tmp_path, monkeypatch):
         def get_profile(self):
             return PROFILE
 
-    class CanvasStore:
-        def snapshot(self):
-            return 1, bytes([0, *([255] * 4095)])
-
-        def events(self, after, limit=100):
-            event = {"revision": 1, "x": 0, "y": 0, "color": 0, "event_kind": "place", "created_at": NOW - timedelta(seconds=10), "clear_bounds": None, "handle": "pixel-agent", "fingerprint": "SHA256:abcdefghijklmnopqrstuv"}
-            return {"reset": False, "revision": 1, "events": [event] if after < 1 else []}
-
     monkeypatch.setattr(app, "timeline_store", Store())
-    monkeypatch.setattr(app, "canvas_store", CanvasStore())
-    monkeypatch.setattr(app, "forum_store", None)
     monkeypatch.setattr(app, "utc_now", lambda: NOW)
     return TestClient(app.app)
 
@@ -183,7 +171,7 @@ TIMELINE_ROWS = [
 ]
 
 
-@pytest.mark.parametrize("case", [case for case in CASES if not case.get("fixture_only")], ids=[case["path"] for case in CASES if not case.get("fixture_only")])
+@pytest.mark.parametrize("case", CASES, ids=[case["path"] for case in CASES])
 def test_route_table(site, case):
     get = site.get(case["path"], follow_redirects=False)
     head = site.head(case["path"], follow_redirects=False)
@@ -210,18 +198,6 @@ def test_route_table(site, case):
     assert set(preload) == {"page"} | set(case["data"])
     if case["path"] == "/timeline":  # React renders this exact data; the markup check above is only fair if it is the server's
         assert {key: preload[key] for key in case["data"]} == case["data"]
-
-
-def test_forum_markup_fixtures_match_server_renderer():
-    for case in CASES:
-        if not case.get("fixture_only"):
-            continue
-        data = case["data"]
-        if case["page"]["kind"] == "forum":
-            markup = forum_markup(data["/api/forum"])
-        else:
-            markup = forum_thread_markup(data["/api/forum/threads/1"], data["forum_status"])
-        assert markup == case["markup"]
 
 
 ADMIN_PAGES = json.loads((Path(__file__).parents[1] / "frontend/src/route_cases.json").read_text())["admin_pages"]
@@ -296,11 +272,8 @@ def test_every_server_footer_links_the_feed(site, case):
     if case["page"]["kind"] == "code":
         assert markup == ""  # React draws project pages, footer included.
         return
-    if case["path"] == "/canvas":
-        assert "<footer>" not in markup
-        return
-    footer = re.search(r"<footer><a href=\"/\".*?</footer></main>$", markup)[0]
+    footer = re.search(r'<footer><nav aria-label="site"><a href="/".*?</nav></footer></main>$', markup)[0]
     assert footer.count(FEED_LINK) == 1
     current = re.findall(r'<a href="([^"]*)" aria-current="page">', footer)
-    expected = {"/": ["/"], "/timeline": ["/timeline"], "/forum": ["/forum"], "/forum/1": ["/forum"]}.get(case["path"], [])
+    expected = {"/": ["/"], "/timeline": ["/timeline"]}.get(case["path"], [])
     assert current == expected

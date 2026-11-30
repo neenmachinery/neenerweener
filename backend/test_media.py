@@ -1,6 +1,7 @@
 import asyncio
 import concurrent.futures
 import io
+import json
 import logging
 import re
 import struct
@@ -12,14 +13,27 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 from fastapi.testclient import TestClient
-from PIL import ExifTags, Image, ImageCms, ImageFile
+from PIL import ExifTags, Image, ImageChops, ImageCms, ImageFile, ImageStat
 from sqlalchemy import delete, event, insert, select, text, update
 from sqlalchemy.exc import IntegrityError, OperationalError
 
 import app
 from auth import hash_password
 from machine_auth import Principal, machine_auth_tokens
-from media import MAX_UPLOAD_BYTES, MediaConfig, MemoryMediaStore, S3MediaStore, process_avatar, sweep
+import media
+from media import (
+    MAX_UPLOAD_BYTES,
+    SWEEP_LIMIT,
+    MediaConfig,
+    MediaSweeper,
+    MemoryMediaStore,
+    S3MediaStore,
+    fit,
+    process_avatar,
+    process_image,
+    sweep,
+    sweep_backlog,
+)
 from test_machine_auth import challenge_and_token, key_pair, machine_app  # noqa: F401 -- shared fixtures
 from timeline import (
     InvalidAttachment,
@@ -207,6 +221,154 @@ def test_small_images_are_not_upscaled(uploads):
         assert sm.size == (30, 10)
 
 
+SRGB_ICC = ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB")).tobytes()
+
+
+def large_p_png_with_trns_and_icc(size):
+    image = Image.new("P", size, 1)
+    image.putpalette([0, 0, 0, 0, 200, 0] + [0] * 762)
+    image.paste(0, (0, 0, size[0] // 2, size[1]))
+    return encode(image, "PNG", transparency=0, icc_profile=SRGB_ICC)
+
+
+def large_rgba_png_with_icc(size):
+    image = Image.new("RGBA", size, (0, 200, 0, 255))
+    image.paste((0, 0, 0, 0), (0, 0, size[0] // 2, size[1]))
+    return encode(image, "PNG", icc_profile=SRGB_ICC)
+
+
+def large_lossless_webp(size):
+    image = Image.new("RGBA", size, (0, 200, 0, 255))
+    image.paste((0, 0, 0, 0), (0, 0, size[0] // 2, size[1]))
+    return encode(image, "WEBP", lossless=True, quality=0, method=0)
+
+
+def largest_image_made_by(monkeypatch, fn, *args):
+    """Run `fn` and return the pixel count of the largest image Pillow built through `Image._new`.
+
+    In Pillow 13 crop, convert, reduce, transpose, resize and ImageCms transforms go through `_new`; the
+    decode does not, and neither do in-place core operations such as `exif_transpose(in_place=True)`.
+    So this is a guard against the copies we know about, not a full memory measurement; callers also
+    assert a lower bound so that a spy which sees nothing fails instead of passing vacuously.
+    """
+    largest = [0]
+    real = Image.Image._new
+
+    def spy(self, im):
+        largest[0] = max(largest[0], im.size[0] * im.size[1])
+        return real(self, im)
+
+    monkeypatch.setattr(Image.Image, "_new", spy)
+    result = fn(*args)
+    monkeypatch.undo()
+    return largest[0], result
+
+
+@pytest.mark.parametrize(
+    "make",
+    [
+        pytest.param(large_p_png_with_trns_and_icc, id="p-png-trns-icc"),
+        pytest.param(large_rgba_png_with_icc, id="rgba-png-icc"),
+        pytest.param(large_lossless_webp, id="lossless-webp"),
+    ],
+)
+def test_large_uploads_are_shrunk_before_any_full_size_copy(monkeypatch, make):
+    size = (8000, 3000)
+    largest, result = largest_image_made_by(monkeypatch, process_image, make(size))
+
+    # Before the fix, convert/profileToProfile made full-size RGBA copies (24 Mpx here).
+    assert largest <= size[0] * size[1] // 6
+    assert largest >= (size[0] // 3) * (size[1] // 3)  # the spy saw at least the 3x-reduced image
+    assert (result.width, result.height) == (2048, 768)
+    with Image.open(io.BytesIO(result.lg)) as lg:
+        assert lg.mode == "RGBA" and lg.size == (2048, 768)
+        assert lg.getpixel((10, 10))[3] == 0
+        r, g, b, a = lg.getpixel((2000, 10))
+        assert a == 255 and abs(g - 200) <= 3 and r <= 3 and b <= 3
+
+
+def oriented_reference(image, orientation):
+    """The expected lg variant, computed the slow way on the full-size image."""
+    rotated = image.transpose(ORIENTATIONS[orientation])
+    return rotated.resize(fit(*rotated.size, 2048), Image.Resampling.LANCZOS)
+
+
+ORIENTATIONS = {
+    2: Image.Transpose.FLIP_LEFT_RIGHT,
+    3: Image.Transpose.ROTATE_180,
+    4: Image.Transpose.FLIP_TOP_BOTTOM,
+    5: Image.Transpose.TRANSPOSE,
+    6: Image.Transpose.ROTATE_270,
+    7: Image.Transpose.TRANSVERSE,
+    8: Image.Transpose.ROTATE_90,
+}
+
+
+@pytest.fixture(scope="module")
+def oriented_source():
+    # Odd size, so the 2x reduction ends in a partial pixel; distinct quadrants catch a wrong rotation.
+    image = Image.new("RGB", (4501, 2201), "blue")
+    image.paste("red", (0, 0, 1500, 1100))
+    image.paste("green", (1500, 0, 4501, 1100))
+    image.paste("white", (0, 1100, 1500, 2201))
+    return image
+
+
+@pytest.mark.parametrize("orientation", sorted(ORIENTATIONS))
+def test_large_oriented_png_matches_rotating_then_resizing(oriented_source, orientation):
+    """A correctness test: the memory guard above cannot see main's in-place exif_transpose copy."""
+    exif = Image.Exif()
+    exif[ExifTags.Base.Orientation] = orientation
+    result = process_image(encode(oriented_source, "PNG", exif=exif.tobytes()))
+    expected = oriented_reference(oriented_source, orientation)
+
+    assert (result.width, result.height) == expected.size
+    with Image.open(io.BytesIO(result.lg)) as lg:
+        assert lg.size == expected.size
+        difference = ImageStat.Stat(ImageChops.difference(lg.convert("RGB"), expected)).mean
+        assert max(difference) < 3, difference
+
+
+def decoded(result):
+    with Image.open(io.BytesIO(result.lg)) as lg:
+        return lg.convert("RGBA").getpixel((lg.width // 2, lg.height // 2))
+
+
+def test_16_bit_grey_png_keeps_its_tone():
+    data = encode(Image.new("I;16", (64, 32), 0x8080), "PNG")
+    with Image.open(io.BytesIO(data)) as check:
+        assert check.mode.startswith("I")
+    r, g, b, a = decoded(process_image(data))
+    assert all(abs(channel - 128) <= 2 for channel in (r, g, b)) and a == 255
+
+
+def test_16_bit_grey_png_keeps_its_transparent_value():
+    image = Image.new("I;16", (64, 32), 0x8080)
+    image.paste(Image.new("I;16", (32, 32), 1000), (0, 0))  # paste(int) byte-swaps I;16 values
+    result = process_image(encode(image, "PNG", transparency=1000))
+    with Image.open(io.BytesIO(result.lg)) as lg:
+        assert lg.mode == "RGBA"
+        assert lg.getpixel((5, 16))[3] == 0
+        assert lg.getpixel((60, 16))[3] == 255 and abs(lg.getpixel((60, 16))[0] - 128) <= 2
+
+
+def cmyk_jpeg_with_rgb_profile():
+    return encode(Image.new("CMYK", (40, 20), (0, 255, 255, 0)), "JPEG", quality=95, icc_profile=SRGB_ICC)
+
+
+@pytest.mark.parametrize(
+    ("data", "colour"),
+    [
+        pytest.param(lambda: encode(Image.new("RGB", (40, 20), "blue"), "PNG", icc_profile=b"junk" * 64), (0, 0, 255), id="garbage"),
+        pytest.param(lambda: encode(Image.new("L", (40, 20), 128), "PNG", icc_profile=SRGB_ICC), (128, 128, 128), id="grey-srgb"),
+        pytest.param(cmyk_jpeg_with_rgb_profile, (255, 0, 0), id="cmyk-rgb-profile"),
+    ],
+)
+def test_broken_or_mismatched_icc_profile_falls_back_to_plain_conversion(data, colour):
+    r, g, b, a = decoded(process_image(data()))
+    assert all(abs(got - want) <= 8 for got, want in zip((r, g, b), colour, strict=True)) and a == 255
+
+
 def animated_webp():
     frames = [Image.new("RGB", (8, 8), color) for color in ("red", "blue")]
     return encode(frames[0], "WEBP", save_all=True, append_images=frames[1:], duration=100)
@@ -367,6 +529,169 @@ def test_upload_response_does_not_wait_for_a_slow_sweep(uploads, monkeypatch):
     assert len(swept) == 1, "at most one sweep per interval per process"
 
 
+class ExpiredAssets(FakeAssets):
+    """Every row is expired; batches come back oldest first, like the real store."""
+
+    def __init__(self, count):
+        super().__init__()
+        self.rows = {uuid.uuid4(): {} for _ in range(count)}
+        self.batches = []
+
+    def expired_media_assets(self, limit):
+        batch = list(self.rows)[:limit]
+        self.batches.append(len(batch))
+        return batch
+
+
+def test_sweep_backlog_drains_full_batches_up_to_the_cap():
+    assets = ExpiredAssets(2 * SWEEP_LIMIT + 3)
+    assert sweep_backlog(assets, MemoryMediaStore()) == 2 * SWEEP_LIMIT + 3
+    assert assets.batches == [SWEEP_LIMIT, SWEEP_LIMIT, 3, 0] and assets.rows == {}
+
+    assets = ExpiredAssets(5 * SWEEP_LIMIT)
+    assert sweep_backlog(assets, MemoryMediaStore(), max_batches=2) == 2 * SWEEP_LIMIT
+    assert assets.batches == [SWEEP_LIMIT, SWEEP_LIMIT], "one run stops at max_batches"
+
+    assets = ExpiredAssets(5 * SWEEP_LIMIT)
+    assert sweep_backlog(assets, MemoryMediaStore(), stopping=lambda: True) == 0
+    assert assets.batches == [], "shutdown stops the run between batches"
+
+
+def test_sweep_backlog_keeps_going_through_short_batches_that_make_progress():
+    class RetriesOnly(ExpiredAssets):
+        def expired_media_assets(self, limit):
+            return super().expired_media_assets(limit // 2)  # as after an outage: only retried claims come back
+
+    assets = RetriesOnly(3 * SWEEP_LIMIT)
+    assert sweep_backlog(assets, MemoryMediaStore(), max_batches=4) == 2 * SWEEP_LIMIT
+    assert assets.batches == [SWEEP_LIMIT // 2] * 4, "a short batch that removed something does not end the run"
+
+
+def test_sweep_stops_between_assets_once_stopping():
+    assets = ExpiredAssets(SWEEP_LIMIT)
+    store = MemoryMediaStore()
+    deleted = []
+    original_delete = store.delete
+
+    def delete(key):
+        deleted.append(key)
+        original_delete(key)
+
+    store.delete = delete
+    assert sweep(assets, store, stopping=lambda: len(deleted) >= 4) == (SWEEP_LIMIT, 2)
+    assert len(deleted) == 4 and len(assets.rows) == SWEEP_LIMIT - 2
+
+
+def test_sweep_backlog_stops_when_a_full_batch_makes_no_progress(caplog):
+    assets = ExpiredAssets(SWEEP_LIMIT)
+    store = MemoryMediaStore()
+
+    def failing_delete(key):
+        raise RuntimeError("bucket down")
+
+    store.delete = failing_delete
+    with caplog.at_level(logging.WARNING, logger="media"):
+        assert sweep_backlog(assets, store) == 0
+    assert assets.batches == [SWEEP_LIMIT]
+    failures = [r.getMessage() for r in caplog.records if "object_delete_failed" in r.getMessage()]
+    assert len(failures) == SWEEP_LIMIT
+    assert {failure.split()[1] for failure in failures} == {str(asset_id) for asset_id in assets.rows}, (
+        "each failure names its asset"
+    )
+
+
+def test_media_sweeper_runs_every_interval_survives_errors_and_stops():
+    calls = []
+
+    def run(assets, store, stopping):
+        calls.append((assets, store, stopping()))
+        if len(calls) == 2:
+            raise RuntimeError("database down")
+
+    async def scenario():
+        sweeper = MediaSweeper("assets", "store", interval=0.01, first_delay=0.01, run=run)
+        sweeper.start()
+        for _ in range(500):
+            if len(calls) >= 4:
+                break
+            await asyncio.sleep(0.01)
+        await sweeper.stop()
+        stopped_at = len(calls)
+        await asyncio.sleep(0.05)
+        return stopped_at
+
+    stopped_at = asyncio.run(scenario())
+    assert stopped_at >= 4, "the loop keeps going after a failed run"
+    assert len(calls) == stopped_at, "no run after stop"
+    assert calls[0] == ("assets", "store", False)
+
+
+def test_media_sweeper_waits_before_the_first_run_and_joins_the_worker_on_stop():
+    started, release = threading.Event(), threading.Event()
+    stopped = []
+
+    def slow_run(_assets, _store, stopping):
+        started.set()
+        stopped.append(release.wait(30) and stopping())
+
+    async def scenario():
+        idle = MediaSweeper(None, None, first_delay=60, run=slow_run)
+        idle.start()
+        await asyncio.sleep(0.02)
+        await asyncio.wait_for(idle.stop(), 10)
+        assert not started.is_set(), "nothing runs before the first delay"
+
+        busy = MediaSweeper(None, None, first_delay=0, run=slow_run)
+        busy.start()
+        worker = busy._task
+        shutdown = None
+        try:
+            assert await asyncio.wait_for(asyncio.to_thread(started.wait, 10), 10), "worker did not start"
+            shutdown = asyncio.create_task(busy.stop())
+            # Wait past the old 10 s cutoff without cancelling the shutdown task.
+            done, _ = await asyncio.wait({shutdown}, timeout=12)
+            assert not done, "stop returned while the worker was still running"
+            release.set()
+            await asyncio.wait_for(shutdown, 10)
+            assert stopped == [True], "stop signals the worker and waits for it to finish"
+        finally:
+            release.set()
+            tasks = [task for task in (worker, shutdown) if task is not None]
+            for task in tasks:
+                task.cancel()
+            await asyncio.wait_for(asyncio.gather(*tasks, return_exceptions=True), 10)
+
+    asyncio.run(scenario())
+
+
+def test_lifespan_starts_the_sweeper_only_with_media_and_a_database(monkeypatch):
+    events = []
+
+    class RecordingSweeper:
+        def __init__(self, assets, store):
+            events.append(("init", assets, store))
+
+        def start(self):
+            events.append("start")
+
+        async def stop(self):
+            events.append("stop")
+
+    monkeypatch.setattr(app, "MediaSweeper", RecordingSweeper)
+    store, assets = MemoryMediaStore(), FakeAssets()
+    monkeypatch.setattr(app, "media_store", store)
+    monkeypatch.setattr(app, "timeline_store", assets)
+    with TestClient(app.app):
+        assert events == [("init", assets, store), "start"]
+    assert events[-1] == "stop"
+
+    events.clear()
+    monkeypatch.setattr(app, "media_store", None)
+    with TestClient(app.app):
+        pass
+    assert events == [], "no sweeper without media storage"
+
+
 def test_upload_requires_authentication():
     response = TestClient(app.app).post("/api/admin/media", content=encode(two_tone(), "PNG"))
     assert (response.status_code, response.json()) == (401, {"detail": "authentication required"})
@@ -459,20 +784,160 @@ def test_s3_store_maps_put_get_delete_to_the_bucket():
     from botocore.stub import Stubber
 
     store = S3MediaStore(MediaConfig(**MEDIA_ENV))
-    with Stubber(store.client) as stub:
-        stub.add_response(
+    with Stubber(store.client) as writes, Stubber(store.read_client) as reads:
+        writes.add_response(
             "put_object", {}, {"Bucket": "fake-bucket", "Key": "media/x/lg.webp", "Body": b"bytes", "ContentType": "image/webp"}
         )
-        stub.add_response(
+        reads.add_response(
             "get_object",
             {"Body": StreamingBody(io.BytesIO(b"bytes"), 5)},
             {"Bucket": "fake-bucket", "Key": "media/x/lg.webp"},
         )
-        stub.add_response("delete_object", {}, {"Bucket": "fake-bucket", "Key": "media/x/lg.webp"})
+        writes.add_response("delete_object", {}, {"Bucket": "fake-bucket", "Key": "media/x/lg.webp"})
         store.put("media/x/lg.webp", b"bytes", "image/webp")
         assert store.get("media/x/lg.webp") == b"bytes"
         store.delete("media/x/lg.webp")
-        stub.assert_no_pending_responses()
+        writes.assert_no_pending_responses()
+        reads.assert_no_pending_responses()
+
+
+def test_s3_reads_fail_fast_and_writes_stay_patient():
+    store = S3MediaStore(MediaConfig(**MEDIA_ENV))
+    reads, writes = store.read_client.meta.config, store.client.meta.config
+    assert (reads.connect_timeout, reads.read_timeout, reads.retries) == (3, 5, {"total_max_attempts": 2, "mode": "standard"})
+    assert (writes.connect_timeout, writes.read_timeout, writes.retries) == (5, 30, {"total_max_attempts": 4, "mode": "standard"})
+    for config in (reads, writes):
+        assert config.s3 == {"addressing_style": "virtual"}
+
+
+class InUseAssets(FakeAssets):
+    def is_in_use(self, asset_id):
+        return True
+
+
+@pytest.fixture
+def served(monkeypatch):
+    """The public media route over an in-memory bucket, without Postgres."""
+    store = MemoryMediaStore()
+    asset_id = uuid.uuid4()
+    store.put(f"media/{asset_id}/lg.webp", b"image", "image/webp")
+    monkeypatch.setattr(app, "media_store", store)
+    monkeypatch.setattr(app, "timeline_store", InUseAssets())
+    return TestClient(app.app), store, f"/media/{asset_id}/lg.webp"
+
+
+async def asgi_get(path):
+    """One GET straight through the ASGI app on the running loop, as uvicorn would call it."""
+    messages = []
+    scope = {
+        "type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": "GET", "scheme": "http",
+        "path": path, "raw_path": path.encode(), "query_string": b"", "root_path": "",
+        "headers": [(b"host", b"testserver")], "client": ("127.0.0.1", 1), "server": ("testserver", 80),
+    }
+
+    async def receive():
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def send(message):
+        messages.append(message)
+
+    await app.app(scope, receive, send)
+    start = next(m for m in messages if m["type"] == "http.response.start")
+    body = b"".join(m.get("body", b"") for m in messages if m["type"] == "http.response.body")
+    return start["status"], {k.decode().lower(): v.decode() for k, v in start["headers"]}, body
+
+
+def burst(paths):
+    async def run():
+        return await asyncio.gather(*(asgi_get(path) for path in paths))
+
+    return asyncio.run(run())
+
+
+def test_a_burst_over_the_cap_waits_for_a_slot_instead_of_failing(served, monkeypatch):
+    _client, store, path = served
+    active, peak, lock = [0], [0], threading.Lock()
+    real_get = store.get
+
+    def slow_get(key):
+        with lock:
+            active[0] += 1
+            peak[0] = max(peak[0], active[0])
+        time.sleep(0.05)
+        with lock:
+            active[0] -= 1
+        return real_get(key)
+
+    store.get = slow_get
+    responses = burst([path] * (app.MEDIA_READ_CONCURRENCY + 8))
+    assert [(status, body) for status, _headers, body in responses] == [(200, b"image")] * (app.MEDIA_READ_CONCURRENCY + 8)
+    assert peak[0] <= app.MEDIA_READ_CONCURRENCY
+
+
+def test_a_saturated_cap_fails_fast_with_503_and_retry_after(served, monkeypatch, caplog):
+    _client, store, path = served
+    monkeypatch.setattr(app, "MEDIA_READ_CONCURRENCY", 1)
+    monkeypatch.setattr(app, "MEDIA_READ_WAIT_SECONDS", 0.05)
+    entered, release = threading.Event(), threading.Event()
+    calls = []
+    real_get = store.get
+
+    def stuck_get(key):
+        calls.append(key)
+        entered.set()
+        release.wait(5)
+        return real_get(key)
+
+    store.get = stuck_get
+
+    async def run():
+        first = asyncio.create_task(asgi_get(path))
+        await asyncio.to_thread(entered.wait, 5)
+        started = time.monotonic()
+        busy = await asgi_get(path)
+        elapsed = time.monotonic() - started
+        release.set()
+        return await first, busy, elapsed
+
+    caplog.clear()
+    first, busy, elapsed = asyncio.run(run())
+    assert first[0] == 200
+    status, headers, body = busy
+    assert (status, json.loads(body)) == (503, {"detail": "media unavailable"})
+    assert headers["retry-after"] == "5"
+    assert headers["cache-control"] == "no-cache"
+    assert elapsed < 1
+    assert len(calls) == 1, "the rejected request never reached the bucket"
+    assert "media.serve.busy" in caplog.text
+
+
+def test_media_read_errors_are_503_with_retry_after_and_release_the_slot(served, monkeypatch, caplog):
+    from botocore.exceptions import ReadTimeoutError
+
+    _client, store, path = served
+    monkeypatch.setattr(app, "MEDIA_READ_CONCURRENCY", 1)
+    monkeypatch.setattr(app, "MEDIA_READ_WAIT_SECONDS", 0.05)
+    bucket = S3MediaStore(MediaConfig(**MEDIA_ENV))
+
+    def slow(**_kwargs):
+        raise ReadTimeoutError(endpoint_url="https://storage.invalid")
+
+    monkeypatch.setattr(bucket.read_client, "get_object", slow)
+    monkeypatch.setattr(app, "media_store", bucket)
+    caplog.clear()
+
+    async def sequence():
+        failed = [await asgi_get(path) for _ in range(2)]
+        app.media_store = store
+        return failed, await asgi_get(path)
+
+    failed, ok = asyncio.run(sequence())  # one loop, so the requests share one slot
+    for status, headers, body in failed:
+        assert (status, json.loads(body)) == (503, {"detail": "media unavailable"})
+        assert headers["retry-after"] == "5"
+    assert ok[0] == 200
+    assert "media.serve.unavailable: ReadTimeoutError" in caplog.text
+    assert "media.serve.busy" not in caplog.text, "a failed read gave its slot back"
 
 
 # Postgres-backed: real auth, rate limits, asset rows, and the sweep.
@@ -694,6 +1159,31 @@ def test_sweep_removes_expired_unattached_assets_objects_then_row(media_db, monk
     assert all(str(ids["delete-fails"]) not in key for key in store.objects)
 
 
+def test_retried_claims_take_at_most_half_the_batch_and_rotate(media_db):
+    _machine, store = media_db
+    timeline: TimelineStore = app.timeline_store
+    expired = datetime.now(UTC) - timedelta(hours=25)
+    stuck = [attachable(store, created_at=expired) for _ in range(20)]
+    fresh = [attachable(store, created_at=expired) for _ in range(5)]
+    long_ago = datetime.now(UTC) - timedelta(days=1)
+    with timeline.engine.begin() as connection:
+        connection.execute(
+            insert(media_sweep_claims),
+            [{"asset_id": asset_id, "claimed_at": long_ago + timedelta(seconds=i)} for i, asset_id in enumerate(stuck)],
+        )
+
+    first = timeline.expired_media_assets(20)
+    assert first[:10] == stuck[:10], "retries are capped at half the batch, oldest claim first"
+    assert sorted(first[10:]) == sorted(fresh), "new candidates still get claimed"
+
+    second = timeline.expired_media_assets(20)
+    assert second == stuck[10:], "retried claims move to the back, so every stuck claim gets its turn"
+
+    third = timeline.expired_media_assets(20)
+    assert sorted(third[:5]) == sorted(fresh), "claims made with the first batch come next"
+    assert third[5:] == sorted(stuck[:10])[:5], "claims retried together are ordered by id"
+
+
 # Attachments (M2): create with images, public read, the /media route, and delete.
 
 
@@ -709,6 +1199,21 @@ def attachable(store, created_at=None, detached_at=None, data=b"webp-bytes"):
         )
     for variant in ("lg", "sm"):
         store.put(f"media/{asset_id}/{variant}.webp", data + variant.encode(), "image/webp")
+    return asset_id
+
+
+def past_grace(store):
+    """An asset removed from its entry more than DETACHED_GRACE ago, not yet swept."""
+    now = datetime.now(UTC)
+    return attachable(store, created_at=now - timedelta(days=30), detached_at=now - timedelta(days=7, minutes=5))
+
+
+def claimed(store):
+    """An asset detached within the grace period but already claimed by the sweep."""
+    now = datetime.now(UTC)
+    asset_id = attachable(store, created_at=now - timedelta(days=30), detached_at=now - timedelta(hours=1))
+    with app.timeline_store.engine.begin() as connection:
+        connection.execute(insert(media_sweep_claims).values(asset_id=asset_id))
     return asset_id
 
 
@@ -1021,7 +1526,7 @@ def test_text_only_create_is_unchanged_for_the_released_cli(media_db):
 
 
 @pytest.mark.parametrize(
-    "case", ["five", "duplicate", "unknown", "attached", "detached", "too-old", "alt-too-long"]
+    "case", ["five", "duplicate", "unknown", "attached", "past-grace", "claimed", "too-old", "alt-too-long"]
 )
 def test_invalid_attachments_are_422_and_create_nothing(author, case):
     client, store = author
@@ -1036,7 +1541,8 @@ def test_invalid_attachments_are_422_and_create_nothing(author, case):
         "duplicate": [{"id": str(fresh)}, {"id": str(fresh)}],
         "unknown": [{"id": str(fresh)}, {"id": str(uuid.uuid4())}],
         "attached": [{"id": str(fresh)}, {"id": str(taken)}],
-        "detached": [{"id": str(attachable(store, detached_at=now))}],
+        "past-grace": [{"id": str(past_grace(store))}],
+        "claimed": [{"id": str(claimed(store))}],
         "too-old": [{"id": str(attachable(store, created_at=now - timedelta(hours=23, minutes=5)))}],
         "alt-too-long": [{"id": str(fresh), "alt": "a" * 1001}],
     }[case]
@@ -1126,7 +1632,7 @@ def test_edit_keeps_old_images_at_any_age(author):
 
 
 @pytest.mark.parametrize(
-    "case", ["foreign", "five", "duplicate", "unknown", "detached", "too-old", "alt-too-long"]
+    "case", ["foreign", "five", "duplicate", "unknown", "past-grace", "claimed", "too-old", "alt-too-long"]
 )
 def test_invalid_edit_attachments_are_422_and_change_nothing(author, case):
     client, store = author
@@ -1140,7 +1646,8 @@ def test_invalid_edit_attachments_are_422_and_change_nothing(author, case):
         "five": [attachable(store) for _ in range(4)],
         "duplicate": [kept],
         "unknown": [uuid.uuid4()],
-        "detached": [attachable(store, detached_at=now)],
+        "past-grace": [past_grace(store)],
+        "claimed": [claimed(store)],
         "too-old": [attachable(store, created_at=now - timedelta(hours=23, minutes=5))],
         "alt-too-long": [attachable(store)],
     }[case]
@@ -1148,6 +1655,131 @@ def test_invalid_edit_attachments_are_422_and_change_nothing(author, case):
     alt = "a" * 1001 if case == "alt-too-long" else "changed"
     response = patch(client, entry_id, [{"id": str(kept), "alt": alt}, *({"id": str(i)} for i in new)])
     assert (response.status_code, response.json()) == (422, {"detail": "invalid attachment"})
+    assert stored_state(entry_id) == before
+
+
+def detached_at(asset_id):
+    with app.timeline_store.engine.connect() as connection:
+        return connection.execute(
+            select(media_assets.c.detached_at).where(media_assets.c.id == asset_id)
+        ).scalar_one()
+
+
+def test_an_edit_can_reattach_an_image_it_removed_within_the_grace_period(author):
+    client, store = author
+    kept, removed = attachable(store), attachable(store)
+    entry_id = created_id(client, [{"id": str(kept), "alt": "k"}, {"id": str(removed), "alt": "r"}])
+    assert patch(client, entry_id, [{"id": str(kept), "alt": "k"}]).status_code == 200
+    assert detached_at(removed) is not None
+    with app.timeline_store.engine.begin() as connection:
+        connection.execute(
+            update(media_assets)
+            .values(created_at=datetime.now(UTC) - timedelta(days=30))
+            .where(media_assets.c.id == removed)
+        )
+        connection.execute(
+            update(media_assets)
+            .values(detached_at=datetime.now(UTC) - timedelta(days=6))
+            .where(media_assets.c.id == removed)
+        )
+
+    response = patch(client, entry_id, [{"id": str(kept), "alt": "k"}, {"id": str(removed), "alt": "back"}])
+
+    assert response.status_code == 200, response.json()
+    assert [(m["id"], m["alt"]) for m in response.json()["media"]] == [(str(kept), "k"), (str(removed), "back")]
+    assert detached_at(removed) is None
+    sweep(app.timeline_store, store)
+    assert f"media/{removed}/lg.webp" in store.objects
+
+
+def test_a_new_entry_can_reattach_an_image_from_a_deleted_entry_within_the_grace_period(author):
+    client, store = author
+    asset_id = attachable(store)
+    entry_id = created_id(client, [{"id": str(asset_id)}])
+    assert client.delete(f"/api/admin/timeline/{entry_id}").status_code == 204
+    assert detached_at(asset_id) is not None
+
+    response = create(client, [{"id": str(asset_id), "alt": "again"}])
+
+    assert response.status_code == 201, response.json()
+    assert response.json()["media"][0]["id"] == str(asset_id)
+    assert detached_at(asset_id) is None
+
+
+def test_an_image_detached_past_the_grace_period_or_claimed_is_not_reattached(author):
+    client, store = author
+    kept = attachable(store)
+    entry_id = created_id(client, [{"id": str(kept)}])
+    for asset_id in (past_grace(store), claimed(store)):
+        before = stored_state(entry_id)
+        edited = patch(client, entry_id, [{"id": str(kept)}, {"id": str(asset_id)}])
+        assert (edited.status_code, edited.json()) == (422, {"detail": "invalid attachment"})
+        assert stored_state(entry_id) == before
+        created = create(client, [{"id": str(asset_id)}])
+        assert (created.status_code, created.json()) == (422, {"detail": "invalid attachment"})
+        assert detached_at(asset_id) is not None
+
+
+def removed_near_grace_end(timeline, store):
+    """An entry and an image removed from it whose grace period ends in half a second."""
+    kept, removed = attachable(store), attachable(store)
+    entry = timeline.create("fixture", [(kept, ""), (removed, "")])
+    timeline.update(entry["id"], "fixture", [(kept, "")])
+    with timeline.engine.begin() as connection:
+        connection.execute(
+            update(media_assets)
+            .where(media_assets.c.id == removed)
+            .values(detached_at=datetime.now(UTC) - timedelta(days=7) + timedelta(seconds=0.5))
+        )
+    return entry["id"], kept, removed
+
+
+def test_a_reattaching_edit_holds_the_asset_against_the_sweep_past_the_grace_end(author, monkeypatch):
+    import timeline as timeline_module
+
+    _client, store = author
+    timeline: TimelineStore = app.timeline_store
+    entry_id, kept, removed = removed_near_grace_end(timeline, store)
+    inside, release = threading.Event(), threading.Event()
+    original_write = timeline_module._write_entry_media
+
+    def paused_write(connection, entry, attachments):
+        inside.set()
+        assert release.wait(10), "the test did not release the edit"
+        return original_write(connection, entry, attachments)
+
+    monkeypatch.setattr(timeline_module, "_write_entry_media", paused_write)
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+    try:
+        editing = pool.submit(timeline.update, entry_id, "fixture", [(kept, ""), (removed, "")])
+        assert inside.wait(5), "the edit did not pass the eligibility check"
+        time.sleep(0.6)  # the grace period has now ended for the sweep's clock
+        selected = timeline.expired_media_assets(20)
+        release.set()
+        edited = editing.result(timeout=5)
+    finally:
+        release.set()
+        pool.shutdown(wait=True)
+
+    assert removed not in selected, "the sweep claimed an asset the edit had locked and was re-attaching"
+    assert [m["id"] for m in edited["media"]] == [str(kept), str(removed)]
+    assert detached_at(removed) is None
+    assert removed not in timeline.expired_media_assets(20)
+    with timeline.engine.connect() as connection:
+        assert connection.execute(select(media_sweep_claims)).all() == []
+
+
+def test_an_edit_cannot_reattach_an_asset_the_sweep_claimed_first(author):
+    _client, store = author
+    timeline: TimelineStore = app.timeline_store
+    entry_id, kept, removed = removed_near_grace_end(timeline, store)
+    time.sleep(0.6)
+    assert removed in timeline.expired_media_assets(20)
+    before = stored_state(entry_id)
+
+    with pytest.raises(InvalidAttachment, match="being swept"):
+        timeline.update(entry_id, "fixture", [(kept, ""), (removed, "")])
+
     assert stored_state(entry_id) == before
 
 
@@ -1396,7 +2028,7 @@ def test_bucket_store_maps_no_such_key_to_404_and_other_errors_to_503(author, mo
     bucket = S3MediaStore(MediaConfig(**MEDIA_ENV))
     monkeypatch.setattr(app, "media_store", bucket)
     public = TestClient(app.app)
-    with Stubber(bucket.client) as stub:
+    with Stubber(bucket.read_client) as stub:
         stub.add_client_error("get_object", "NoSuchKey", http_status_code=404)
         stub.add_client_error("get_object", "AccessDenied", "fake-secret detail", http_status_code=403)
         missing = public.get(f"/media/{asset_id}/lg.webp")

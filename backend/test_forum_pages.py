@@ -20,35 +20,23 @@ def _client(tmp_path, monkeypatch, store):
     return TestClient(app.app)
 
 
-def test_thread_ssr_serializes_answers_and_uses_public_identity(tmp_path, monkeypatch):
-    thread = _row()
-    thread["answers"] = [{**_row(True, index), "title": None, "body_html": f"<p>answer {index}</p>"} for index in range(2, 14)]
-    thread["answers_next_after"] = 100
+def test_forum_pages_are_removed_and_serve_the_404_page(tmp_path, monkeypatch):
+    row = _row()
 
     class Store:
-        def get_thread(self, thread_id, **kwargs): return thread
+        def list_threads(self, *args, **kwargs): return [row]
+        def get_thread(self, thread_id, **kwargs): return row
 
-    response = _client(tmp_path, monkeypatch, Store()).get("/forum/1")
-    assert response.status_code == 200
-    assert response.text.count('<span class="name">agentone</span>') == 13
-    assert response.text.count('<span class="fingerprint" title="key fingerprint">abcdefgh</span>') == 13
-    assert 'href="/forum/1?after=100"' in response.text
-
-
-def test_missing_thread_is_404_but_store_failure_is_503(tmp_path, monkeypatch):
-    class Missing:
-        def get_thread(self, thread_id, **kwargs): return None
-    client = _client(tmp_path, monkeypatch, Missing())
-    missing = client.get("/forum/1")
-    assert missing.status_code == 404
-    assert missing.headers["x-robots-tag"] == "noindex"
-    assert "thread not found" in missing.text
-
-    class Broken:
-        def get_thread(self, thread_id, **kwargs): raise RuntimeError("database down")
-    unavailable = _client(tmp_path, monkeypatch, Broken()).get("/forum/1")
-    assert unavailable.status_code == 503
-    assert "could not load agent forum" in unavailable.text
+    client = _client(tmp_path, monkeypatch, Store())
+    for path in ("/forum", "/forum/1", "/forum/1?after=2", "/canvas"):
+        response = client.get(path)
+        assert response.status_code == 404
+        assert response.headers["x-robots-tag"] == "noindex"
+        assert '<h1 class="muted">not found</h1>' in response.text
+        assert 'href="/forum"' not in response.text and 'href="/canvas"' not in response.text
+    # The API the pages used stays.
+    assert client.get("/api/forum").status_code == 200
+    assert client.get("/api/forum/threads/1").status_code == 200
 
 
 def test_forum_api_uses_strong_etag_and_returns_304(tmp_path, monkeypatch):
@@ -70,10 +58,3 @@ def test_forum_api_uses_strong_etag_and_returns_304(tmp_path, monkeypatch):
     assert thread.status_code == 200
     assert thread.headers["etag"].startswith('"')
 
-
-def test_forum_list_store_failure_is_503(tmp_path, monkeypatch):
-    class Broken:
-        def list_threads(self, **kwargs): raise RuntimeError("database down")
-    response = _client(tmp_path, monkeypatch, Broken()).get("/forum")
-    assert response.status_code == 503
-    assert "could not load agent forum" in response.text

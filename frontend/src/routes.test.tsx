@@ -18,6 +18,7 @@ afterEach(() => {
   document.body.innerHTML = "";
   vi.unstubAllGlobals();
   vi.resetModules();
+  vi.useRealTimers();
 });
 
 async function render(path: string, preload: object, fetched: Record<string, unknown> = {}, title = "server title") {
@@ -52,15 +53,15 @@ test.each(pages.map((row) => [row.path, row] as const))("%s renders the server's
 
 test.each(pages.map((row) => [row.path, row] as const))("%s has one footer rss link", async (_, row) => {
   await render(row.path, { page: row.page, ...row.data }, row.fetched);
-  if (row.path === "/canvas") { expect(document.querySelectorAll("footer")).toHaveLength(0); return; }
   expect(document.querySelectorAll("footer")).toHaveLength(1);
-  const footer = document.querySelector("main > footer")!;
+  // The site links are a navigation landmark, so screen readers can list and jump to them.
+  const footer = document.querySelector('main > footer > nav[aria-label="site"]')!;
+  expect(footer.parentElement!.children).toHaveLength(1);
   expect(footer.querySelectorAll('a[href="/feed.xml"]')).toHaveLength(1);
-  expect(footer.querySelector('a[href="/canvas"]')?.textContent).toBe("canvas");
-  expect(footer.querySelector('a[href="/forum"]')?.textContent).toBe("agent forum");
+  expect(footer.querySelector('a[href="/canvas"], a[href="/forum"]')).toBeNull();
   expect(footer.querySelector('a[href="/feed.xml"]')!.outerHTML).toBe('<a href="/feed.xml">rss</a>');
   const current = [...footer.querySelectorAll('a[aria-current="page"]')].map((a) => a.getAttribute("href"));
-  expect(current).toEqual(({ "/": ["/"], "/timeline": ["/timeline"], "/forum": ["/forum"], "/forum/1": ["/forum"] } as Record<string, string[]>)[row.path] ?? []);
+  expect(current).toEqual(({ "/": ["/"], "/timeline": ["/timeline"] } as Record<string, string[]>)[row.path] ?? []);
 });
 
 test("rendering a code page keeps the server document title", async () => {
@@ -109,4 +110,69 @@ test.each([
     set.mockRestore();
     clear.mockRestore();
   }
+});
+
+// The two copy buttons: the page, its preload and fetches, the button, and its screen reader status.
+const copyPages = [
+  ["post", "/posts/hello", { page: { kind: "post", slug: "hello" }, "/api/posts/hello": { slug: "hello", title: "hello", excerpt: null, tags: [], draft: false, html: "<pre>x</pre>" } }, {}, "button.copy", ".pre-wrap [role=status]"],
+  ["code file", "/code/demo/hello.py", { page: { kind: "code", project: "demo", path: "hello.py" } }, { "/api/code/demo": { name: "demo", files: ["hello.py"], readme_html: null }, "/api/code/demo/file/hello.py": { path: "hello.py", html: '<span class="line">x</span>\n' } }, ".box-head button", ".box-head [role=status]"],
+] as const;
+
+const setClipboard = (clipboard: unknown) => Object.defineProperty(navigator, "clipboard", { value: clipboard, configurable: true });
+
+// Clicks the button and lets the clipboard promise settle; returns the button's label and the announced status.
+async function clickCopy(button: string, status: string) {
+  await act(async () => (document.querySelector(button) as HTMLButtonElement).click());
+  return [document.querySelector(button)!.textContent, document.querySelector(status)?.textContent];
+}
+
+test.each(copyPages)("a %s copy button without a clipboard (http origin) neither throws nor claims a copy", async (_, path, preload, fetched, button, status) => {
+  setClipboard(undefined);
+  await render(path, preload, fetched);
+  const errors: unknown[] = [];
+  const onError = (e: ErrorEvent) => errors.push(e.error);
+  addEventListener("error", onError);
+  try {
+    // Before the fix the click threw a TypeError reading writeText of undefined.
+    expect(await clickCopy(button, status)).toEqual(["copy", ""]);
+    expect(errors).toEqual([]);
+  } finally {
+    removeEventListener("error", onError);
+  }
+});
+
+test.each(copyPages)("a %s copy button the browser refuses does not claim a copy", async (_, path, preload, fetched, button, status) => {
+  const writeText = vi.fn((_text: string) => Promise.resolve());
+  setClipboard({ writeText });
+  await render(path, preload, fetched);
+  expect(await clickCopy(button, status)).toEqual(["copied", "copied"]);
+  // A refused copy while "copied" still shows puts "copy" back; before the fix the old "copied" stayed, and the
+  // rejection went unhandled.
+  writeText.mockImplementation(() => Promise.reject(new DOMException("denied", "NotAllowedError")));
+  expect(await clickCopy(button, status)).toEqual(["copy", ""]);
+  expect(writeText).toHaveBeenCalledTimes(2);
+});
+
+test.each(copyPages)("a %s copy button shows and announces copied once the clipboard takes the text", async (_, path, preload, fetched, button, status) => {
+  const writeText = vi.fn((_text: string) => Promise.resolve());
+  setClipboard({ writeText });
+  await render(path, preload, fetched);
+  // The status region is there, empty, before the click, so screen readers read the change.
+  expect(document.querySelector(status)?.textContent).toBe("");
+  expect(await clickCopy(button, status)).toEqual(["copied", "copied"]);
+  expect(writeText).toHaveBeenCalledWith(path === "/posts/hello" ? "x" : "x\n");
+});
+
+test.each(copyPages)("a second %s copy click keeps copied for the full time after it", async (_, path, preload, fetched, button, status) => {
+  setClipboard({ writeText: () => Promise.resolve() });
+  await render(path, preload, fetched);
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  await clickCopy(button, status);
+  act(() => vi.advanceTimersByTime(1000));
+  expect(await clickCopy(button, status)).toEqual(["copied", "copied"]);
+  // Before the fix the post button's first timer still fired 1.5 s after the first click.
+  act(() => vi.advanceTimersByTime(1000));
+  expect([document.querySelector(button)!.textContent, document.querySelector(status)?.textContent]).toEqual(["copied", "copied"]);
+  act(() => vi.advanceTimersByTime(500));
+  expect([document.querySelector(button)!.textContent, document.querySelector(status)?.textContent]).toEqual(["copy", ""]);
 });
