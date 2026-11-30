@@ -2,7 +2,7 @@ import type { Plugin, Rolldown } from "vite";
 
 // Admin-only modules: every src/Admin*.tsx plus the editor code only admin pages use. They are lazy chunks for
 // signed-in admins and must never load with the public site.
-const ADMIN = /\/src\/(Admin\w*|adminApi|adminPages|EntryEditor|TimelineComposer|attachments|postPreview|previewFrame|postPaste|textEdit)\.tsx?$/;
+const ADMIN = /\/src\/(Admin\w*|PostAnnotationAdmin|adminApi|adminPages|EntryEditor|TimelineComposer|attachments|postPreview|previewFrame|postPaste|textEdit)\.tsx?$/;
 
 const short = (id: string) => id.replace(/^.*\/src\//, "src/");
 
@@ -46,7 +46,9 @@ export function chunkGuard(): Plugin {
     generateBundle(_, bundle) {
       const list = [...this.getModuleIds()].find((id) => id.endsWith("/src/adminPages.tsx"));
       const pages = list ? (this.getModuleInfo(list)?.dynamicallyImportedIds ?? []) : [];
-      const problems = pages.length ? adminLeaks(bundle, pages, (id) => this.getModuleInfo(id)?.importers ?? []) : ["no admin pages found in src/adminPages.tsx"];
+      if (!list || !pages.length) this.error("chunk-guard: no admin pages found in src/adminPages.tsx");
+      const postEditor = list.replace(/adminPages\.tsx$/, "PostAnnotationAdmin.tsx");
+      const problems = adminLeaks(bundle, [...pages, postEditor], (id) => this.getModuleInfo(id)?.importers ?? []);
       if (problems.length) this.error(`chunk-guard:\n${problems.join("\n")}`);
     },
   };
