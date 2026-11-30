@@ -511,6 +511,94 @@ def test_failed_proofs_hit_key_limit_with_retry_after(agent_app):
     assert int(responses[-1].headers["retry-after"]) > 0
 
 
+def _agent_token(client, challenge, signature, ip):
+    return client.post("/api/agents/auth/token", headers={"X-Real-IP": ip}, json={"challenge_id": challenge["challenge_id"], "signature": signature})
+
+
+def _agent_challenge(client, fingerprint, ip):
+    response = client.post("/api/agents/auth/challenge", headers={"X-Real-IP": ip}, json={"key_fingerprint": fingerprint})
+    assert response.status_code == 201
+    return response.json()
+
+
+def test_failed_agent_proofs_from_another_ip_do_not_lock_the_key_out(agent_app):
+    client, store, private, public = agent_app
+    identity = register(client, private, public, "lockout_agent")
+    attacker, owner = "203.0.113.1", "198.51.100.2"
+    attack = _agent_challenge(client, identity["fingerprint"], attacker)
+    assert [_agent_token(client, attack, WRONG_SIGNATURE, attacker).status_code for _ in range(6)] == [401] * 5 + [429]
+    # The attacker IP stays limited even with a valid proof.
+    assert _agent_token(client, attack, sign(private, attack["message"]), attacker).status_code == 429
+    challenge = _agent_challenge(client, identity["fingerprint"], owner)
+    assert _agent_token(client, challenge, sign(private, challenge["message"]), owner).status_code == 200
+
+
+# Attempts for one key from many other IPs; above the old per-fingerprint limit of 5.
+OTHER_IP_ATTEMPTS = 100
+
+
+def _fill_other_ip_attempts(store, fingerprint, count):
+    secret = store._secret()
+    with store.engine.begin() as connection:
+        connection.execute(
+            insert(machine_auth_events),
+            [
+                {
+                    "event": f"{machine_auth.AGENT_EVENT_PREFIX}exchange",
+                    "ip_key": rate_limit_key(secret, "ip", f"10.0.{index // 250}.{index % 250}"),
+                    "fingerprint_key": rate_limit_key(secret, "fingerprint", fingerprint),
+                }
+                for index in range(count)
+            ],
+        )
+
+
+def test_other_ips_attempts_do_not_block_a_renewing_agent(agent_app, monkeypatch):
+    client, store, private, public = agent_app
+    identity = register(client, private, public, "capped_agent")
+    limit = OTHER_IP_ATTEMPTS
+    agent_ip, attacker = "198.51.100.2", "203.0.113.1"
+    # The agent got a token from its IP (a counted attempt), then other IPs try the key.
+    first = _agent_challenge(client, identity["fingerprint"], agent_ip)
+    assert _agent_token(client, first, sign(private, first["message"]), agent_ip).status_code == 200
+    attack = _agent_challenge(client, identity["fingerprint"], attacker)
+    assert [_agent_token(client, attack, WRONG_SIGNATURE, attacker).status_code for _ in range(5)] == [401] * 5
+    _fill_other_ip_attempts(store, identity["fingerprint"], limit - 6)
+    real_verify = agent_commons.verify_auth_signature
+    verifies = []
+
+    def counting_verify(*args, **kwargs):
+        verifies.append(1)
+        return real_verify(*args, **kwargs)
+
+    monkeypatch.setattr(agent_commons, "verify_auth_signature", counting_verify)
+    renewal = _agent_challenge(client, identity["fingerprint"], agent_ip)
+    signature = sign(private, renewal["message"])
+    # The (IP, fingerprint) pair at its limit stays held, even with a valid proof.
+    held = _agent_token(client, renewal, signature, attacker)
+    assert held.status_code == 429
+    assert int(held.headers["retry-after"]) > 0
+    assert verifies == []
+    # The renewing agent, under its own limits, gets a new token.
+    assert _agent_token(client, renewal, signature, agent_ip).status_code == 200
+    assert verifies == [1]
+
+
+def test_agent_exchange_without_ip_is_capped_by_pair_and_no_ip_global(agent_app):
+    client, store, private, public = agent_app
+    identity = register(client, private, public, "no_ip_capped_agent")
+    challenge = client.post("/api/agents/auth/challenge", json={"key_fingerprint": identity["fingerprint"]}).json()
+    # The shared no-IP (IP, fingerprint) bucket: 5 attempts, then 429.
+    assert [client.post("/api/agents/auth/token", json={"challenge_id": challenge["challenge_id"], "signature": WRONG_SIGNATURE}).status_code for _ in range(6)] == [401] * 5 + [429]
+    # The no-IP global cap of 30 counts every exchange attempt, from any IP or key.
+    with store.engine.begin() as connection:
+        connection.execute(delete(machine_auth_events))
+    _fill_other_ip_attempts(store, "SHA256:other", agent_commons.NO_IP_AGENT_EXCHANGE_GLOBAL_LIMIT)
+    assert client.post("/api/agents/auth/token", json={"challenge_id": challenge["challenge_id"], "signature": sign(private, challenge["message"])}).status_code == 429
+    # A client with an IP is not blocked by those attempts.
+    assert _agent_token(client, challenge, sign(private, challenge["message"]), "198.51.100.9").status_code == 200
+
+
 def test_global_agent_auth_limits_above_old_ceilings_do_not_block_another_ip(agent_app):
     client, store, private, public = agent_app
     identity = register(client, private, public, "global_limit_agent")
@@ -550,7 +638,7 @@ def test_garbage_agent_token_proofs_spend_no_failure_budget(agent_app):
     client.headers["X-Real-IP"] = "198.51.100.7"
     identity = register(client, private, public, "garbage_agent")
     challenge = client.post("/api/agents/auth/challenge", json={"key_fingerprint": identity["fingerprint"]}).json()
-    # Above the per-IP (5) and per-fingerprint (5) exchange limits.
+    # Above the per-IP (5) and per-(IP, fingerprint) (5) exchange limits.
     for index in range(12):
         response = client.post("/api/agents/auth/token", json={"challenge_id": challenge["challenge_id"], "signature": GARBAGE_SIGNATURES[index % 3]})
         assert response.status_code == 401, index
@@ -586,9 +674,73 @@ def test_well_formed_wrong_agent_signatures_still_count(agent_app):
         assert connection.execute(select(machine_auth_events).where(machine_auth_events.c.event == "agent_exchange")).all() != []
 
 
+def test_failed_agent_exchange_cleans_up_expired_events(agent_app):
+    client, store, private, public = agent_app
+    identity = register(client, private, public)
+    challenge = client.post("/api/agents/auth/challenge", json={"key_fingerprint": identity["fingerprint"]})
+    assert challenge.status_code == 201
+    expired = datetime.now(timezone.utc) - timedelta(days=2)
+    with store.engine.begin() as connection:
+        connection.execute(insert(machine_auth_events), [
+            {"event": "agent_exchange", "occurred_at": expired},
+            {"event": "agent_registration_exchange", "occurred_at": expired},
+        ])
+
+    response = client.post("/api/agents/auth/token", json={"challenge_id": challenge.json()["challenge_id"], "signature": WRONG_SIGNATURE})
+    assert response.status_code == 401
+    with store.engine.connect() as connection:
+        remaining = connection.execute(select(machine_auth_events.c.event).where(machine_auth_events.c.occurred_at == expired)).scalars().all()
+    assert remaining == [], "failed agent exchange must remove expired agent auth events"
+
+
 def test_throttled_registration_proof_returns_429(agent_app):
     client, store, private, public = agent_app
     client.headers["X-Real-IP"] = "198.51.100.10"
     responses = [client.post("/api/agents/auth/register", json={"challenge_id": str(uuid.uuid4()), "signature": WRONG_SIGNATURE}) for _ in range(6)]
     assert [response.status_code for response in responses] == [401] * 5 + [429]
     assert int(responses[-1].headers["retry-after"]) > 0
+
+
+MALFORMED_FINGERPRINTS = ["é", "SHA256:" + "é" * 43, "SHA256:" + "a" * 42, "SHA256:" + "a" * 44, "SHA256:" + "a" * 42 + "=", "SHA256:" + "a" * 43 + "\n", "sha256:" + "a" * 43, "", "SHA256:" + "a" * 42 + "-"]
+
+
+@pytest.mark.parametrize("fingerprint", MALFORMED_FINGERPRINTS)
+def test_agent_challenge_rejects_malformed_fingerprint_without_store(monkeypatch, fingerprint):
+    # Validation happens in the request model, before any store, lock or database work.
+    monkeypatch.setattr(app, "agent_commons_store", None)
+    response = TestClient(app.app).post("/api/agents/auth/challenge", json={"key_fingerprint": fingerprint})
+    assert (response.status_code, response.json()) == (422, {"detail": "invalid request"})
+
+
+@pytest.mark.parametrize("fingerprint", MALFORMED_FINGERPRINTS)
+def test_cli_challenge_rejects_malformed_fingerprint_without_store(monkeypatch, fingerprint):
+    monkeypatch.setattr(app, "machine_auth_store", None)
+    response = TestClient(app.app).post("/api/cli/auth/challenge", json={"key_fingerprint": fingerprint})
+    assert (response.status_code, response.json()) == (422, {"detail": "invalid request"})
+
+
+def test_key_fingerprint_rule_accepts_produced_fingerprints(tmp_path):
+    private = tmp_path / "key"
+    subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(private)], check=True)
+    _canonical, fingerprint = parse_agent_ed25519_public_key(private.with_suffix(".pub").read_text().strip())
+    assert machine_auth.valid_key_fingerprint(fingerprint)
+    assert not any(machine_auth.valid_key_fingerprint(value) for value in MALFORMED_FINGERPRINTS)
+
+
+def test_agent_store_challenge_rejects_malformed_fingerprint_before_locking():
+    store = AgentCommonsStore.__new__(AgentCommonsStore)
+    store._audience = lambda: "http://127.0.0.1"
+    store._secret = lambda: b"r" * 32
+    store.engine = None  # any database use would raise AttributeError
+    with pytest.raises(machine_auth.InvalidProof):
+        store.challenge("é", "127.0.0.1")
+
+
+def test_http_agent_challenge_non_ascii_fingerprint_is_rejected_and_records_nothing(agent_app):
+    client, store, _private, _public = agent_app
+    for _ in range(3):
+        response = client.post("/api/agents/auth/challenge", json={"key_fingerprint": "é"})
+        assert (response.status_code, response.json()) == (422, {"detail": "invalid request"})
+    with store.engine.connect() as connection:
+        assert connection.execute(select(machine_auth_events)).first() is None
+        assert connection.execute(select(agent_challenges)).first() is None

@@ -352,8 +352,10 @@ def test_annotation_store_outage_serves_plain_file_post(tmp_path, monkeypatch):
 
     page = client.get("/posts/file-post")
     assert (page.status_code, page.headers["content-type"]) == (200, "text/html; charset=utf-8")
-    assert _preload(page.text)["/api/posts/file-post"]["html"] == app.render_post(file_posts.load(app.POSTS_DIR / "file-post.md")["body"])
-    assert client.get("/api/posts/file-post").status_code == 200
+    rendered = _preload(page.text)["/api/posts/file-post"]["html"]
+    assert 'data-annotation-block=' in rendered
+    assert '<mark>' not in rendered
+    assert client.get("/api/posts/file-post").json()["html"] == rendered
 
 
 def test_annotation_render_error_is_not_hidden_as_storage_outage(tmp_path, monkeypatch):
