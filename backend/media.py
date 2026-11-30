@@ -162,16 +162,13 @@ def process_image(data: bytes) -> ProcessedImage:
             source.load()
             orientation = TRANSPOSE.get(source.getexif().get(ExifTags.Base.Orientation, 1))
             icc = source.info.get("icc_profile")
-            # Shrink before any full-size work: the transpose, mode and colour conversions run on the small image.
+            # Shrink before any full-size work: the mode and colour conversions run on the small image.
             small, box = _shrink(source, LG_EDGE)
             width, height = source.size  # after draft(), the decoded size
-        if orientation is not None:
-            small = small.transpose(orientation)
-            if orientation in SWAPS_AXES:
-                width, height = height, width
-                box = (0, 0, box[3], box[2])
         image = _srgb(small, icc)
         lg = image.resize(fit(width, height, LG_EDGE), Image.Resampling.LANCZOS, box=box)
+        if orientation is not None:  # rotate the final size, so the box above stays anchored at the source origin
+            lg = lg.transpose(orientation)
         sm = lg.resize(fit(*lg.size, SM_EDGE), Image.Resampling.LANCZOS)
         lg_bytes, sm_bytes = _webp(lg, LG_QUALITY), _webp(sm, SM_QUALITY)
     except UnsupportedImage:
@@ -190,7 +187,6 @@ TRANSPOSE = {
     7: Image.Transpose.TRANSVERSE,
     8: Image.Transpose.ROTATE_90,
 }
-SWAPS_AXES = {Image.Transpose.TRANSPOSE, Image.Transpose.ROTATE_270, Image.Transpose.TRANSVERSE, Image.Transpose.ROTATE_90}
 STRIP_PIXELS = 1 << 20  # about 4 MB per strip in RGBA
 
 
@@ -198,7 +194,9 @@ def _shrink(image: Image.Image, edge: int) -> tuple[Image.Image, tuple[float, fl
     """Box-reduce by the largest integer factor that keeps the long side at least `edge`, one strip at a time.
 
     Returns the reduced image (mode L, LA, RGB, RGBA or CMYK) and the box in it that covers exactly the source,
-    for the final resize. No full-size copy of the decoded image is made.
+    for the final resize. Besides the decoded image itself, nothing larger than a strip or the reduced image
+    is allocated; the reduced image's long side is under 2 x `edge`, or the decoded size when that is already
+    smaller.
     """
     width, height = image.size
     factor = max(1, max(width, height) // edge)

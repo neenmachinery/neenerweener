@@ -12,7 +12,7 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 from fastapi.testclient import TestClient
-from PIL import ExifTags, Image, ImageCms, ImageFile
+from PIL import ExifTags, Image, ImageChops, ImageCms, ImageFile, ImageStat
 from sqlalchemy import delete, event, insert, select, text, update
 from sqlalchemy.exc import IntegrityError, OperationalError
 
@@ -24,6 +24,7 @@ from media import (
     MediaConfig,
     MemoryMediaStore,
     S3MediaStore,
+    fit,
     process_avatar,
     process_image,
     sweep,
@@ -238,10 +239,12 @@ def large_lossless_webp(size):
 
 
 def largest_image_made_by(monkeypatch, fn, *args):
-    """Run `fn` and return the pixel count of the largest image Pillow derived on the way.
+    """Run `fn` and return the pixel count of the largest image Pillow built through `Image._new`.
 
-    The decoded upload itself is loaded without `Image._new`; every crop, convert, reduce, transpose,
-    resize and colour transform goes through it, so this sees each copy deterministically.
+    In Pillow 13 crop, convert, reduce, transpose, resize and ImageCms transforms go through `_new`; the
+    decode does not, and neither do in-place core operations such as `exif_transpose(in_place=True)`.
+    So this is a guard against the copies we know about, not a full memory measurement; callers also
+    assert a lower bound so that a spy which sees nothing fails instead of passing vacuously.
     """
     largest = [0]
     real = Image.Image._new
@@ -270,6 +273,7 @@ def test_large_uploads_are_shrunk_before_any_full_size_copy(monkeypatch, make):
 
     # Before the fix, convert/profileToProfile made full-size RGBA copies (24 Mpx here).
     assert largest <= size[0] * size[1] // 6
+    assert largest >= (size[0] // 3) * (size[1] // 3)  # the spy saw at least the 3x-reduced image
     assert (result.width, result.height) == (2048, 768)
     with Image.open(io.BytesIO(result.lg)) as lg:
         assert lg.mode == "RGBA" and lg.size == (2048, 768)
@@ -278,19 +282,46 @@ def test_large_uploads_are_shrunk_before_any_full_size_copy(monkeypatch, make):
         assert a == 255 and abs(g - 200) <= 3 and r <= 3 and b <= 3
 
 
-def test_large_oriented_png_is_rotated_after_shrinking(monkeypatch):
-    image = Image.new("RGB", (6000, 3000), "blue")
-    image.paste("red", (0, 0, 2000, 3000))
-    exif = Image.Exif()
-    exif[ExifTags.Base.Orientation] = 6
-    largest, result = largest_image_made_by(monkeypatch, process_image, encode(image, "PNG", exif=exif.tobytes()))
+def oriented_reference(image, orientation):
+    """The expected lg variant, computed the slow way on the full-size image."""
+    rotated = image.transpose(ORIENTATIONS[orientation])
+    return rotated.resize(fit(*rotated.size, 2048), Image.Resampling.LANCZOS)
 
-    assert largest <= 6000 * 3000 // 4
-    assert (result.width, result.height) == (1024, 2048)
+
+ORIENTATIONS = {
+    2: Image.Transpose.FLIP_LEFT_RIGHT,
+    3: Image.Transpose.ROTATE_180,
+    4: Image.Transpose.FLIP_TOP_BOTTOM,
+    5: Image.Transpose.TRANSPOSE,
+    6: Image.Transpose.ROTATE_270,
+    7: Image.Transpose.TRANSVERSE,
+    8: Image.Transpose.ROTATE_90,
+}
+
+
+@pytest.fixture(scope="module")
+def oriented_source():
+    # Odd size, so the 2x reduction ends in a partial pixel; distinct quadrants catch a wrong rotation.
+    image = Image.new("RGB", (4501, 2201), "blue")
+    image.paste("red", (0, 0, 1500, 1100))
+    image.paste("green", (1500, 0, 4501, 1100))
+    image.paste("white", (0, 1100, 1500, 2201))
+    return image
+
+
+@pytest.mark.parametrize("orientation", sorted(ORIENTATIONS))
+def test_large_oriented_png_matches_rotating_then_resizing(oriented_source, orientation):
+    """A correctness test: the memory guard above cannot see main's in-place exif_transpose copy."""
+    exif = Image.Exif()
+    exif[ExifTags.Base.Orientation] = orientation
+    result = process_image(encode(oriented_source, "PNG", exif=exif.tobytes()))
+    expected = oriented_reference(oriented_source, orientation)
+
+    assert (result.width, result.height) == expected.size
     with Image.open(io.BytesIO(result.lg)) as lg:
-        assert lg.size == (1024, 2048)
-        assert lg.getpixel((512, 100))[0] > 200  # rotated 90 degrees clockwise: the red third is on top
-        assert lg.getpixel((512, 2000))[2] > 200
+        assert lg.size == expected.size
+        difference = ImageStat.Stat(ImageChops.difference(lg.convert("RGB"), expected)).mean
+        assert max(difference) < 3, difference
 
 
 def decoded(result):
