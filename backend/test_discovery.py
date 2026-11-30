@@ -211,6 +211,36 @@ def test_feed_makes_raw_html_root_relative_urls_absolute(tmp_path, monkeypatch):
     )
 
 
+def test_feed_raw_html_rewrites_only_real_url_attributes(tmp_path, monkeypatch):
+    posts = tmp_path / "posts"
+    posts.mkdir()
+    data = "data:image/jpeg;base64,/9j/4AAQ"
+    raw = (
+        '<p><img alt="use src=/a.png here" src="/images/a.png"> '
+        "<a title=' href=\"/x\"' data-src=/y href=/z>t</a> "
+        f'<img srcset="{data} 1x, /images/b.png 2x"> <input disabled value="/v"></p>\n'
+        '<!-- <a href="/hidden"> -->\n'
+        '<script src="/s.js">var a = \'<a href="/js">\';</script>\n'
+        '<style>a[href="/css"] {}</style>\n'
+    )
+    (posts / "raw.md").write_text("---\ntitle: raw\ndate: 2026-03-28\n---\n" + raw)
+    monkeypatch.setattr(app, "POSTS_DIR", posts)
+    monkeypatch.setattr(app, "DRAFTS_DIR", tmp_path / "drafts")
+    monkeypatch.setenv("CANONICAL_ORIGIN", "https://www.neenerweener.ca")
+
+    response = TestClient(app.app).get("/feed.xml")
+    content = ET.fromstring(response.content).find(f"{{{ATOM}}}entry/{{{ATOM}}}content")
+    o = "https://www.neenerweener.ca"
+    assert content.text == (
+        f'<p><img alt="use src=/a.png here" src="{o}/images/a.png"> '
+        f"<a title=' href=\"/x\"' data-src=/y href={o}/z>t</a> "
+        f'<img srcset="{data} 1x, /images/b.png 2x"> <input disabled value="/v"></p>\n'
+        '<!-- <a href="/hidden"> -->\n'
+        f'<script src="{o}/s.js">var a = \'<a href="/js">\';</script>\n'
+        '<style>a[href="/css"] {}</style>\n'
+    )
+
+
 def test_feed_strips_xml_illegal_characters(tmp_path, monkeypatch):
     posts = tmp_path / "posts"
     posts.mkdir()

@@ -17,13 +17,15 @@ SITEMAP = "http://www.sitemaps.org/schemas/sitemap/0.9"
 CACHE_CONTROL = "public, max-age=300"
 # Characters XML 1.0 does not allow; one in any post would make the whole feed unparseable.
 XML_ILLEGAL = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff\ufffe\uffff]")
-# A start tag in raw HTML, allowing quoted attribute values that contain ">".
-RAW_TAG = re.compile(r"""<[A-Za-z][^\s/>]*(?:[^>"']|"[^"]*"|'[^']*')*>""")
-# A URL attribute inside a start tag, with a double-quoted, single-quoted or unquoted value.
-RAW_URL_ATTR = re.compile(
-    r"""(\s(?:src|href|poster|srcset)\s*=\s*)(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))""",
-    re.IGNORECASE,
+# In raw HTML: a comment (left as is) or the name of a start tag.
+RAW_COMMENT_OR_TAG = re.compile(r"<!--.*?-->|<(?P<tag>[A-Za-z][^\s/>]*)", re.DOTALL)
+# Script and style bodies are not HTML and are left as is.
+RAW_TEXT_END = {name: re.compile(rf"</{name}\s*>", re.IGNORECASE) for name in ("script", "style")}
+# One attribute of a start tag, in order, with an optional quoted or unquoted value.
+RAW_ATTR = re.compile(
+    r"""(?P<lead>\s+(?P<name>[^\s"'>/=]+)\s*=\s*)(?P<value>"[^"]*"|'[^']*'|[^\s"'=<>`]+)|\s+[^\s"'>/=]+|\s+|/""",
 )
+RAW_URL_ATTRS = {"src", "href", "poster", "srcset"}
 
 
 def origin() -> str:
@@ -59,25 +61,56 @@ def absolute_path(value: str) -> str:
 
 
 def absolute_srcset(value: str) -> str:
+    # A data: URL contains commas, so splitting candidates would break it; leave such a srcset alone.
+    if "data:" in value.lower():
+        return value
     return ",".join(
         candidate[: len(candidate) - len(candidate.lstrip())] + absolute_path(candidate.lstrip())
         for candidate in value.split(",")
     )
 
 
+def absolute_attributes(html: str, start: int) -> tuple[str, int]:
+    """Rewrite the attributes of the start tag whose name ends at start; return them and where the tag ends."""
+    out = []
+    position = start
+    while position < len(html) and html[position] != ">":
+        found = RAW_ATTR.match(html, position)
+        if found is None:
+            break
+        text = found.group(0)
+        if found.group("name") and found.group("name").lower() in RAW_URL_ATTRS:
+            fix = absolute_srcset if found.group("name").lower() == "srcset" else absolute_path
+            value = found.group("value")
+            if value[0] in "\"'":
+                value = value[0] + fix(value[1:-1]) + value[0]
+            else:
+                value = fix(value)
+            text = found.group("lead") + value
+        out.append(text)
+        position = found.end()
+    return "".join(out), position
+
+
 def absolute_raw_urls(html: str) -> str:
     """Make root-relative src, href, poster and srcset values in raw HTML start tags absolute."""
-
-    def attribute(found: re.Match) -> str:
-        name = found.group(1).strip().split("=")[0].strip().lower()
-        fix = absolute_srcset if name == "srcset" else absolute_path
-        if found.group(2) is not None:
-            return f'{found.group(1)}"{fix(found.group(2))}"'
-        if found.group(3) is not None:
-            return f"{found.group(1)}'{fix(found.group(3))}'"
-        return found.group(1) + fix(found.group(4))
-
-    return RAW_TAG.sub(lambda tag: RAW_URL_ATTR.sub(attribute, tag.group(0)), html)
+    out = []
+    position = 0
+    while (found := RAW_COMMENT_OR_TAG.search(html, position)) is not None:
+        out.append(html[position:found.end()])
+        position = found.end()
+        if found.group("tag") is None:
+            continue
+        attributes, position = absolute_attributes(html, position)
+        out.append(attributes)
+        end = RAW_TEXT_END.get(found.group("tag").lower())
+        if end is not None:
+            close = end.search(html, position)
+            stop = close.end() if close else len(html)
+            out.append(html[position:stop])
+            position = stop
+    out.append(html[position:])
+    return "".join(out)
 
 
 def feed_html(body: str, post_url: str) -> str:
