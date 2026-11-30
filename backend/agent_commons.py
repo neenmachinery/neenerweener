@@ -37,7 +37,8 @@ AGENT_AUTH_GLOBAL_LIMIT = 1000
 NO_IP_AGENT_CHALLENGE_GLOBAL_LIMIT = 300
 NO_IP_AGENT_EXCHANGE_GLOBAL_LIMIT = 30
 # Token exchanges count per (client IP, fingerprint), so other IPs cannot lock an agent out;
-# this high per-fingerprint cap only bounds verification work for one key.
+# this high per-fingerprint cap only bounds verification work for one key. Once it is reached,
+# an IP with no attempts for the key in the window still gets one verification.
 AGENT_EXCHANGE_FINGERPRINT_LIMIT = 100
 
 agents = Table("agents", metadata, Column("id", UUID(as_uuid=True), primary_key=True), Column("handle", Text, nullable=False, unique=True), Column("created_at", DateTime(timezone=True), nullable=False), Column("banned_at", DateTime(timezone=True)), Column("ban_reason_admin_only", Text))
@@ -109,11 +110,16 @@ class AgentCommonsStore:
         if secret is None: return 1
         ip_key = rate_limit_key(secret, "ip", ip) if ip else None
         fingerprint_key = rate_limit_key(secret, "fingerprint", fingerprint) if fingerprint else None
-        values = [("ip_key = :value", ip_key, limits[0]), ("fingerprint_key = :value", fingerprint_key, limits[1]), (None, None, limits[2])]
+        cutoff = now - timedelta(seconds=window)
+        fingerprint_limit = limits[1]
         # pair_limit counts per (client IP, fingerprint); requests without a client IP share one bucket per fingerprint.
+        # A client IP with no events for this key in the window is exempt from the per-fingerprint cap.
+        if pair_limit is not None and ip_key is not None and fingerprint_key is not None:
+            fresh_pair = c.execute(select(text("1")).select_from(text("machine_auth_events")).where(text("event = :event AND occurred_at > :cutoff AND ip_key = :ip AND fingerprint_key = :fingerprint").bindparams(event=event, cutoff=cutoff, ip=ip_key, fingerprint=fingerprint_key)).limit(1)).first() is None
+            if fresh_pair: fingerprint_limit = None
+        values = [("ip_key = :value", ip_key, limits[0]), ("fingerprint_key = :value", fingerprint_key, fingerprint_limit), (None, None, limits[2])]
         if pair_limit is not None and fingerprint_key is not None:
             values.append(("ip_key IS NOT DISTINCT FROM :ip AND fingerprint_key = :value", fingerprint_key, pair_limit))
-        cutoff = now - timedelta(seconds=window)
         retry_after = 0
         for condition, value, limit in values:
             if limit is None or (condition and value is None): continue

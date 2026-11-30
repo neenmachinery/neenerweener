@@ -533,28 +533,44 @@ def test_failed_agent_proofs_from_another_ip_do_not_lock_the_key_out(agent_app):
     assert _agent_token(client, challenge, sign(private, challenge["message"]), owner).status_code == 200
 
 
-def test_high_agent_fingerprint_exchange_cap_still_blocks_every_ip(agent_app):
+def test_agent_fingerprint_cap_allows_one_verify_per_fresh_ip(agent_app, monkeypatch):
     client, store, private, public = agent_app
     identity = register(client, private, public, "capped_agent")
     secret = store._secret()
     limit = agent_commons.AGENT_EXCHANGE_FINGERPRINT_LIMIT
     assert limit == 100
+    attacker_ips = [f"10.0.{index // 250}.{index % 250}" for index in range(limit)]
     with store.engine.begin() as connection:
         connection.execute(
             insert(machine_auth_events),
             [
                 {
                     "event": f"{machine_auth.AGENT_EVENT_PREFIX}exchange",
-                    "ip_key": rate_limit_key(secret, "ip", f"10.0.{index // 250}.{index % 250}"),
+                    "ip_key": rate_limit_key(secret, "ip", ip),
                     "fingerprint_key": rate_limit_key(secret, "fingerprint", identity["fingerprint"]),
                 }
-                for index in range(limit)
+                for ip in attacker_ips
             ],
         )
+    real_verify = agent_commons.verify_auth_signature
+    verifies = []
+
+    def counting_verify(*args, **kwargs):
+        verifies.append(1)
+        return real_verify(*args, **kwargs)
+
+    monkeypatch.setattr(agent_commons, "verify_auth_signature", counting_verify)
     challenge = _agent_challenge(client, identity["fingerprint"], "198.51.100.3")
-    limited = _agent_token(client, challenge, sign(private, challenge["message"]), "198.51.100.3")
-    assert limited.status_code == 429
-    assert int(limited.headers["retry-after"]) > 0
+    signature = sign(private, challenge["message"])
+    held = _agent_token(client, challenge, signature, attacker_ips[0])
+    assert held.status_code == 429
+    assert int(held.headers["retry-after"]) > 0
+    fresh = "198.51.100.3"
+    assert _agent_token(client, challenge, WRONG_SIGNATURE, fresh).status_code == 401
+    assert [_agent_token(client, challenge, proof, fresh).status_code for proof in (WRONG_SIGNATURE, signature)] == [429, 429]
+    assert len(verifies) == 1
+    assert _agent_token(client, challenge, signature, "198.51.100.4").status_code == 200
+    assert len(verifies) == 2
 
 
 def test_global_agent_auth_limits_above_old_ceilings_do_not_block_another_ip(agent_app):
