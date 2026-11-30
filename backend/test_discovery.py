@@ -236,7 +236,7 @@ def test_feed_raw_html_rewrites_only_real_url_attributes(tmp_path, monkeypatch):
     assert content.text == (
         f'<p><img alt="use src=/a.png here" src="{o}/images/a.png"> '
         f"<a title=' href=\"/x\"' data-src=/y href={o}/z>t</a> "
-        f'<img srcset="{data} 1x, /images/b.png 2x"> <input disabled value="/v"></p>\n'
+        f'<img srcset="{data} 1x, {o}/images/b.png 2x"> <input disabled value="/v"></p>\n'
         '<!-- <a href="/hidden"> -->\n'
         f'<script src="{o}/s.js">var a = \'<a href="/js">\';</script>\n'
         '<style>a[href="/css"] {}</style>\n'
@@ -259,6 +259,9 @@ def test_raw_html_url_edge_cases(monkeypatch):
     o = "https://www.neenerweener.ca"
     assert discovery.absolute_raw_urls('<a href=" /x">') == f'<a href="{o}/x">'
     assert discovery.absolute_raw_urls('<a href="/\\evil.example">') == '<a href="/\\evil.example">'
+    assert discovery.absolute_raw_urls('<img srcset="data:image/gif;base64,R0lG,  /a,b.png 2x, /c.png">') == (
+        f'<img srcset="data:image/gif;base64,R0lG,  {o}/a,b.png 2x, {o}/c.png">'
+    )
     assert discovery.absolute_raw_urls('<textarea><a href="/t"></textarea><a href="/u">') == (
         f'<textarea><a href="/t"></textarea><a href="{o}/u">'
     )

@@ -28,6 +28,8 @@ RAW_ATTR = re.compile(
     r"""(?P<lead>\s+(?P<name>[^\s"'>/=]+)\s*=\s*)(?P<value>"[^"]*"|'[^']*'|[^\s"'=<>`]+)|\s+[^\s"'>/=]+|\s+|/""",
 )
 RAW_URL_ATTRS = {"src", "href", "poster", "srcset"}
+SRCSET_URL = re.compile(r"[,\t\n\f\r ]*(?P<url>[^,\t\n\f\r ][^\t\n\f\r ]*)")
+SRCSET_DESCRIPTORS = re.compile(r"(?:[^,(]|\([^)]*(?:\)|$))*,?")
 
 
 def origin() -> str:
@@ -67,13 +69,20 @@ def absolute_path(value: str) -> str:
 
 
 def absolute_srcset(value: str) -> str:
-    # A data: URL contains commas, so splitting candidates would break it; leave such a srcset alone.
-    if "data:" in value.lower():
-        return value
-    return ",".join(
-        candidate[: len(candidate) - len(candidate.lstrip())] + absolute_path(candidate.lstrip())
-        for candidate in value.split(",")
-    )
+    out = []
+    position = 0
+    while (found := SRCSET_URL.match(value, position)) is not None:
+        url = found.group("url")
+        out.append(value[position:found.start("url")])
+        out.append(absolute_path(url) if url.startswith("/") else url)
+        position = found.end()
+        # A comma inside a URL is literal; a trailing comma ends the candidate without descriptors.
+        if not url.endswith(","):
+            end = SRCSET_DESCRIPTORS.match(value, position).end()
+            out.append(value[position:end])
+            position = end
+    out.append(value[position:])
+    return "".join(out)
 
 
 def absolute_attributes(html: str, start: int) -> tuple[str, int]:
