@@ -247,19 +247,23 @@ function PostEditor({ start, send, onSaved, onClose }: { start: Post | null; sen
     const { signal } = life.current;
     setUploading((n) => n + 1);
     setUploadError("");
-    const results = await Promise.all(files.map((file) => send<Uploaded>("POST", "/api/admin/media", file, signal)));
-    if (signal.aborted) return;
-    setUploading((n) => n - 1);
-    const failed = results.find((r) => !r.ok);
-    if (failed && !failed.ok && failed.status !== 401) setUploadError(failed.message);
-    const ids = results.flatMap((r) => (r.ok ? [r.data.id] : []));
-    const urls = await Promise.all(files.map((file, i) => (results[i].ok ? dataUrl(file) : "")));
-    if (signal.aborted) return;
-    results.forEach((r, i) => r.ok && local.current.set(r.data.id, urls[i]));
-    if (!ids.length || !markdown.current) return;
-    const done = insertAt(markdown.current.value, spot, ids.map(imageMarkdown).join("\n\n"));
-    caret.current = done.caret;
-    writeBody(done.text);
+    // The count stays up until the markdown is in, so delete, restore and reload stay off for the whole upload.
+    try {
+      const results = await Promise.all(files.map((file) => send<Uploaded>("POST", "/api/admin/media", file, signal)));
+      if (signal.aborted) return;
+      const failed = results.find((r) => !r.ok);
+      if (failed && !failed.ok && failed.status !== 401) setUploadError(failed.message);
+      const ids = results.flatMap((r) => (r.ok ? [r.data.id] : []));
+      const urls = await Promise.all(files.map((file, i) => (results[i].ok ? dataUrl(file) : "")));
+      if (signal.aborted) return;
+      results.forEach((r, i) => r.ok && local.current.set(r.data.id, urls[i]));
+      if (!ids.length || !markdown.current) return;
+      const done = insertAt(markdown.current.value, spot, ids.map(imageMarkdown).join("\n\n"));
+      caret.current = done.caret;
+      writeBody(done.text);
+    } finally {
+      if (!signal.aborted) setUploading((n) => n - 1);
+    }
   };
   // Every text change the editor makes itself goes through here, so Cmd+Z undoes it like typing.
   const writeBody = (next: string) => {

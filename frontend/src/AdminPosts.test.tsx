@@ -152,3 +152,43 @@ test("reload after a conflict waits for an image that is uploading", async () =>
   expect(textarea().value).toContain(IMAGE);
   expect(button("reload").getAttribute("aria-disabled")).toBe("false");
 });
+
+test("delete, restore and reload stay off after the upload answers, until the image markdown is in", async () => {
+  // The browser reads the image for its preview after the upload answers; hold that read open.
+  const reads: (() => void)[] = [];
+  vi.stubGlobal(
+    "FileReader",
+    class {
+      result: string | null = null;
+      onload: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      readAsDataURL() {
+        reads.push(() => {
+          this.result = "data:image/png;base64,iVBO";
+          this.onload?.();
+        });
+      }
+    },
+  );
+  const s = server();
+  await open(s);
+  await click("publish");
+  await click("delete");
+  await paste();
+  await s.finishUpload();
+  expect(reads).toHaveLength(1);
+  expect(textarea().value).not.toContain(IMAGE);
+  for (const label of ["confirm delete", "restore revision 7", "reload"]) {
+    expect(button(label).getAttribute("aria-disabled"), label).toBe("true");
+    await click(label);
+  }
+  expect(s.sent("DELETE", "/api/admin/posts/1")).toEqual([]);
+  expect(s.sent("POST", "/api/admin/posts/1/revisions/7/restore")).toEqual([]);
+  expect(s.sent("GET", "/api/admin/posts/1")).toEqual([]);
+
+  await act(async () => reads[0]());
+  await flush();
+  expect(textarea().value).toContain("fixture body");
+  expect(textarea().value).toContain(IMAGE);
+  expect(button("confirm delete").getAttribute("aria-disabled")).toBe("false");
+});
