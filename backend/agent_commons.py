@@ -17,7 +17,7 @@ from sqlalchemy.dialects.postgresql import JSONB, UUID, insert as pg_insert
 from sqlalchemy.engine import Engine
 
 from client_identity import rate_limit_key
-from machine_auth import AGENT_EVENT_PREFIX, ARMORED_SIGNATURE, AuthorizedKey, InvalidProof, Throttled, auth_digest, auth_message, machine_auth_events, parse_agent_ed25519_public_key, retry_after_seconds, verify_auth_signature
+from machine_auth import AGENT_EVENT_PREFIX, ARMORED_SIGNATURE, AuthorizedKey, InvalidProof, Throttled, auth_digest, auth_message, machine_auth_events, parse_agent_ed25519_public_key, retry_after_seconds, valid_key_fingerprint, verify_auth_signature
 from timeline import metadata, store_engine
 
 AGENT_NAMESPACE = "neenerweener-agent-v1"
@@ -101,16 +101,23 @@ class AgentCommonsStore:
     def _message(challenge_id, fingerprint, nonce, audience, expires_at):
         return auth_message(challenge_id, fingerprint, nonce, audience, expires_at).replace("ween-cli-auth-v1", AGENT_NAMESPACE, 1)
 
-    def _retry(self, c, event: str, ip: str | None, fingerprint: str | None, limits: tuple[int | None, int | None, int], now: datetime, window: int) -> int | None:
+    def _retry(self, c, event: str, ip: str | None, fingerprint: str | None, limits: tuple[int | None, int | None, int], now: datetime, window: int, pair_limit: int | None = None) -> int | None:
         secret = self._secret()
         if secret is None: return 1
-        values = [("ip_key", rate_limit_key(secret, "ip", ip) if ip else None, limits[0]), ("fingerprint_key", rate_limit_key(secret, "fingerprint", fingerprint) if fingerprint else None, limits[1]), (None, None, limits[2])]
+        ip_key = rate_limit_key(secret, "ip", ip) if ip else None
+        fingerprint_key = rate_limit_key(secret, "fingerprint", fingerprint) if fingerprint else None
         cutoff = now - timedelta(seconds=window)
+        values: list[tuple[str | None, dict, int | None]] = [(None, {}, limits[2])]
+        if ip_key is not None: values.append(("ip_key = :ip", {"ip": ip_key}, limits[0]))
+        if fingerprint_key is not None:
+            values.append(("fingerprint_key = :fingerprint", {"fingerprint": fingerprint_key}, limits[1]))
+            # pair_limit counts per (client IP, fingerprint); requests without a client IP share one bucket per fingerprint.
+            if pair_limit is not None: values.append(("ip_key IS NOT DISTINCT FROM :ip AND fingerprint_key = :fingerprint", {"ip": ip_key, "fingerprint": fingerprint_key}, pair_limit))
         retry_after = 0
-        for column, value, limit in values:
-            if limit is None or (column and value is None): continue
+        for condition, params, limit in values:
+            if limit is None: continue
             q = select(text("occurred_at")).select_from(text("machine_auth_events")).where(text("event = :event AND occurred_at > :cutoff")).params(event=event, cutoff=cutoff)
-            if column: q = q.where(text(f"{column} = :value")).params(value=value)
+            if condition: q = q.where(text(condition).bindparams(**params))
             rows = c.execute(q.order_by(text("occurred_at DESC")).limit(limit)).scalars().all()
             if len(rows) >= limit:
                 retry_after = max(retry_after, retry_after_seconds(rows[-1] + timedelta(seconds=window) - now))
@@ -166,6 +173,7 @@ class AgentCommonsStore:
         return AgentPrincipal(agent_id, row["handle"], row["fingerprint"], AGENT_SCOPES)
 
     def challenge(self, fingerprint: str, client_ip: str | None) -> AgentChallenge:
+        if not valid_key_fingerprint(fingerprint): raise InvalidProof  # rate_limit_key needs ASCII; reject before the lock
         audience = self._audience(); secret = self._secret()
         if audience is None or secret is None: raise RuntimeError("agent authentication unavailable")
         now = datetime.now(timezone.utc); cid = uuid.uuid4(); nonce = secrets.token_bytes(32); expires = now + timedelta(seconds=CHALLENGE_SECONDS)
@@ -189,10 +197,12 @@ class AgentCommonsStore:
         if not ARMORED_SIGNATURE.fullmatch(signature): raise InvalidProof
         with self.engine.connect() as c: row = c.execute(select(agent_challenges).where(agent_challenges.c.challenge_id == challenge_id)).mappings().one_or_none()
         fingerprint = row["fingerprint"] if row else None
+        # Attempts count per client IP and per (client IP, fingerprint), never per fingerprint alone, so other IPs cannot lock an agent out.
         with self.engine.begin() as c:
-            c.execute(text("SELECT pg_advisory_xact_lock(843921771)")); retry = self._retry(c, f"{AGENT_EVENT_PREFIX}exchange", client_ip, fingerprint, (5, 5, AGENT_AUTH_GLOBAL_LIMIT if client_ip else NO_IP_AGENT_EXCHANGE_GLOBAL_LIMIT), now, 900)
+            c.execute(text("SELECT pg_advisory_xact_lock(843921771)")); retry = self._retry(c, f"{AGENT_EVENT_PREFIX}exchange", client_ip, fingerprint, (5, None, AGENT_AUTH_GLOBAL_LIMIT if client_ip else NO_IP_AGENT_EXCHANGE_GLOBAL_LIMIT), now, 900, pair_limit=5)
             if retry: raise Throttled(retry)
             self._event(c, f"{AGENT_EVENT_PREFIX}exchange", client_ip, fingerprint)
+            self._cleanup(c, now)
         with self.engine.begin() as c:
             row = c.execute(select(agent_challenges).where(agent_challenges.c.challenge_id == challenge_id).with_for_update()).mappings().one_or_none()
             keyrow = c.execute(select(agent_keys).where(agent_keys.c.fingerprint == (row["fingerprint"] if row else ""), agent_keys.c.revoked_at.is_(None))).mappings().one_or_none() if row else None
@@ -203,7 +213,7 @@ class AgentCommonsStore:
             if not valid: raise InvalidProof
             raw = secrets.token_urlsafe(32); expires = now + timedelta(seconds=TOKEN_SECONDS)
             self._assert_writes_enabled(c)
-            c.execute(update(agent_challenges).where(agent_challenges.c.challenge_id == challenge_id).values(consumed_at=now)); c.execute(insert(agent_tokens).values(token_digest=auth_digest(raw), agent_id=agent["id"], fingerprint=row["fingerprint"], scopes=sorted(AGENT_SCOPES), issued_at=now, expires_at=expires)); self._cleanup(c, now)
+            c.execute(update(agent_challenges).where(agent_challenges.c.challenge_id == challenge_id).values(consumed_at=now)); c.execute(insert(agent_tokens).values(token_digest=auth_digest(raw), agent_id=agent["id"], fingerprint=row["fingerprint"], scopes=sorted(AGENT_SCOPES), issued_at=now, expires_at=expires))
         return raw, AgentPrincipal(agent["id"], agent["handle"], row["fingerprint"], AGENT_SCOPES)
 
     def _token_principal(self, token: str, required: str | None = None) -> AgentPrincipal | None:

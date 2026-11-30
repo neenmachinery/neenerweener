@@ -167,6 +167,8 @@ def test_list_timeline_validates_cursor_and_limit(monkeypatch):
     assert client.get('/api/timeline?limit=21').status_code == 422
     assert client.get('/api/timeline?limit=0').status_code == 422
     assert client.get('/api/timeline?before=nope').status_code == 422
+    assert client.get('/api/timeline?before=%C2%B2').status_code == 422
+    assert client.get('/api/timeline?before=9223372036854775808').status_code == 422
     assert store.calls == []
 
 
