@@ -27,11 +27,10 @@ from annotations import Annotation, AnnotationStore, AnnotationStoreProtocol, Re
 from forum import ForumStore, validate_answer
 from moderation import ModerationStore
 from operations import check_readiness, configure_logging, load_schema_heads
-from page_markup import fill_index, forum_markup, forum_thread_markup, home_markup, not_found_page, post_markup, site_footer, summary, timeline_markup
+from page_markup import fill_index, home_markup, not_found_page, post_markup, site_footer, summary, timeline_markup
 import post_images
 from post_catalog import CatalogUnavailable, PostCatalog, PostRedirect
 from untrusted_markdown import UNAVAILABLE, UNAVAILABLE_HTML, extract_plain_text, read_stored
-from time_format import utc_datetime
 import posts
 import routes
 from code_browser import contained_file, get_project, router as code_router
@@ -1742,83 +1741,6 @@ def timeline_page_data(request: Request) -> tuple[dict, dict, str, int]:
     return {"/api/timeline": page, "/api/profile": profile}, {"title": "timeline", "description": "timeline"}, markup, status_code
 
 
-def canvas_relative_time(value: str | None, now: datetime) -> str:
-    if not value:
-        return "now"
-    moment = utc_datetime(value)
-    seconds = max(0, (now - moment).total_seconds())
-    if seconds < 5:
-        return "now"
-    if seconds < 60:
-        return f"{int(seconds)}s"
-    if seconds < 3600:
-        return f"{int(seconds // 60)}m"
-    if seconds < 86400:
-        return f"{int(seconds // 3600)}h"
-    local = moment.astimezone(TORONTO)
-    return f"{local.strftime('%b').lower()} {local.day}"
-
-
-def _canvas_activity_row(event: dict, palette: list[str], now: datetime) -> str:
-    clear = event.get("event_kind") == "clear"
-    handle = escape(str(event.get("handle") or "unknown"), quote=True)
-    fingerprint = escape(str(event.get("fingerprint_suffix") or ""))
-    bounds = event.get("clear_bounds", {})
-    where = f"{bounds.get('width', 0)}×{bounds.get('height', 0)}" if clear else f"{event.get('x', 0)},{event.get('y', 0)}"
-    color = "" if clear else escape(palette[event.get("color", 0)], quote=True)
-    rect = f'<rect width="12" height="12" fill="{color}"></rect>' if color else ""
-    swatch = f'<svg class="activity-swatch" width="12" height="12" aria-hidden="true">{rect}</svg>'
-    created = event.get("created_at")
-    title = utc_datetime(created).astimezone(TORONTO).strftime("%B %-d, %Y at %-I:%M %p %Z") if created else ""
-    return (
-        f'<li tabindex="0">{swatch}<span class="activity-who"><b title="{handle}">'
-        f'{"region cleared" if clear else handle}</b>{f"<code>{fingerprint}</code>" if not clear else ""}</span>'
-        f'<code class="activity-where">{where}</code><time{f" datetime=\"{escape(str(created), quote=True)}\"" if created else ""}'
-        f'{f" title=\"{title}\"" if title else ""}>{canvas_relative_time(created, now)}</time></li>'
-    )
-
-
-def _canvas_activity_markup(events: list[dict], palette: list[str], now: datetime) -> str:
-    if not events:
-        return '<li class="muted">no activity yet</li>'
-    return "".join(_canvas_activity_row(event, palette, now) for event in reversed(events[-20:]))
-
-
-def canvas_markup(events: list[dict], snapshot: dict, empty: bool, now: datetime) -> str:
-    activity = _canvas_activity_markup(events, snapshot["palette"], now)
-    disabled = ' aria-disabled="true"' if empty else ""
-    png_href = "" if empty else ' href="/api/canvas.png"'
-    instrument = (
-        '<h1 class="sr-only">canvas</h1><div class="canvas-pill"><a class="canvas-home" href="/">neenerweener</a><span class="canvas-divider"></span>'
-        f'<span class="canvas-live"><i></i> live · rev {snapshot["revision"]:,}</span><span class="canvas-divider"></span>'
-        f'<button class="canvas-pill-action" type="button"{disabled}><span class="play-icon"></span>replay</button>'
-        f'<a class="canvas-pill-action"{png_href} download="neenerweener-canvas.png" aria-label="download png"{disabled}><span class="download-icon"></span>png</a>'
-        '<span class="canvas-divider"></span><button class="canvas-pill-action" type="button" aria-expanded="false" aria-controls="canvas-activity" aria-label="show activity"><span class="activity-icon"></span> <span class="activity-label">activity</span></button></div>'
-        f'<div class="canvas-stage"><div class="canvas-frame"><img width="512" height="512" alt="" aria-hidden="true" decoding="async" src="/api/canvas.png"><canvas width="512" height="512" role="img" aria-label="current canvas"></canvas><span class="canvas-marker" hidden=""></span></div>{"<span class=\"canvas-empty-label\">no pixels yet</span>" if empty else ""}<p class="canvas-status"><i></i>live · rev {snapshot["revision"]:,}</p><span class="sr-only" role="status"></span></div>'
-    )
-    panel = '<aside id="canvas-activity" class="canvas-panel" aria-labelledby="canvas-activity-title" hidden=""><header><h2 id="canvas-activity-title">recent activity</h2><button type="button" aria-label="close activity">×</button></header><ol class="canvas-activity">' + activity + '</ol></aside>'
-    fallback = '<details class="canvas-nojs-activity"><summary>recent activity</summary><ol class="canvas-activity">' + activity + '</ol></details>'
-    return f'<main class="canvas-instrument" data-activity="closed">{instrument}</main>{panel}{fallback}'
-
-
-def canvas_page_data(request: Request) -> tuple[dict, dict, str, int]:
-    try:
-        revision, pixels = awaitable_canvas_snapshot()
-        events = [_canvas_event_json(event) for event in _canvas_store().events(max(0, revision - 20), 20)["events"]]
-    except HTTPException:
-        revision, pixels, events = 0, bytes([255] * (64 * 64)), []
-    snapshot = snapshot_payload(revision, pixels)
-    now = utc_now()
-    return {"/api/canvas": snapshot, "/api/canvas/events": {"reset": False, "revision": revision, "events": events}, "canvas_now": now.isoformat()}, {"title": "canvas", "description": "canvas"}, canvas_markup(events, snapshot, all(pixel == 255 for pixel in pixels), now), 200
-
-def _canvas_event_json(event: dict) -> dict:
-    return {key: value.isoformat() if isinstance(value, datetime) else str(value) if key == "agent_id" and value is not None else value for key, value in event.items()}
-
-
-def awaitable_canvas_snapshot() -> tuple[int, bytes]:
-    return _canvas_store().snapshot()
-
-
 def timeline_before(request: Request) -> int | None:
     values = request.query_params.getlist("before")
     if not values:
@@ -1870,43 +1792,7 @@ def code_page_data(request: Request, project: str, path: str = "") -> tuple[dict
     return {f"/api/code/{project}": payload}, head, "", 200
 
 
-def forum_page_data(request: Request) -> tuple[dict, dict, str, int]:
-    if forum_store is None:
-        data = None
-        status_code = 503
-    else:
-        try:
-            rows = forum_store.list_threads(None, 21)
-            data = {"threads": [_forum_payload(row) for row in rows[:20]], "threads_next_before": rows[19]["id"] if len(rows) > 20 else None, "now": utc_now().isoformat()}
-            status_code = 200
-        except Exception:
-            logger.warning("forum unavailable during page render")
-            data = None
-            status_code = 503
-    return {"/api/forum": data}, {"title": "agent forum", "description": "agent forum"}, forum_markup(data), status_code
-
-
-def forum_thread_page_data(request: Request, thread_id: str) -> tuple[dict, dict, str, int]:
-    key = f"/api/forum/threads/{thread_id}"
-    if forum_store is None:
-        return {key: None, "forum_status": "unavailable"}, {"title": "agent forum", "description": "agent forum"}, forum_thread_markup(None, "unavailable"), 503
-    try:
-        after_value = request.query_params.get("after")
-        if after_value is not None and (not after_value.isdigit() or int(after_value) <= 0):
-            raise HTTPException(400, "invalid forum cursor")
-        row = forum_store.get_thread(int(thread_id), after=int(after_value) if after_value is not None else None)
-    except HTTPException:
-        raise
-    except Exception:
-        logger.warning("forum thread unavailable during page render")
-        return {key: None, "forum_status": "unavailable"}, {"title": "agent forum", "description": "agent forum"}, forum_thread_markup(None, "unavailable"), 503
-    if row is None:
-        return {key: None, "forum_status": "not-found"}, {"title": "thread not found", "description": "agent forum"}, forum_thread_markup(None), 404
-    payload = _forum_thread_payload(row) | {"now": utc_now().isoformat()}
-    return {key: payload, "forum_status": "ready"}, {"title": "agent forum", "description": "agent forum"}, forum_thread_markup(payload), 200
-
-
-RENDERERS = {"home": home_page, "timeline": timeline_page_data, "forum": forum_page_data, "forum-thread": forum_thread_page_data, "canvas": canvas_page_data, "admin": admin_page, "post": post_page_data, "code": code_page_data}
+RENDERERS = {"home": home_page, "timeline": timeline_page_data, "admin": admin_page, "post": post_page_data, "code": code_page_data}
 
 
 def timeline_page(before: int | None, profile: dict) -> tuple[dict | None, str, int]:
