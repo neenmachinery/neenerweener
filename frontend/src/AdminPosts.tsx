@@ -279,6 +279,8 @@ function PostEditor({ start, send, onSaved, onClose }: { start: Post | null; sen
 
   // Not while an image uploads: the saved post would replace the text before its markdown goes in.
   const canSave = uploading === 0 && !deleted;
+  // Delete, restore and reload replace the text too (a deleted post's is read-only): they also wait for the upload.
+  const held = busy || uploading > 0;
   const live = post?.status === "live";
   const field = (key: keyof Fields, label: string, type = "text") => (
     <div className={`field-${key}`}>
@@ -369,7 +371,7 @@ function PostEditor({ start, send, onSaved, onClose }: { start: Post | null; sen
                     <Button onClick={() => save("live", "published")} busy={busy} off={!canSave} label="publish" busyLabel="saving" />
                   </>
                 )}
-                {post && <Button ref={deleteButton} onClick={() => setConfirming(true)} off={busy} label="delete" />}
+                {post && <Button ref={deleteButton} onClick={() => setConfirming(true)} off={held} label="delete" />}
               </span>
             )}
             {confirming && (
@@ -379,11 +381,11 @@ function PostEditor({ start, send, onSaved, onClose }: { start: Post | null; sen
                 aria-label="delete post?"
                 onKeyDown={(e) => e.key === "Escape" && !busy && cancelDelete()}
               >
-                <Button ref={confirmButton} onClick={remove} busy={busy} label="confirm delete" busyLabel="deleting" danger />
+                <Button ref={confirmButton} onClick={remove} busy={busy} off={held} label="confirm delete" busyLabel="deleting" danger />
                 <Button onClick={cancelDelete} off={busy} label="cancel" />
               </span>
             )}
-            {conflict && <Button onClick={reload} busy={busy} label="reload" busyLabel="loading" />}
+            {conflict && <Button onClick={reload} busy={busy} off={held} label="reload" busyLabel="loading" />}
             <span className="muted" role="status">
               {status}
             </span>
@@ -393,7 +395,7 @@ function PostEditor({ start, send, onSaved, onClose }: { start: Post | null; sen
           </p>
         </div>
       </form>
-      {post && <History post={post} send={send} busy={busy} onRestore={restore} />}
+      {post && <History post={post} send={send} busy={held} onRestore={restore} />}
     </>
   );
 }
