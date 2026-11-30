@@ -20,23 +20,54 @@ NAME = re.compile(r"[a-z0-9-]+")
 PERSONAL = re.compile(
     r"github\.com/hwang2409|hwang2409|henryuni|henry wang|git@|[\w.+-]+@[\w-]+\.[a-z]{2,}\b", re.I
 )
-# Values whose shape alone gives them away.
+# Values whose shape alone gives them away. Every pattern starts at a fixed prefix and every
+# repetition is bounded or delimited, so a scan stays linear in the line length.
 TOKEN = (
     r"(?-i:BEGIN [A-Z0-9 ]*PRIVATE KEY)"
-    r"|\bsk-[\w-]{16,}"
+    r"|(?<![\w-])sk-[\w-]{16,}"
+    r"|\b[sr]k_(?:live|test)_[A-Za-z0-9]{10,}"
     r"|\bgh[pousr]_[A-Za-z0-9]{20,}|\bgithub_pat_\w{20,}"
     r"|\b(?-i:(?:AKIA|ASIA)[0-9A-Z]{16})\b"
     r"|\bxox[abprs]-[A-Za-z0-9-]{10,}"
+    r"|\bhf_[A-Za-z0-9]{30,}"
+    r"|\b(?-i:AIza)[\w-]{35}"
 )
-# A key whose name ends in a secret word (any case, so apiKey and AWS_SECRET_ACCESS_KEY match),
-# an optional closing quote, then := or : or = (not ==).
-KEY = r"[\w.-]*?(?:api[_-]?key|secret|token|passw(?:or)?d|pwd|access[_-]?key|private[_-]?key|credentials?)[\"']?\s*(?::=|=>|[:=](?!=))\s*"
-# Quoted: 12+ characters without spaces that are not a ${...}/<...>/%...% placeholder.
-QUOTED = r"[\"'`](?![$<{%])[^\"'`\s]{12,}[\"'`]"
-# Unquoted: 16+ token characters with a letter and a digit, ending the word, so code like
-# `token = request.get_token()` or `password: str` does not match.
-BARE = r"(?=[\w/+=.-]*[A-Za-z])(?=[\w/+=.-]*\d)[\w/+=.-]{16,}(?![\w/+=.(\[-])"
-SECRET = re.compile(rf"{TOKEN}|\b{KEY}(?:{QUOTED}|{BARE})", re.I)
+# Key names that end in a secret word, matched anywhere (any case, so apiKey, SECRET_KEY and
+# AWS_SECRET_ACCESS_KEY match; tokenizer and max_tokens do not, as the separator must follow).
+KEY = (
+    r"(?:(?:api|secret|private|access|auth|client|signing|encryption|master|stripe)[_-]?key"
+    r"|secret|token|passw(?:or)?d|pwd|credentials?)"
+)
+# Spaces are allowed in the value only after these.
+SPACED_KEY = r"(?:secret|passw(?:or)?d)"
+# An optional closing quote, then := or => or : or = (not ==).
+SEP = r"[\"']?\s*(?::=|=>|[:=](?!=))\s*"
+NOT_PLACEHOLDER = r"(?![$<{%])"  # ${VAR}, <your key>, {{ var }}, %VAR%
+QUOTED = rf"[\"'`]{NOT_PLACEHOLDER}[^\"'`\s]{{12,512}}[\"'`]"
+QUOTED_SPACED = rf"[\"'`]{NOT_PLACEHOLDER}(?=[^\"'`]{{0,512}}\S\s+\S)[^\"'`\n]{{12,512}}[\"'`]"
+# Unquoted: a whole word of token characters (possessive, so no backtracking); is_secret() decides
+# whether it looks like code.
+BARE = r"(?P<bare>[\w/+=.-]{16,512}+)(?![\w/+=.(\[-])"
+TOKEN_RE = re.compile(TOKEN, re.I)
+KEY_VALUE = re.compile(rf"{SPACED_KEY}{SEP}{QUOTED_SPACED}|{KEY}{SEP}(?:{QUOTED}|{BARE})", re.I)
+DOTTED_NAME = re.compile(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+")  # self.settings.token_v2
+
+
+def is_secret(line: str) -> bool:
+    if TOKEN_RE.search(line):
+        return True
+    for match in KEY_VALUE.finditer(line):
+        value = match["bare"]
+        if value is None:
+            return True
+        code_like = (
+            value.startswith(("/", "./", "~/"))  # a path
+            or DOTTED_NAME.fullmatch(value)  # attribute access
+            or (value.isidentifier() and "_" in value)  # a snake_case variable
+        )
+        if not code_like and re.search(r"[A-Za-z]", value) and re.search(r"\d", value):
+            return True
+    return False
 
 
 def git(repo: Path, *args: str) -> bytes:
@@ -49,12 +80,12 @@ def scan(root: Path) -> list[str]:
     for path in sorted(p for p in root.rglob("*") if p.is_file() and not p.is_symlink()):
         data = path.read_bytes()
         if b"\0" in data:
-            continue  # binary
+            continue  # NUL means binary; text files (UTF-8, Latin-1, ...) do not contain it
         # Non-UTF-8 text (Latin-1 and the like) is still scanned; ASCII key names survive the replacement.
         lines = data.decode("utf-8", errors="replace").splitlines()
         for number, line in enumerate(lines, 1):
             where = f"{path.relative_to(root)}:{number}"
-            if SECRET.search(line):
+            if is_secret(line):
                 secrets.append(where)  # never print the line: it holds the secret
             elif PERSONAL.search(line):
                 print(f"warning: personal info: {where}: {line.strip()[:160]}")

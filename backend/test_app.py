@@ -1,7 +1,11 @@
 import asyncio
+import importlib.util
 import json
 import logging
+import os
 import re
+import subprocess
+import sys
 import threading
 import time
 from datetime import datetime, timezone
@@ -531,19 +535,22 @@ def test_code_page_preloads_the_project(code_dir, monkeypatch, tmp_path):
         assert preload.get("/api/code/demo") == c.get("/api/code/demo").json(), url
 
 
-def run_sync(tmp_path, repo, *args):
-    import subprocess
-    import sys
-    from pathlib import Path
+CODE_SYNC = Path(__file__).resolve().parent.parent / "scripts" / "code_sync.py"
 
-    script = Path(__file__).resolve().parent.parent / "scripts" / "code_sync.py"
-    env = {**__import__("os").environ, "CODE_DIR": str(tmp_path / "code")}
-    return subprocess.run([sys.executable, script, repo, *args], env=env, capture_output=True, text=True)
+
+def run_sync(tmp_path, repo, *args):
+    env = {**os.environ, "CODE_DIR": str(tmp_path / "code")}
+    return subprocess.run([sys.executable, CODE_SYNC, repo, *args], env=env, capture_output=True, text=True)
+
+
+def load_code_sync():
+    spec = importlib.util.spec_from_file_location("code_sync", CODE_SYNC)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 def make_repo(path, files):
-    import subprocess
-
     path.mkdir()
     for name, content in files.items():
         (path / name).write_bytes(content)
@@ -610,14 +617,48 @@ def test_code_sync_allows_secret_words_in_code(tmp_path):
     assert (tmp_path / "code" / "fine" / "a.py").exists()
 
 
-def test_code_sync_refuses_outside_symlink(tmp_path):
-    import os
+@pytest.mark.parametrize("line", [
+    'password = "correct horse battery staple"',
+    "client_secret: 'abc def ghi jkl mno'",
+    'SECRET_KEY = "django-insecure-abc123xyz"',
+    "STRIPE_SECRET_KEY=sk_live_abcdefghijklmnop",
+    'stripe_key = "rk_live_abcdefghijklmnop"',
+    "GITHUB_TOKEN=ghp_abcdefghijklmnopqrstuvwxyz0123456789",
+    'hf = "hf_abcdefghijklmnopqrstuvwxyz012345"',
+    "key=AIzaSyA1234567890abcdefghijklmnopqrstuv",
+    "db_password: s3cretpassw0rdvalue",
+])
+def test_code_sync_secret_lines(line):
+    assert load_code_sync().is_secret(line)
 
+
+@pytest.mark.parametrize("line", [
+    "token = self.settings.token_v2",
+    "api_key = config.api_key_v2",
+    "token = next_token1234567890",
+    "pwd=/usr/lib/python3.12/site",
+    '<div class="task-sk-abcdefghijklmnopqrst">',
+    'password: "${DB_PASSWORD_VALUE}"',
+    'secret = "<your secret here>"',
+    "max_tokens = 100000000000000000",
+    "secretKey: process.env.SECRET_KEY",
+])
+def test_code_sync_code_lines(line):
+    assert not load_code_sync().is_secret(line)
+
+
+def test_code_sync_scan_is_linear():
+    is_secret = load_code_sync().is_secret
+    for line in ["a-" * 100_000, "a." * 100_000, "token=" * 35_000, 'password="' * 20_000]:
+        start = time.perf_counter()
+        is_secret(line)
+        assert time.perf_counter() - start < 2, line[:12]  # was 14 s for 15 KB of kebab-case
+
+
+def test_code_sync_refuses_outside_symlink(tmp_path):
     repo = tmp_path / "links"
     make_repo(repo, {"a.py": b"x = 1\n"})
     os.symlink("../../etc/passwd", repo / "up")
-    import subprocess
-
     subprocess.run(["git", "-C", repo, "add", "up"], check=True)
     subprocess.run(["git", "-C", repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "y"], check=True)
     r = run_sync(tmp_path, repo)
