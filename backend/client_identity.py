@@ -34,6 +34,8 @@ def rate_limit_ip(ip: str) -> str:
     One host or customer usually controls a whole IPv6 /64, so keying on the full
     address would give it unlimited buckets. IPv4-mapped IPv6 (::ffff:a.b.c.d) maps to
     the IPv4 address. Use only for rate limiting; it is not the client's address.
+    Other IPv6 forms that embed IPv4 (deprecated IPv4-compatible ::a.b.c.d, Teredo
+    2001::/32, 6to4 2002::/16) are not unwrapped, so their /64 can cover many clients.
     """
     address = ipaddress.ip_address(ip)
     if isinstance(address, ipaddress.IPv6Address):

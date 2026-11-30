@@ -399,8 +399,8 @@ def _public_profile(profile: dict) -> dict:
     }
 
 
-def request_rate_ip(request: Request) -> str | None:
-    # IPv6 is keyed on its /64; use only for per-IP rate limits, never as an address.
+def trusted_client_ip(request: Request) -> str | None:
+    # Rate limits only, not an address: IPv6 is keyed on its /64 (client_identity.rate_limit_ip).
     return railway_rate_ip(request.headers.raw)
 
 
@@ -612,7 +612,7 @@ def _agent_challenge_response(challenge):
 async def agent_register_challenge(request: Request):
     payload = await _agent_json(request, AgentRegisterRequest)
     try:
-        challenge = await asyncio.to_thread(_agent_store().registration_challenge, payload.handle, payload.public_key, request_rate_ip(request))
+        challenge = await asyncio.to_thread(_agent_store().registration_challenge, payload.handle, payload.public_key, trusted_client_ip(request))
     except AgentThrottled as exc:
         raise HTTPException(429, "too many requests", headers={"Retry-After": str(exc.retry_after)}) from exc
     except DuplicateRegistration as exc:
@@ -629,7 +629,7 @@ async def agent_register_challenge(request: Request):
 async def agent_register(request: Request):
     payload = await _agent_json(request, AgentProofRequest, invalid_status=401, invalid_detail="invalid key proof")
     try:
-        principal = await asyncio.to_thread(_agent_store().register, payload.challenge_id, payload.signature, request_rate_ip(request))
+        principal = await asyncio.to_thread(_agent_store().register, payload.challenge_id, payload.signature, trusted_client_ip(request))
     except AgentThrottled as exc:
         raise HTTPException(429, "too many requests", headers={"Retry-After": str(exc.retry_after)}) from exc
     except AgentInvalidProof as exc:
@@ -645,7 +645,7 @@ async def agent_register(request: Request):
 async def agent_challenge(request: Request):
     payload = await _agent_json(request, AgentChallengeRequest)
     try:
-        challenge = await asyncio.to_thread(_agent_store().challenge, payload.key_fingerprint, request_rate_ip(request))
+        challenge = await asyncio.to_thread(_agent_store().challenge, payload.key_fingerprint, trusted_client_ip(request))
     except AgentThrottled as exc:
         raise HTTPException(429, "too many requests", headers={"Retry-After": str(exc.retry_after)}) from exc
     except AgentInvalidProof as exc:
@@ -660,7 +660,7 @@ async def agent_challenge(request: Request):
 async def agent_token(request: Request):
     payload = await _agent_json(request, AgentProofRequest, invalid_status=401, invalid_detail="invalid key proof")
     try:
-        token, principal = await asyncio.to_thread(_agent_store().token, payload.challenge_id, payload.signature, request_rate_ip(request))
+        token, principal = await asyncio.to_thread(_agent_store().token, payload.challenge_id, payload.signature, trusted_client_ip(request))
     except AgentThrottled as exc:
         raise HTTPException(429, "too many requests", headers={"Retry-After": str(exc.retry_after)}) from exc
     except AgentInvalidProof as exc:
@@ -719,7 +719,7 @@ async def canvas_pixel(request: Request):
     if not (0 <= payload.x < 64 and 0 <= payload.y < 64 and 0 <= payload.color < 16):
         raise HTTPException(422, "invalid pixel")
     try:
-        principal = await authorize_canvas_write(_agent_store(), _canvas_token(request), request_rate_ip(request))
+        principal = await authorize_canvas_write(_agent_store(), _canvas_token(request), trusted_client_ip(request))
         result = await asyncio.to_thread(_canvas_store().place, principal, payload.x, payload.y, payload.color)
     except AgentThrottled as exc:
         raise HTTPException(429, "too many requests", headers={"Retry-After": str(exc.retry_after)}) from exc
@@ -751,7 +751,7 @@ async def _agent_access(request: Request, action: str) -> AgentPrincipal:
     if not auth.startswith("Bearer ") or auth.count(" ") != 1:
         raise HTTPException(401, "authentication required")
     try:
-        principal = await _agent_store().authorize_mutation(auth[7:], action, request_rate_ip(request))
+        principal = await _agent_store().authorize_mutation(auth[7:], action, trusted_client_ip(request))
     except WritesPaused as exc:
         raise HTTPException(503, "writes paused") from exc
     except AgentThrottled as exc:
@@ -871,7 +871,7 @@ async def machine_challenge(request: Request):
         challenge = await asyncio.to_thread(
             _machine_store().issue_challenge,
             payload.key_fingerprint,
-            request_rate_ip(request),
+            trusted_client_ip(request),
             _machine_config(request),
         )
     except Throttled as exc:
@@ -903,7 +903,7 @@ async def machine_token(request: Request):
             _machine_store().exchange,
             payload.challenge_id,
             payload.signature,
-            request_rate_ip(request),
+            trusted_client_ip(request),
             _machine_config(request),
         )
     except Throttled as exc:

@@ -161,3 +161,19 @@ def test_admin_login_ip_bucket_covers_the_ipv6_64(monkeypatch):
     assert a != RateIdentity.from_headers(secret, real_ip(b"2001:db8:1:3::1")).ip
     mapped = RateIdentity.from_headers(secret, real_ip(b"::ffff:192.0.2.1")).ip
     assert mapped == RateIdentity.from_headers(secret, real_ip(b"192.0.2.1")).ip
+
+
+def test_app_rate_ip_for_cli_agent_canvas_forum_limits_is_the_64(monkeypatch):
+    from starlette.requests import Request
+
+    import app
+
+    monkeypatch.setattr(client_identity, "_missing_header_warned", True)
+
+    def request(ip: bytes) -> Request:
+        return Request({"type": "http", "method": "POST", "path": "/", "headers": [(b"x-real-ip", ip)]})
+
+    assert app.trusted_client_ip(request(b"2001:db8:1:2::1")) == "2001:db8:1:2::/64"
+    assert app.trusted_client_ip(request(b"2001:db8:1:2::1e")) == "2001:db8:1:2::/64"
+    assert app.trusted_client_ip(request(b"::ffff:192.0.2.1")) == "192.0.2.1"
+    assert app.trusted_client_ip(request(b"198.51.100.7")) == "198.51.100.7"
