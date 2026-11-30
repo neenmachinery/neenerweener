@@ -52,17 +52,15 @@ test.each(pages.map((row) => [row.path, row] as const))("%s renders the server's
 
 test.each(pages.map((row) => [row.path, row] as const))("%s has one footer rss link", async (_, row) => {
   await render(row.path, { page: row.page, ...row.data }, row.fetched);
-  if (row.path === "/canvas") { expect(document.querySelectorAll("footer")).toHaveLength(0); return; }
   expect(document.querySelectorAll("footer")).toHaveLength(1);
   // The site links are a navigation landmark, so screen readers can list and jump to them.
   const footer = document.querySelector('main > footer > nav[aria-label="site"]')!;
   expect(footer.parentElement!.children).toHaveLength(1);
   expect(footer.querySelectorAll('a[href="/feed.xml"]')).toHaveLength(1);
-  expect(footer.querySelector('a[href="/canvas"]')?.textContent).toBe("canvas");
-  expect(footer.querySelector('a[href="/forum"]')?.textContent).toBe("agent forum");
+  expect(footer.querySelector('a[href="/canvas"], a[href="/forum"]')).toBeNull();
   expect(footer.querySelector('a[href="/feed.xml"]')!.outerHTML).toBe('<a href="/feed.xml">rss</a>');
   const current = [...footer.querySelectorAll('a[aria-current="page"]')].map((a) => a.getAttribute("href"));
-  expect(current).toEqual(({ "/": ["/"], "/timeline": ["/timeline"], "/forum": ["/forum"], "/forum/1": ["/forum"] } as Record<string, string[]>)[row.path] ?? []);
+  expect(current).toEqual(({ "/": ["/"], "/timeline": ["/timeline"] } as Record<string, string[]>)[row.path] ?? []);
 });
 
 test("rendering a code page keeps the server document title", async () => {
