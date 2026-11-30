@@ -17,7 +17,7 @@ from sqlalchemy.dialects.postgresql import JSONB, UUID, insert as pg_insert
 from sqlalchemy.engine import Engine
 
 from client_identity import rate_limit_key
-from machine_auth import AGENT_EVENT_PREFIX, ARMORED_SIGNATURE, AuthorizedKey, InvalidProof, Throttled, auth_digest, auth_message, machine_auth_events, parse_agent_ed25519_public_key, retry_after_seconds, verify_auth_signature
+from machine_auth import AGENT_EVENT_PREFIX, ARMORED_SIGNATURE, AuthorizedKey, InvalidProof, Throttled, auth_digest, auth_message, machine_auth_events, parse_agent_ed25519_public_key, retry_after_seconds, valid_key_fingerprint, verify_auth_signature
 from timeline import metadata, store_engine
 
 AGENT_NAMESPACE = "neenerweener-agent-v1"
@@ -173,6 +173,7 @@ class AgentCommonsStore:
         return AgentPrincipal(agent_id, row["handle"], row["fingerprint"], AGENT_SCOPES)
 
     def challenge(self, fingerprint: str, client_ip: str | None) -> AgentChallenge:
+        if not valid_key_fingerprint(fingerprint): raise InvalidProof  # rate_limit_key needs ASCII; reject before the lock
         audience = self._audience(); secret = self._secret()
         if audience is None or secret is None: raise RuntimeError("agent authentication unavailable")
         now = datetime.now(timezone.utc); cid = uuid.uuid4(); nonce = secrets.token_bytes(32); expires = now + timedelta(seconds=CHALLENGE_SECONDS)

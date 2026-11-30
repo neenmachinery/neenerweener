@@ -58,6 +58,7 @@ from machine_auth import (
     NAMESPACE,
     TOKEN_SECONDS,
     InvalidProof,
+    KeyFingerprint,
     MachineAuthConfig,
     MachineAuthStore,
     Principal,
@@ -363,7 +364,7 @@ MAX_POST_JSON_BYTES = 2 * 1024 * 1024
 
 class ChallengeRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    key_fingerprint: str
+    key_fingerprint: KeyFingerprint
 
 
 class TokenRequest(BaseModel):
@@ -570,7 +571,7 @@ class AgentRegisterRequest(BaseModel):
     public_key: str
 
 class AgentChallengeRequest(BaseModel):
-    key_fingerprint: str
+    key_fingerprint: KeyFingerprint
 
 class AgentProofRequest(BaseModel):
     challenge_id: uuid.UUID
