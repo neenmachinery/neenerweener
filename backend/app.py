@@ -1009,10 +1009,11 @@ def admin_login(
         raise HTTPException(401, "invalid credentials")
     try:
         # Count the attempt as a failure before argon2, so parallel guesses cannot all pass the check; success clears it.
-        retry = auth_store.record_failure(identity)
-        if retry is not None:
-            raise HTTPException(429, "too many login attempts", headers={"Retry-After": str(retry)})
+        reservation = auth_store.reserve_failure(identity)
+        if reservation.retry_after is not None:
+            raise HTTPException(429, "too many login attempts", headers={"Retry-After": str(reservation.retry_after)})
         if not _LOGIN_VERIFY_SLOTS.acquire(timeout=LOGIN_VERIFY_WAIT_SECONDS):
+            auth_store.refund_failure(reservation)  # no password was tried
             raise HTTPException(429, "too many login attempts", headers={"Retry-After": "1"})
         try:
             verified = verify_password(payload.password, config.password_hash)
