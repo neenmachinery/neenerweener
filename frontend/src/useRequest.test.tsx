@@ -73,7 +73,10 @@ test("a current submit call whose fn rejects clears busy, and the next run calls
   const probe: { busy?: boolean } = {};
   const run = mount("submit", probe);
   const d = deferred();
-  const call = run()(() => d.promise);
+  let call!: Promise<string>;
+  act(() => {
+    call = run()(() => d.promise);
+  });
   expect(probe.busy).toBe(true);
   d.reject(new Error("chunk load failed"));
   await act(async () => await expect(call).rejects.toThrow("chunk load failed"));
