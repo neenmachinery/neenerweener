@@ -2396,12 +2396,12 @@ article :is(h2, h3, h4, h5, h6) .anchor:focus-visible {
 
 /* public post annotations: a css-only sidenote rail with a native narrow fallback */
 .ann mark { background: none; color: inherit; text-decoration: underline 2px var(--line-strong); text-underline-offset: .25em; }
-.ann:is(:hover, :focus-within, :has(:is(:target, .is-target))) mark,
-.ann:is(:hover, :focus-within, :has(:is(:target, .is-target))) .sidenote { background: var(--tint-current); color: var(--fg); border-radius: 2px; text-decoration-color: var(--accent); }
+.ann:is(:hover, :focus-within, :has(:is(:target, .target))) mark,
+.ann:is(:hover, :focus-within, :has(:is(:target, .target))) .sidenote { background: var(--tint-current); color: var(--fg); border-radius: 2px; text-decoration-color: var(--accent); }
 .ann-ref-wide { color: var(--muted); }
 .ann-ref-wide a { color: inherit; text-decoration: none; font-variant-numeric: tabular-nums; padding: 0 .15em; }
 .ann-ref-narrow { display: none; }
-.ann:is(:hover, :focus-within, :has(:is(:target, .is-target))) .ann-ref-wide { color: var(--accent); font-weight: 600; }
+.ann:is(:hover, :focus-within, :has(:is(:target, .target))) .ann-ref-wide { color: var(--accent); font-weight: 600; }
 .ann sup { font-size: .75em; line-height: 0; }
 .sidenote { display: none; white-space: pre-wrap; }
 .ann-note { margin: .5rem 0; padding: .667rem .8rem; border-radius: 6px; background: var(--tint-current); color: var(--muted); font-size: .9em; line-height: 1.55; white-space: pre-wrap; }

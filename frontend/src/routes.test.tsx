@@ -124,7 +124,7 @@ const annotated = {
 };
 
 // createRoot replaced the server nodes the browser matched to the fragment, so without PostPage redoing it there is
-// no .is-target, the <details> stays closed and nothing scrolls. jsdom has no scrollIntoView, so it is stubbed.
+// no .target, the <details> stays closed and nothing scrolls. jsdom has no scrollIntoView, so it is stubbed.
 test.each([
   ["#note-3", "#note-3"],
   ["#ann-3", "#ann-3"],
@@ -134,7 +134,7 @@ test.each([
   Element.prototype.scrollIntoView = scroll;
   try {
     await render(`/posts/hello${hash}`, annotated);
-    expect([...document.querySelectorAll(".is-target")].map((el) => "#" + el.id)).toEqual([selector]);
+    expect([...document.querySelectorAll(".target")].map((el) => "#" + el.id)).toEqual([selector]);
     expect(scroll.mock.contexts).toContain(document.querySelector(selector));
   } finally {
     delete (Element.prototype as { scrollIntoView?: unknown }).scrollIntoView;
@@ -155,31 +155,36 @@ test("a post fragment that names nothing in the post marks nothing", async () =>
   Element.prototype.scrollIntoView = vi.fn();
   try {
     await render("/posts/hello#nowhere", annotated);
-    expect(document.querySelector(".is-target")).toBeNull();
+    expect(document.querySelector(".target")).toBeNull();
     expect(document.querySelector<HTMLDetailsElement>("#note-3-narrow")!.open).toBe(false);
   } finally {
     delete (Element.prototype as { scrollIntoView?: unknown }).scrollIntoView;
   }
 });
 
-test("a hash change moves the target mark off the loaded fragment", async () => {
-  Element.prototype.scrollIntoView = vi.fn();
+test("a hash change moves the target mark off the loaded fragment without scrolling", async () => {
+  const scroll = vi.fn();
+  Element.prototype.scrollIntoView = scroll;
   try {
     await render("/posts/hello#note-3", annotated);
+    const scrolls = scroll.mock.calls.length;
+    expect(scrolls).toBeGreaterThan(0);
     history.replaceState(null, "", "/posts/hello#note-3-narrow");
     act(() => {
       dispatchEvent(new HashChangeEvent("hashchange"));
     });
-    expect([...document.querySelectorAll(".is-target")].map((el) => el.id)).toEqual(["note-3-narrow"]);
+    expect([...document.querySelectorAll(".target")].map((el) => el.id)).toEqual(["note-3-narrow"]);
+    // The browser scrolls to a new fragment itself.
+    expect(scroll).toHaveBeenCalledTimes(scrolls);
   } finally {
     delete (Element.prototype as { scrollIntoView?: unknown }).scrollIntoView;
   }
 });
 
-test("the annotation highlight treats .is-target as :target", async () => {
+test("the annotation highlight treats .target as :target", async () => {
   const fs = "node:fs";
   const css: string = (await import(/* @vite-ignore */ fs)).readFileSync("src/index.css", "utf8");
   const rules = css.split("\n").filter((line) => line.startsWith(".ann:is("));
   expect(rules.length).toBeGreaterThan(0);
-  for (const rule of rules) expect(rule).toContain(":has(:is(:target, .is-target))");
+  for (const rule of rules) expect(rule).toContain(":has(:is(:target, .target))");
 });
