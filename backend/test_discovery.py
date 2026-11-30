@@ -55,10 +55,6 @@ def test_discovery_routes_are_available(tmp_path, monkeypatch):
         def list(self, before, limit):
             return []
     monkeypatch.setattr(app, "timeline_store", EmptyStore(), raising=False)
-    class EmptyForumStore:
-        def list_threads(self, before, limit):
-            return []
-    monkeypatch.setattr(app, "forum_store", EmptyForumStore(), raising=False)
     monkeypatch.setenv("SHOW_DRAFTS", "1")
     monkeypatch.setenv("CANONICAL_ORIGIN", "https://www.neenerweener.ca")
 
@@ -107,21 +103,17 @@ def test_discovery_routes_are_available(tmp_path, monkeypatch):
     assert [u.findtext("{http://www.sitemaps.org/schemas/sitemap/0.9}loc") for u in urls] == [
         "https://www.neenerweener.ca/",
         "https://www.neenerweener.ca/timeline",
-        "https://www.neenerweener.ca/canvas",
-        "https://www.neenerweener.ca/forum",
         "https://www.neenerweener.ca/posts/special",
         "https://www.neenerweener.ca/posts/older",
         "https://www.neenerweener.ca/code/public-project",
     ]
     locs = [u.findtext("{http://www.sitemaps.org/schemas/sitemap/0.9}loc") for u in urls]
     assert locs.count("https://www.neenerweener.ca/timeline") == 1
-    assert all(path not in loc for path in ("/now", "/admin", "/api/", "/feed.xml", "/robots.txt") for loc in locs)
+    assert all(path not in loc for path in ("/now", "/admin", "/api/", "/feed.xml", "/robots.txt", "/canvas", "/forum") for loc in locs)
     assert urls[1].findtext("{http://www.sitemaps.org/schemas/sitemap/0.9}lastmod") is None
-    assert urls[4].findtext("{http://www.sitemaps.org/schemas/sitemap/0.9}lastmod") == "2026-03-28"
+    assert urls[2].findtext("{http://www.sitemaps.org/schemas/sitemap/0.9}lastmod") == "2026-03-28"
     for url in urls:
         loc = url.findtext("{http://www.sitemaps.org/schemas/sitemap/0.9}loc")
-        if urlsplit(loc).path == "/forum":
-            continue
         assert client.get(urlsplit(loc).path).status_code == 200
     sitemap_head = client.head("/sitemap.xml")
     assert sitemap_head.status_code == 200
@@ -162,6 +154,7 @@ def test_feed_no_excerpt_entry_is_rendered_html(tmp_path, monkeypatch):
     assert 'href="https://www.neenerweener.ca/posts/source#sec"' in html
     assert "](" not in html
     assert 'class="anchor"' not in html
+    assert "data-annotation-block" not in html
 
 
 def test_feed_excerpt_entry_unchanged(tmp_path, monkeypatch):
@@ -231,10 +224,6 @@ def test_sitemap_locs_resolve(tmp_path, monkeypatch):
     monkeypatch.setattr(app, "POSTS_DIR", posts)
     monkeypatch.setattr(code_browser, "CODE_DIR", code)
     monkeypatch.setenv("CANONICAL_ORIGIN", "https://www.neenerweener.ca")
-    class EmptyForumStore:
-        def list_threads(self, before, limit):
-            return []
-    monkeypatch.setattr(app, "forum_store", EmptyForumStore(), raising=False)
 
     class EmptyStore:
         def list(self, before, limit):
@@ -246,8 +235,6 @@ def test_sitemap_locs_resolve(tmp_path, monkeypatch):
     locs = root.findall("{http://www.sitemaps.org/schemas/sitemap/0.9}url/{http://www.sitemaps.org/schemas/sitemap/0.9}loc")
 
     for loc in locs:
-        if urlsplit(loc.text).path == "/forum":
-            continue
         response = client.get(urlsplit(loc.text).path, follow_redirects=False)
         assert response.status_code == 200
 
@@ -276,3 +263,21 @@ def test_sitemap_without_code_dir(tmp_path, monkeypatch):
     assert "/code/" not in sitemap.text
     assert client.get("/api/code/demo").status_code == 404
     assert client.get("/code-raw/demo/a.py").status_code == 404
+
+
+def test_sitemap_skips_symlinked_projects(tmp_path, monkeypatch):
+    (tmp_path / "posts").mkdir()
+    code = tmp_path / "code"
+    (code / "real").mkdir(parents=True)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (code / "linkproj").symlink_to(outside)
+    (code / "inner").symlink_to(code / "real")
+    monkeypatch.setattr(app, "POSTS_DIR", tmp_path / "posts")
+    monkeypatch.setattr(code_browser, "CODE_DIR", code)
+    monkeypatch.setenv("CANONICAL_ORIGIN", "https://www.neenerweener.ca")
+    client = TestClient(app.app, raise_server_exceptions=False)
+    sitemap = client.get("/sitemap.xml")
+    assert sitemap.status_code == 200
+    assert "/code/real<" in sitemap.text
+    assert "linkproj" not in sitemap.text and "/code/inner" not in sitemap.text
