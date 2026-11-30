@@ -475,35 +475,42 @@ def test_media_sweeper_runs_every_interval_survives_errors_and_stops():
     assert calls[0] == ("assets", "store", False)
 
 
-def test_media_sweeper_waits_before_the_first_run_and_stop_ends_a_slow_run():
+def test_media_sweeper_waits_before_the_first_run_and_joins_the_worker_on_stop():
     started, release = threading.Event(), threading.Event()
+    stopped = []
 
     def slow_run(_assets, _store, stopping):
         started.set()
-        release.wait(5)
+        stopped.append(release.wait(30) and stopping())
 
     async def scenario():
         idle = MediaSweeper(None, None, first_delay=60, run=slow_run)
         idle.start()
         await asyncio.sleep(0.02)
-        await idle.stop()
+        await asyncio.wait_for(idle.stop(), 10)
         assert not started.is_set(), "nothing runs before the first delay"
 
         busy = MediaSweeper(None, None, first_delay=0, run=slow_run)
         busy.start()
-        while not started.is_set():
-            await asyncio.sleep(0.01)
-        begun = time.monotonic()
+        worker = busy._task
+        shutdown = None
         try:
-            await busy.stop(timeout=0.05)
-            return time.monotonic() - begun
+            assert await asyncio.wait_for(asyncio.to_thread(started.wait, 10), 10), "worker did not start"
+            shutdown = asyncio.create_task(busy.stop())
+            # Wait past the old 10 s cutoff without cancelling the shutdown task.
+            done, _ = await asyncio.wait({shutdown}, timeout=12)
+            assert not done, "stop returned while the worker was still running"
+            release.set()
+            await asyncio.wait_for(shutdown, 10)
+            assert stopped == [True], "stop signals the worker and waits for it to finish"
         finally:
-            release.set()  # before asyncio.run waits for the worker thread
+            release.set()
+            tasks = [task for task in (worker, shutdown) if task is not None]
+            for task in tasks:
+                task.cancel()
+            await asyncio.wait_for(asyncio.gather(*tasks, return_exceptions=True), 10)
 
-    try:
-        assert asyncio.run(scenario()) < 2, "stop gives up on a stuck run after its timeout"
-    finally:
-        release.set()
+    asyncio.run(scenario())
 
 
 def test_lifespan_starts_the_sweeper_only_with_media_and_a_database(monkeypatch):

@@ -24,7 +24,6 @@ SWEEP_LIMIT = 20
 SWEEP_MAX_BATCHES = 10  # per periodic run, so a stuck bucket cannot keep one run going forever
 SWEEP_INTERVAL_SECONDS = 600
 SWEEP_FIRST_DELAY_SECONDS = 60
-SWEEP_STOP_TIMEOUT_SECONDS = 10
 FORMATS = ("JPEG", "PNG", "WEBP")
 VARIANTS = ("lg", "sm")
 CONTENT_TYPE = "image/webp"
@@ -277,7 +276,7 @@ class MediaSweeper:
         self.assets, self.store = assets, store
         self.interval, self.first_delay, self.run = interval, first_delay, run
         self._wake = asyncio.Event()
-        self._stopping = threading.Event()  # read by the worker thread between batches
+        self._stopping = threading.Event()  # read by the worker thread between assets and batches
         self._task: asyncio.Task | None = None
 
     def start(self) -> None:
@@ -285,7 +284,7 @@ class MediaSweeper:
 
     async def _loop(self) -> None:
         delay = self.first_delay
-        while True:
+        while not self._stopping.is_set():
             try:
                 await asyncio.wait_for(self._wake.wait(), delay)
                 return
@@ -297,18 +296,11 @@ class MediaSweeper:
             except Exception as exc:
                 logger.warning("media.sweep.unavailable: %s", type(exc).__name__)
 
-    async def stop(self, timeout: float = SWEEP_STOP_TIMEOUT_SECONDS) -> None:
-        """Let an in-flight batch finish (up to timeout), then end the loop."""
+    async def stop(self) -> None:
+        """Signal stop between assets or batches and wait for the worker to return."""
         if self._task is None:
             return
         self._stopping.set()
         self._wake.set()
-        try:
-            await asyncio.wait_for(asyncio.shield(self._task), timeout)
-        except TimeoutError:
-            self._task.cancel()
-            try:
-                await self._task
-            except asyncio.CancelledError:
-                pass
+        await self._task  # The caller must not close the stores while the worker is using them.
         self._task = None
