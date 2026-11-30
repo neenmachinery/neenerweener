@@ -2,6 +2,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import threading
 import time
 import uuid
@@ -263,9 +264,12 @@ def get_profile():
         raise HTTPException(503, "profile unavailable") from exc
 
 
+MAX_BIGINT = 2**63 - 1  # Postgres BIGINT; ids above it can only fail in the database
+
+
 @app.api_route("/api/timeline", methods=["GET", "HEAD"])
 def list_timeline(
-    before: int | None = Query(default=None, gt=0),
+    before: int | None = Query(default=None, gt=0, le=MAX_BIGINT),
     limit: int = Query(default=20, ge=1, le=20),
 ):
     if timeline_store is None:
@@ -1727,7 +1731,9 @@ def home_page(request: Request) -> tuple[dict, dict, str, int]:
     except HTTPException:
         # The post DB is down: list the file posts only, with a 503 so crawlers know it is temporary.
         posts, status_code = _list_posts_data(catalog=PostCatalog(post_catalog.file_loader)), 503
-    return {"/api/posts": posts}, {"title": "neenerweener"}, home_markup(posts, request.query_params.get("tag")), status_code
+    # Same as the client's URLSearchParams.get("tag"): the first value, used as is; an empty tag means no filter.
+    tag = next(iter(request.query_params.getlist("tag")), None) or None
+    return {"/api/posts": posts}, {"title": "neenerweener"}, home_markup(posts, tag), status_code
 
 
 def timeline_page_data(request: Request) -> tuple[dict, dict, str, int]:
@@ -1744,7 +1750,8 @@ def timeline_before(request: Request) -> int | None:
     values = request.query_params.getlist("before")
     if not values:
         return None
-    if len(values) != 1 or not values[0].isdigit() or int(values[0]) <= 0:
+    # ASCII digits only: str.isdigit() also accepts "²" and "١", which int() rejects or reads as other numbers.
+    if len(values) != 1 or not re.fullmatch(r"[1-9][0-9]{0,18}", values[0]) or int(values[0]) > MAX_BIGINT:
         raise HTTPException(400, "invalid timeline cursor")
     return int(values[0])
 
