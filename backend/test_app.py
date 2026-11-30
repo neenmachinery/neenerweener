@@ -515,6 +515,58 @@ def test_code_raw_head(code_dir):
         assert head.headers["content-security-policy"] == "sandbox"
 
 
+@pytest.mark.parametrize(
+    "name, body, expected",
+    [
+        ("evil.js", b"alert(document.domain)\n", "text/plain; charset=utf-8"),
+        ("page.html", b"<script>alert(1)</script>\n", "text/plain; charset=utf-8"),
+        ("style.css", b"body{}\n", "text/plain; charset=utf-8"),
+        ("main.py", b"x = 1\n", "text/plain; charset=utf-8"),
+        ("pic.svg", b'<svg xmlns="http://www.w3.org/2000/svg"/>', "image/svg+xml"),
+        ("pic.PNG", PNG, "image/png"),
+        ("pic.jpeg", b"\xff\xd8\xff", "image/jpeg"),
+        ("pic.gif", b"GIF89a", "image/gif"),
+        ("pic.webp", b"RIFF\x00\x00\x00\x00WEBP", "image/webp"),
+        ("pic.avif", b"\x00\x00\x00\x1cftypavif", "image/avif"),
+        ("favicon.ico", b"\x00\x00\x01\x00", "image/x-icon"),
+        ("data.bin", b"\xff\xfe\x00", "application/octet-stream"),
+        ("labels.html", b"\x00\x00<script>", "application/octet-stream"),  # NUL: binary even if it decodes
+    ],
+)
+def test_code_raw_serves_only_images_with_their_own_type(code_dir, name, body, expected):
+    (code_dir / "demo" / name).write_bytes(body)
+    c = TestClient(app.app)
+    for response in (c.get(f"/code-raw/demo/{name}"), c.head(f"/code-raw/demo/{name}")):
+        assert response.status_code == 200
+        assert response.headers["content-type"] == expected
+        assert response.headers["x-content-type-options"] == "nosniff"
+        assert response.headers["content-security-policy"] == "sandbox"
+    assert c.get(f"/code-raw/demo/{name}").content == body
+
+
+def test_code_raw_symlinked_project_is_not_served(code_dir, tmp_path):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "secret.txt").write_text("outside secret")
+    (outside / "README.md").write_text("# outside\n")
+    (code_dir / "linkproj").symlink_to(outside)
+    (code_dir / "inner").symlink_to(code_dir / "demo")  # a link to a real project is still a link
+    c = TestClient(app.app)
+    for path in [
+        "/code-raw/linkproj/secret.txt",
+        "/api/code/linkproj",
+        "/api/code/linkproj/file/secret.txt",
+        "/code/linkproj",
+        "/code/linkproj/secret.txt",
+        "/code-raw/inner/main.py",
+        "/api/code/inner",
+    ]:
+        r = c.get(path)
+        assert r.status_code == 404, path
+        assert "outside secret" not in r.text, path
+    assert code_browser.project_names() == ["demo"]
+
+
 def test_readme_markdown_headings_are_demoted_with_source_classes(code_dir):
     readme = code_dir / "demo" / "README.md"
     readme.write_text("# one\n\n## two\n\n### three\n\n#### four\n\n##### five\n\n###### six\n")
