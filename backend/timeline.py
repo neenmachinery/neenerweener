@@ -157,6 +157,13 @@ def store_engine(database_url: str) -> Engine:
         connect_args={
             "connect_timeout": CONNECT_TIMEOUT_SECONDS,
             "options": f"-c statement_timeout={STATEMENT_TIMEOUT_MS}",
+            # TCP keepalives detect a peer that vanished mid-query (half-open socket) in about
+            # idle + interval * count = 25 s instead of the OS default of hours. libpq ignores
+            # them where the platform lacks the socket options.
+            "keepalives": 1,
+            "keepalives_idle": 10,
+            "keepalives_interval": 5,
+            "keepalives_count": 3,
         },
     )
 

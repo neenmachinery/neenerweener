@@ -29,6 +29,7 @@ from canvas import CanvasStore, authorize_canvas_write, png_bytes, snapshot_payl
 from annotations import Annotation, AnnotationStore, AnnotationStoreProtocol, Resolution, Selector, render_file_post, render_with_annotations, resolve, selector_from_dom
 from forum import ForumStore, validate_answer
 from moderation import ModerationStore
+import operations
 from operations import check_readiness, configure_logging, load_schema_heads
 from page_markup import fill_index, home_markup, not_found_page, post_markup, site_footer, summary, timeline_markup
 import post_images
@@ -53,7 +54,7 @@ from auth import (
     valid_csrf,
     verify_password,
 )
-from client_identity import railway_client_ip
+from client_identity import railway_rate_ip
 import csp_report
 from cache import cache_control, etag_response
 from machine_auth import (
@@ -418,7 +419,8 @@ def _public_profile(profile: dict) -> dict:
 
 
 def trusted_client_ip(request: Request) -> str | None:
-    return railway_client_ip(request.headers.raw)
+    # Rate limits only, not an address: IPv6 is keyed on its /64 (client_identity.rate_limit_ip).
+    return railway_rate_ip(request.headers.raw)
 
 
 def _admin_config() -> AdminConfig:
@@ -1008,10 +1010,11 @@ def admin_login(
         raise HTTPException(401, "invalid credentials")
     try:
         # Count the attempt as a failure before argon2, so parallel guesses cannot all pass the check; success clears it.
-        retry = auth_store.record_failure(identity)
-        if retry is not None:
-            raise HTTPException(429, "too many login attempts", headers={"Retry-After": str(retry)})
+        reservation = auth_store.reserve_failure(identity)
+        if reservation.retry_after is not None:
+            raise HTTPException(429, "too many login attempts", headers={"Retry-After": str(reservation.retry_after)})
         if not _LOGIN_VERIFY_SLOTS.acquire(timeout=LOGIN_VERIFY_WAIT_SECONDS):
+            auth_store.refund_failure(reservation)  # no password was tried
             raise HTTPException(429, "too many login attempts", headers={"Retry-After": "1"})
         try:
             verified = verify_password(payload.password, config.password_hash)
@@ -1427,8 +1430,10 @@ async def readyz(request: Request):
     if request.app.state.media_config.partial:
         return JSONResponse({"status": "not_ready", "reason": "media configuration invalid"}, status_code=503)
     try:
-        conflicts = await asyncio.to_thread(post_catalog.conflict_details)
-    except CatalogUnavailable:
+        conflicts = await asyncio.wait_for(
+            asyncio.to_thread(post_catalog.conflict_details), timeout=operations.READINESS_TIMEOUT_SECONDS
+        )
+    except (CatalogUnavailable, TimeoutError):
         return JSONResponse({"status": "not_ready", "reason": "post catalog unavailable"}, status_code=503)
     if conflicts:
         logger.warning("post catalog conflict: %s", "; ".join(describe_conflict(conflict) for conflict in conflicts))
