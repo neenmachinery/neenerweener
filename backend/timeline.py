@@ -311,7 +311,7 @@ class TimelineStore:
                     select(media_sweep_claims.c.asset_id)
                     .join(media_assets, media_assets.c.id == media_sweep_claims.c.asset_id)
                     .order_by(media_sweep_claims.c.claimed_at, media_sweep_claims.c.asset_id)
-                    .limit(limit // 2)
+                    .limit(max(1, limit // 2))
                 ).scalars()
             )
             if claimed:

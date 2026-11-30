@@ -220,14 +220,19 @@ def store_image(assets: MediaAssets, store: MediaStore, image: ProcessedImage) -
     return asset_id
 
 
-def sweep(assets: MediaAssets, store: MediaStore) -> tuple[int, int]:
+def sweep(
+    assets: MediaAssets, store: MediaStore, stopping: Callable[[], bool] = lambda: False
+) -> tuple[int, int]:
     """Remove a bounded batch of expired assets: objects first, then the row.
 
-    Returns (selected, removed).
+    Returns (selected, removed). Stops between assets once `stopping()` is true; the
+    unprocessed assets keep their claims and a later sweep retries them.
     """
     selected = assets.expired_media_assets(SWEEP_LIMIT)
     removed = 0
     for asset_id in selected:
+        if stopping():
+            break
         try:
             for variant in VARIANTS:
                 store.delete(media_key(asset_id, variant))
@@ -245,14 +250,14 @@ def sweep_backlog(
     max_batches: int = SWEEP_MAX_BATCHES,
     stopping: Callable[[], bool] = lambda: False,
 ) -> int:
-    """Sweep batches while they come back full and make progress, up to max_batches. Returns assets removed."""
+    """Sweep batches while they make progress, up to max_batches. Returns assets removed."""
     total = 0
     for _ in range(max_batches):
         if stopping():
             break
-        selected, removed = sweep(assets, store)
+        _selected, removed = sweep(assets, store, stopping)
         total += removed
-        if selected < SWEEP_LIMIT or removed == 0:
+        if removed == 0:  # an empty batch, or every delete failed
             break
     return total
 

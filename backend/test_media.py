@@ -395,7 +395,7 @@ class ExpiredAssets(FakeAssets):
 def test_sweep_backlog_drains_full_batches_up_to_the_cap():
     assets = ExpiredAssets(2 * SWEEP_LIMIT + 3)
     assert sweep_backlog(assets, MemoryMediaStore()) == 2 * SWEEP_LIMIT + 3
-    assert assets.batches == [SWEEP_LIMIT, SWEEP_LIMIT, 3] and assets.rows == {}
+    assert assets.batches == [SWEEP_LIMIT, SWEEP_LIMIT, 3, 0] and assets.rows == {}
 
     assets = ExpiredAssets(5 * SWEEP_LIMIT)
     assert sweep_backlog(assets, MemoryMediaStore(), max_batches=2) == 2 * SWEEP_LIMIT
@@ -404,6 +404,31 @@ def test_sweep_backlog_drains_full_batches_up_to_the_cap():
     assets = ExpiredAssets(5 * SWEEP_LIMIT)
     assert sweep_backlog(assets, MemoryMediaStore(), stopping=lambda: True) == 0
     assert assets.batches == [], "shutdown stops the run between batches"
+
+
+def test_sweep_backlog_keeps_going_through_short_batches_that_make_progress():
+    class RetriesOnly(ExpiredAssets):
+        def expired_media_assets(self, limit):
+            return super().expired_media_assets(limit // 2)  # as after an outage: only retried claims come back
+
+    assets = RetriesOnly(3 * SWEEP_LIMIT)
+    assert sweep_backlog(assets, MemoryMediaStore(), max_batches=4) == 2 * SWEEP_LIMIT
+    assert assets.batches == [SWEEP_LIMIT // 2] * 4, "a short batch that removed something does not end the run"
+
+
+def test_sweep_stops_between_assets_once_stopping():
+    assets = ExpiredAssets(SWEEP_LIMIT)
+    store = MemoryMediaStore()
+    deleted = []
+    original_delete = store.delete
+
+    def delete(key):
+        deleted.append(key)
+        original_delete(key)
+
+    store.delete = delete
+    assert sweep(assets, store, stopping=lambda: len(deleted) >= 4) == (SWEEP_LIMIT, 2)
+    assert len(deleted) == 4 and len(assets.rows) == SWEEP_LIMIT - 2
 
 
 def test_sweep_backlog_stops_when_a_full_batch_makes_no_progress(caplog):
@@ -469,8 +494,11 @@ def test_media_sweeper_waits_before_the_first_run_and_stop_ends_a_slow_run():
         while not started.is_set():
             await asyncio.sleep(0.01)
         begun = time.monotonic()
-        await busy.stop(timeout=0.05)
-        return time.monotonic() - begun
+        try:
+            await busy.stop(timeout=0.05)
+            return time.monotonic() - begun
+        finally:
+            release.set()  # before asyncio.run waits for the worker thread
 
     try:
         assert asyncio.run(scenario()) < 2, "stop gives up on a stuck run after its timeout"
