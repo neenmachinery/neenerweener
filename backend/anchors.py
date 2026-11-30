@@ -48,5 +48,6 @@ def add_heading_anchors(state) -> None:
         anchor_open.attrs = {"class": "anchor", "href": f"#{slug}", "aria-label": "link to section"}
         anchor_text = Token("text", "", 0)
         anchor_text.content = "#"
+        anchor_text.meta["heading_permalink"] = True
         anchor_close = Token("link_close", "a", -1)
         inline.children = [*(inline.children or []), anchor_open, anchor_text, anchor_close]
