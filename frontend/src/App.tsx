@@ -2,6 +2,7 @@ import { type ComponentType, type MouseEvent, type ReactNode, lazy, Suspense, us
 // Types only: the admin code itself stays out of the public chunk.
 import type { EntryRow, Send } from "./EntryEditor";
 import { fetchWithSignal } from "./request";
+import { type Copier, copier } from "./copier";
 import type { Entry, Media, Profile, Timeline } from "./timelineTypes";
 import { compact, full } from "./time";
 export { compact, full } from "./time";
@@ -565,9 +566,9 @@ function PostList() {
 function PostPage({ slug }: { slug: string }) {
   const { data, error } = useApi<Post>(`/api/posts/${slug}`);
   const body = useRef<HTMLDivElement>(null);
-  // The copy buttons' reset timers; the buttons outlive one run of the effect below, so they share this list.
-  const copyTimers = useRef<number[]>([]);
-  useEffect(() => () => copyTimers.current.forEach(clearTimeout), []);
+  // The copy buttons' copiers; the buttons outlive one run of the effect below, so they share this list.
+  const copiers = useRef<Copier[]>([]);
+  useEffect(() => () => copiers.current.forEach((c) => c.stop()), []);
   useEffect(() => {
     if (!data) return;
     const diagrams = body.current?.querySelectorAll<HTMLElement>("pre.mermaid");
@@ -582,7 +583,7 @@ function PostPage({ slug }: { slug: string }) {
         mermaid.run({ nodes: diagrams });
       });
     }
-    body.current?.querySelectorAll("pre:not(.mermaid)").forEach((pre) => addCopyButton(pre, copyTimers.current));
+    body.current?.querySelectorAll("pre:not(.mermaid)").forEach((pre) => addCopyButton(pre, copiers.current));
     const math = body.current?.querySelectorAll<HTMLElement>(".math");
     if (math?.length) {
       // KaTeX is large, so only posts with math load it and its CSS.
@@ -625,8 +626,8 @@ function PostPage({ slug }: { slug: string }) {
   );
 }
 
-// Wraps a post code block so a "copy" button can sit in its corner. Its reset timers go into `timers`.
-function addCopyButton(pre: Element, timers: number[]) {
+// Wraps a post code block so a "copy" button can sit in its corner. Its copier goes into `copiers`.
+function addCopyButton(pre: Element, copiers: Copier[]) {
   if (pre.parentElement?.classList.contains("pre-wrap")) return;
   const wrap = document.createElement("div");
   wrap.className = "pre-wrap";
@@ -636,12 +637,17 @@ function addCopyButton(pre: Element, timers: number[]) {
   button.type = "button";
   button.className = "copy";
   button.textContent = "copy";
-  button.onclick = () =>
-    navigator.clipboard.writeText(pre.textContent ?? "").then(() => {
-      button.textContent = "copied";
-      timers.push(window.setTimeout(() => (button.textContent = "copy"), 1500));
-    });
-  wrap.append(button);
+  // Announces "copied" to screen readers; present (empty) from the start so the change is read.
+  const status = document.createElement("span");
+  status.className = "sr-only";
+  status.setAttribute("role", "status");
+  const c = copier((copied) => {
+    button.textContent = copied ? "copied" : "copy";
+    status.textContent = copied ? "copied" : "";
+  });
+  copiers.push(c);
+  button.onclick = () => c.copy(pre.textContent ?? "");
+  wrap.append(button, status);
 }
 
 const href = (project: string, path: string) =>
@@ -814,8 +820,8 @@ function FileView({ project, path }: { project: string; path: string }) {
   const { data, error } = useApi<CodeFile>(`/api/code/${project}/file/${encoded}`);
   const hash = useHash();
   const [copied, setCopied] = useState(false);
-  const copiedTimer = useRef<number>(undefined);
-  useEffect(() => () => clearTimeout(copiedTimer.current), []);
+  const [fileCopier] = useState(() => copier(setCopied));
+  useEffect(() => () => fileCopier.stop(), [fileCopier]);
   const table = useRef<HTMLTableElement>(null);
   // Pygments wraps each line in a span, one per text line.
   const lines = data?.html?.split("\n").slice(0, -1);
@@ -827,13 +833,9 @@ function FileView({ project, path }: { project: string; path: string }) {
     return <p className="muted">file not found</p>;
   if (!data) return null;
   const raw = `/code-raw/${project}/${encoded}`;
-  const copy = () => {
+  const copyFile = () => {
     const text = [...(table.current?.querySelectorAll(".line") ?? [])].map((l) => l.textContent).join("\n");
-    navigator.clipboard.writeText(text + "\n").then(() => {
-      setCopied(true);
-      clearTimeout(copiedTimer.current);
-      copiedTimer.current = window.setTimeout(() => setCopied(false), 1500);
-    });
+    fileCopier.copy(text + "\n");
   };
   return (
     <section className="box file">
@@ -841,9 +843,14 @@ function FileView({ project, path }: { project: string; path: string }) {
         <span className="muted">{lines ? `${lines.length} lines` : path.split("/").pop()}</span>
         <span className="actions">
           {lines && (
-            <button type="button" onClick={copy}>
-              {copied ? "copied" : "copy"}
-            </button>
+            <>
+              <button type="button" onClick={copyFile}>
+                {copied ? "copied" : "copy"}
+              </button>
+              <span className="sr-only" role="status">
+                {copied ? "copied" : ""}
+              </span>
+            </>
           )}
           <a href={raw}>raw</a>
         </span>
