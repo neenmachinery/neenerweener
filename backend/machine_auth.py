@@ -558,8 +558,7 @@ class MachineAuthStore:
                     expires_at=expires_at,
                 )
             )
-            # Clear only this (client IP, fingerprint) bucket: a success from one IP must
-            # not reset other IPs' failures or the per-fingerprint cap they count toward.
+            # Clear only this (client IP, fingerprint) bucket; other pairs' failures must remain.
             clear_failures = (machine_auth_events.c.id == pending_failure_id) | and_(
                 machine_auth_events.c.ip_key.is_not_distinct_from(ip_key),
                 machine_auth_events.c.fingerprint_key == fingerprint_key,

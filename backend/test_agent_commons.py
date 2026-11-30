@@ -674,6 +674,25 @@ def test_well_formed_wrong_agent_signatures_still_count(agent_app):
         assert connection.execute(select(machine_auth_events).where(machine_auth_events.c.event == "agent_exchange")).all() != []
 
 
+def test_failed_agent_exchange_cleans_up_expired_events(agent_app):
+    client, store, private, public = agent_app
+    identity = register(client, private, public)
+    challenge = client.post("/api/agents/auth/challenge", json={"key_fingerprint": identity["fingerprint"]})
+    assert challenge.status_code == 201
+    expired = datetime.now(timezone.utc) - timedelta(days=2)
+    with store.engine.begin() as connection:
+        connection.execute(insert(machine_auth_events), [
+            {"event": "agent_exchange", "occurred_at": expired},
+            {"event": "agent_registration_exchange", "occurred_at": expired},
+        ])
+
+    response = client.post("/api/agents/auth/token", json={"challenge_id": challenge.json()["challenge_id"], "signature": WRONG_SIGNATURE})
+    assert response.status_code == 401
+    with store.engine.connect() as connection:
+        remaining = connection.execute(select(machine_auth_events.c.event).where(machine_auth_events.c.occurred_at == expired)).scalars().all()
+    assert remaining == [], "failed agent exchange must remove expired agent auth events"
+
+
 def test_throttled_registration_proof_returns_429(agent_app):
     client, store, private, public = agent_app
     client.headers["X-Real-IP"] = "198.51.100.10"

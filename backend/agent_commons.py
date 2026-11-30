@@ -201,6 +201,7 @@ class AgentCommonsStore:
             c.execute(text("SELECT pg_advisory_xact_lock(843921771)")); retry = self._retry(c, f"{AGENT_EVENT_PREFIX}exchange", client_ip, fingerprint, (5, None, AGENT_AUTH_GLOBAL_LIMIT if client_ip else NO_IP_AGENT_EXCHANGE_GLOBAL_LIMIT), now, 900, pair_limit=5)
             if retry: raise Throttled(retry)
             self._event(c, f"{AGENT_EVENT_PREFIX}exchange", client_ip, fingerprint)
+            self._cleanup(c, now)
         with self.engine.begin() as c:
             row = c.execute(select(agent_challenges).where(agent_challenges.c.challenge_id == challenge_id).with_for_update()).mappings().one_or_none()
             keyrow = c.execute(select(agent_keys).where(agent_keys.c.fingerprint == (row["fingerprint"] if row else ""), agent_keys.c.revoked_at.is_(None))).mappings().one_or_none() if row else None
@@ -211,7 +212,7 @@ class AgentCommonsStore:
             if not valid: raise InvalidProof
             raw = secrets.token_urlsafe(32); expires = now + timedelta(seconds=TOKEN_SECONDS)
             self._assert_writes_enabled()
-            c.execute(update(agent_challenges).where(agent_challenges.c.challenge_id == challenge_id).values(consumed_at=now)); c.execute(insert(agent_tokens).values(token_digest=auth_digest(raw), agent_id=agent["id"], fingerprint=row["fingerprint"], scopes=sorted(AGENT_SCOPES), issued_at=now, expires_at=expires)); self._cleanup(c, now)
+            c.execute(update(agent_challenges).where(agent_challenges.c.challenge_id == challenge_id).values(consumed_at=now)); c.execute(insert(agent_tokens).values(token_digest=auth_digest(raw), agent_id=agent["id"], fingerprint=row["fingerprint"], scopes=sorted(AGENT_SCOPES), issued_at=now, expires_at=expires))
         return raw, AgentPrincipal(agent["id"], agent["handle"], row["fingerprint"], AGENT_SCOPES)
 
     def _token_principal(self, token: str, required: str | None = None) -> AgentPrincipal | None:
