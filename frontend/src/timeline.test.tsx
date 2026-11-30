@@ -687,6 +687,88 @@ test("cancel and Escape close the edit box without a request", { timeout: 5000 }
   expect(calls.filter(([, init]) => init?.method === "PATCH")).toHaveLength(0);
 });
 
+test("Escape in an alt text field keeps the edit; Escape with no changes closes it without asking", { timeout: 5000 }, async () => {
+  const ask = vi.fn((_message?: string) => true);
+  vi.stubGlobal("confirm", ask);
+  await openAdmin(true, admin());
+  await showsControls();
+  press("edit entry 4");
+  await settle();
+  const altText = document.querySelector<HTMLInputElement>("form .attachment input")!;
+  expect(altText.value).toBe("kept");
+  act(() => altText.focus());
+  escape();
+  expect(editBox(4)).not.toBeNull();
+  // A changed alt text, then Escape in it: still open, nothing asked.
+  alt(0, "described");
+  act(() => altText.focus());
+  escape();
+  expect(editBox(4)).not.toBeNull();
+  expect(ask).not.toHaveBeenCalled();
+  // Back to what was opened: Escape during IME composition does nothing, then Escape in the text closes without asking.
+  alt(0, "kept");
+  act(() => editBox(4)!.focus());
+  act(() => editBox(4)!.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, isComposing: true })));
+  expect(editBox(4)).not.toBeNull();
+  escape();
+  expect(editBox(4)).toBeNull();
+  expect(ask).not.toHaveBeenCalled();
+});
+
+test("an entry saved with CRLF line breaks is not changed until edited", { timeout: 5000 }, async () => {
+  const ask = vi.fn((_message?: string) => true);
+  vi.stubGlobal("confirm", ask);
+  await openAdmin(
+    true,
+    admin((url, init) =>
+      url === "/api/admin/timeline/4" && init?.method === "GET" ? reply(200, entry(4, "<p>a b</p>", { body_markdown: "a\r\nb", media: [] })) : undefined,
+    ),
+  );
+  await showsControls();
+  press("edit entry 4");
+  await settle();
+  // The same text as a browser textarea reports it, with LF line breaks.
+  fill(editBox(4)!, "a\nb");
+  act(() => editBox(4)!.focus());
+  escape();
+  expect(editBox(4)).toBeNull();
+  expect(ask).not.toHaveBeenCalled();
+});
+
+test("Escape on a changed edit asks first and closes only when confirmed", { timeout: 5000 }, async () => {
+  const ask = vi.fn((_message?: string) => false);
+  vi.stubGlobal("confirm", ask);
+  const calls = await openAdmin(true, admin());
+  await showsControls();
+  press("edit entry 4");
+  await settle();
+  fill(editBox(4)!, "changed");
+  act(() => editBox(4)!.focus());
+  escape();
+  expect(ask).toHaveBeenCalledWith("discard unsaved changes?");
+  expect(editBox(4)?.value).toBe("changed");
+  // A changed alt text alone also asks, from the text box.
+  fill(editBox(4)!, "entry 4 *md*");
+  alt(0, "described");
+  act(() => editBox(4)!.focus());
+  escape();
+  expect(ask).toHaveBeenCalledTimes(2);
+  expect(editBox(4)).not.toBeNull();
+  // The "attach images" file input is not an alt text field: Escape there asks too.
+  const files = document.querySelector<HTMLInputElement>("#edit-4-files")!;
+  act(() => files.focus());
+  expect(document.activeElement).toBe(files);
+  escape();
+  expect(ask).toHaveBeenCalledTimes(3);
+  expect(editBox(4)).not.toBeNull();
+  ask.mockReturnValue(true);
+  escape();
+  expect(ask).toHaveBeenCalledTimes(4);
+  expect(editBox(4)).toBeNull();
+  expect(document.activeElement).toBe(control("edit entry 4"));
+  expect(calls.filter(([, init]) => init?.method === "PATCH")).toHaveLength(0);
+});
+
 test("a save failure keeps the draft and shows the server's detail", { timeout: 5000 }, async () => {
   await openAdmin(
     true,
