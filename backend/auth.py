@@ -36,6 +36,7 @@ from sqlalchemy import (
     insert,
     select,
     text,
+    tuple_,
 )
 from sqlalchemy.engine import Engine
 
@@ -53,6 +54,8 @@ GLOBAL_FAILURE_LIMIT = 1000
 # an account bucket counted only by such requests, and a lower cap on the shared global counter.
 NO_IP_ACCOUNT_FAILURE_LIMIT = 30
 NO_IP_GLOBAL_FAILURE_LIMIT = 300
+# Rows removed per table by one cleanup pass; each pass adds at most a few rows.
+CLEANUP_BATCH = 100
 PRODUCTION_COOKIE = "__Host-ween_session"
 DEVELOPMENT_COOKIE = "ween_session_dev"
 CSRF_HEADER = "X-CSRF-Token"
@@ -304,6 +307,7 @@ class AuthStore:
                 .where(is_global)
                 .values(failure_count=admin_login_failures.c.failure_count - 1)
             )
+            self._cleanup(connection)
             connection.execute(
                 insert(admin_sessions).values(
                     token_digest=token_digest(token),
@@ -343,6 +347,7 @@ class AuthStore:
         with self.engine.begin() as connection:
             self._lock_failures(connection)
             now = connection.execute(select(func.now())).scalar_one()
+            self._cleanup(connection)
             retry = self._retry_after(connection, identity, now)
             if retry is not None:
                 return retry
@@ -380,6 +385,28 @@ class AuthStore:
     @staticmethod
     def _lock_failures(connection) -> None:
         connection.execute(text("SELECT pg_advisory_xact_lock(843921770)"))
+
+    @staticmethod
+    def _cleanup(connection) -> None:
+        """Delete a bounded batch of expired sessions and ended failure windows.
+
+        Runs under the failure lock. A failure row whose window has ended counts
+        for nothing (retry_after skips it and record_failure restarts it), so
+        removing it never changes a limit, the global bucket included.
+        """
+        expired_sessions = (
+            select(admin_sessions.c.token_digest)
+            .where(admin_sessions.c.expires_at < func.now())
+            .limit(CLEANUP_BATCH)
+        )
+        connection.execute(delete(admin_sessions).where(admin_sessions.c.token_digest.in_(expired_sessions)))
+        failure_key = tuple_(admin_login_failures.c.bucket_key, admin_login_failures.c.bucket_type)
+        ended_failures = (
+            select(admin_login_failures.c.bucket_key, admin_login_failures.c.bucket_type)
+            .where(admin_login_failures.c.window_start < func.now() - timedelta(minutes=RATE_WINDOW_MINUTES))
+            .limit(CLEANUP_BATCH)
+        )
+        connection.execute(delete(admin_login_failures).where(failure_key.in_(ended_failures)))
 
     @staticmethod
     def _retry_after(connection, identity: RateIdentity, now: datetime) -> int | None:

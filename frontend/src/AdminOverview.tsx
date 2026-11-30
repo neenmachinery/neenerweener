@@ -12,7 +12,7 @@ export default function AdminOverview({ send, profile, loadProfile, active }: Ad
   // Only the newest load may write, and none after unmount, so a slow older reply cannot overwrite a newer count.
   const { run } = useRequest("load");
 
-  // quiet: a refresh keeps the shown count until the new one arrives.
+  // quiet: a refresh keeps the shown count until the new one arrives, and if it fails, shows the error above that count.
   const load = async (quiet = false) => {
     if (!quiet) setState("loading");
     const [c, p] = await run((signal) =>
@@ -21,7 +21,7 @@ export default function AdminOverview({ send, profile, loadProfile, active }: Ad
     const failed = !c.ok ? c : !p.ok ? p : null;
     if (c.ok) setCount(c.data.entry_count);
     setError(failed ? failed.message : "");
-    setState(failed ? "failed" : "ok");
+    setState((s) => (!failed || (quiet && s === "ok") ? "ok" : "failed"));
   };
 
   // Each time the page is shown, since posts and deletes on other pages change the count.
@@ -40,6 +40,11 @@ export default function AdminOverview({ send, profile, loadProfile, active }: Ad
           </p>
           <Button onClick={() => load()} label="retry" />
         </div>
+      )}
+      {state === "ok" && error && (
+        <p className="error" role="alert">
+          {error}
+        </p>
       )}
       {state === "ok" && profile && count !== null && (
         <ul className="admin-links">
