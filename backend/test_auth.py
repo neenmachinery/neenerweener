@@ -1086,6 +1086,53 @@ def test_login_fails_closed_when_verify_slots_are_busy(configured_app, make_clie
     assert response.headers["retry-after"] == "1"
 
 
+def test_busy_verify_slot_timeouts_do_not_count_as_failures(configured_app, make_client, monkeypatch):
+    password, auth_store, _ = configured_app
+    slots = threading.BoundedSemaphore(1)
+    slots.acquire()
+    monkeypatch.setattr(app, "_LOGIN_VERIFY_SLOTS", slots)
+    monkeypatch.setattr(app, "LOGIN_VERIFY_WAIT_SECONDS", 0.01)
+    client = make_client(base_url="http://127.0.0.1")
+
+    def attempt(value):
+        return client.post(
+            "/api/admin/login",
+            headers={"Origin": "http://127.0.0.1", "X-Real-IP": "198.51.100.90"},
+            json={"password": value},
+        )
+
+    busy = [attempt(password) for _ in range(IP_FAILURE_LIMIT)]
+    assert [(response.status_code, response.headers.get("retry-after")) for response in busy] == [(429, "1")] * IP_FAILURE_LIMIT
+    with auth_store.engine.connect() as connection:
+        assert connection.execute(select(admin_login_failures)).mappings().all() == []
+    slots.release()
+
+    # A real wrong password still counts once verify runs.
+    assert attempt("wrong").status_code == 401
+    with auth_store.engine.connect() as connection:
+        rows = connection.execute(select(admin_login_failures)).mappings().all()
+    assert sorted((row["bucket_type"], row["failure_count"]) for row in rows) == [("global", 1), ("ip", 1)]
+
+    assert attempt(password).status_code == 204
+
+
+def test_slot_timeout_refund_keeps_earlier_failures(configured_app, make_client, monkeypatch):
+    for _ in range(IP_FAILURE_LIMIT - 1):
+        assert _wrong_login(make_client, "198.51.100.91").status_code == 401
+    slots = threading.BoundedSemaphore(1)
+    slots.acquire()
+    monkeypatch.setattr(app, "_LOGIN_VERIFY_SLOTS", slots)
+    monkeypatch.setattr(app, "LOGIN_VERIFY_WAIT_SECONDS", 0.01)
+    for _ in range(3):
+        assert _wrong_login(make_client, "198.51.100.91").status_code == 429
+    slots.release()
+    # The fifth real failure is still allowed to verify, and then the IP is locked.
+    assert _wrong_login(make_client, "198.51.100.91").status_code == 401
+    limited = _wrong_login(make_client, "198.51.100.91")
+    assert limited.status_code == 429
+    assert int(limited.headers["retry-after"]) > 1
+
+
 def test_correct_login_after_wrong_ones_clears_reservations(configured_app, make_client):
     password, auth_store, _ = configured_app
     for _ in range(4):
