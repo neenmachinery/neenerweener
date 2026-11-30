@@ -72,6 +72,7 @@ from media import (
     VARIANTS,
     MediaConfig,
     MediaNotFound,
+    MediaSweeper,
     MediaStore,
     S3MediaStore,
     UnsupportedImage,
@@ -119,7 +120,12 @@ async def lifespan(_app):
         logger.warning("media configuration incomplete; missing %s", ", ".join(media_config.missing))
     elif media_config.complete and media_store is None:
         media_store = await asyncio.to_thread(S3MediaStore, media_config)
+    sweeper = MediaSweeper(timeline_store, media_store) if timeline_store is not None and media_store is not None else None
+    if sweeper is not None:
+        sweeper.start()
     yield
+    if sweeper is not None:
+        await sweeper.stop()
     if timeline_store is not None:
         await asyncio.to_thread(timeline_store.close)
     if auth_store is not None:

@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import io
 import logging
 import os
+import threading
 import uuid
 from dataclasses import dataclass, fields
+from collections.abc import Callable
 from typing import Protocol
 
 from PIL import ExifTags, Image, ImageCms, ImageMath
@@ -18,6 +21,9 @@ MAX_SIDE = 12_000
 LG_EDGE, LG_QUALITY = 2048, 82
 SM_EDGE, SM_QUALITY = 800, 80
 SWEEP_LIMIT = 20
+SWEEP_MAX_BATCHES = 10  # per periodic run, so a stuck bucket cannot keep one run going forever
+SWEEP_INTERVAL_SECONDS = 600
+SWEEP_FIRST_DELAY_SECONDS = 60
 FORMATS = ("JPEG", "PNG", "WEBP")
 VARIANTS = ("lg", "sm")
 CONTENT_TYPE = "image/webp"
@@ -294,13 +300,88 @@ def store_image(assets: MediaAssets, store: MediaStore, image: ProcessedImage) -
     return asset_id
 
 
-def sweep(assets: MediaAssets, store: MediaStore) -> None:
-    """Remove a bounded batch of expired assets: objects first, then the row."""
-    for asset_id in assets.expired_media_assets(SWEEP_LIMIT):
+def sweep(
+    assets: MediaAssets, store: MediaStore, stopping: Callable[[], bool] = lambda: False
+) -> tuple[int, int]:
+    """Remove a bounded batch of expired assets: objects first, then the row.
+
+    Returns (selected, removed). Stops between assets once `stopping()` is true; the
+    unprocessed assets keep their claims and a later sweep retries them.
+    """
+    selected = assets.expired_media_assets(SWEEP_LIMIT)
+    removed = 0
+    for asset_id in selected:
+        if stopping():
+            break
         try:
             for variant in VARIANTS:
                 store.delete(media_key(asset_id, variant))
         except Exception as exc:
-            logger.warning("media.sweep.object_delete_failed: %s", type(exc).__name__)
+            logger.warning("media.sweep.object_delete_failed: %s %s", asset_id, type(exc).__name__)
             continue  # keep the row so the next sweep retries
         assets.delete_media_asset(asset_id)
+        removed += 1
+    return len(selected), removed
+
+
+def sweep_backlog(
+    assets: MediaAssets,
+    store: MediaStore,
+    max_batches: int = SWEEP_MAX_BATCHES,
+    stopping: Callable[[], bool] = lambda: False,
+) -> int:
+    """Sweep batches while they make progress, up to max_batches. Returns assets removed."""
+    total = 0
+    for _ in range(max_batches):
+        if stopping():
+            break
+        _selected, removed = sweep(assets, store, stopping)
+        total += removed
+        if removed == 0:  # an empty batch, or every delete failed
+            break
+    return total
+
+
+class MediaSweeper:
+    """Runs sweep_backlog in a worker thread every interval, from the app lifespan."""
+
+    def __init__(
+        self,
+        assets: MediaAssets,
+        store: MediaStore,
+        *,
+        interval: float = SWEEP_INTERVAL_SECONDS,
+        first_delay: float = SWEEP_FIRST_DELAY_SECONDS,
+        run: Callable[..., object] = sweep_backlog,
+    ):
+        self.assets, self.store = assets, store
+        self.interval, self.first_delay, self.run = interval, first_delay, run
+        self._wake = asyncio.Event()
+        self._stopping = threading.Event()  # read by the worker thread between assets and batches
+        self._task: asyncio.Task | None = None
+
+    def start(self) -> None:
+        self._task = asyncio.create_task(self._loop(), name="media-sweeper")
+
+    async def _loop(self) -> None:
+        delay = self.first_delay
+        while not self._stopping.is_set():
+            try:
+                await asyncio.wait_for(self._wake.wait(), delay)
+                return
+            except TimeoutError:
+                pass
+            delay = self.interval
+            try:
+                await asyncio.to_thread(self.run, self.assets, self.store, stopping=self._stopping.is_set)
+            except Exception as exc:
+                logger.warning("media.sweep.unavailable: %s", type(exc).__name__)
+
+    async def stop(self) -> None:
+        """Signal stop between assets or batches and wait for the worker to return."""
+        if self._task is None:
+            return
+        self._stopping.set()
+        self._wake.set()
+        await self._task  # The caller must not close the stores while the worker is using them.
+        self._task = None

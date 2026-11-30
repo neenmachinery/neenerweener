@@ -20,15 +20,19 @@ from sqlalchemy.exc import IntegrityError, OperationalError
 import app
 from auth import hash_password
 from machine_auth import Principal, machine_auth_tokens
+import media
 from media import (
     MAX_UPLOAD_BYTES,
+    SWEEP_LIMIT,
     MediaConfig,
+    MediaSweeper,
     MemoryMediaStore,
     S3MediaStore,
     fit,
     process_avatar,
     process_image,
     sweep,
+    sweep_backlog,
 )
 from test_machine_auth import challenge_and_token, key_pair, machine_app  # noqa: F401 -- shared fixtures
 from timeline import (
@@ -525,6 +529,169 @@ def test_upload_response_does_not_wait_for_a_slow_sweep(uploads, monkeypatch):
     assert len(swept) == 1, "at most one sweep per interval per process"
 
 
+class ExpiredAssets(FakeAssets):
+    """Every row is expired; batches come back oldest first, like the real store."""
+
+    def __init__(self, count):
+        super().__init__()
+        self.rows = {uuid.uuid4(): {} for _ in range(count)}
+        self.batches = []
+
+    def expired_media_assets(self, limit):
+        batch = list(self.rows)[:limit]
+        self.batches.append(len(batch))
+        return batch
+
+
+def test_sweep_backlog_drains_full_batches_up_to_the_cap():
+    assets = ExpiredAssets(2 * SWEEP_LIMIT + 3)
+    assert sweep_backlog(assets, MemoryMediaStore()) == 2 * SWEEP_LIMIT + 3
+    assert assets.batches == [SWEEP_LIMIT, SWEEP_LIMIT, 3, 0] and assets.rows == {}
+
+    assets = ExpiredAssets(5 * SWEEP_LIMIT)
+    assert sweep_backlog(assets, MemoryMediaStore(), max_batches=2) == 2 * SWEEP_LIMIT
+    assert assets.batches == [SWEEP_LIMIT, SWEEP_LIMIT], "one run stops at max_batches"
+
+    assets = ExpiredAssets(5 * SWEEP_LIMIT)
+    assert sweep_backlog(assets, MemoryMediaStore(), stopping=lambda: True) == 0
+    assert assets.batches == [], "shutdown stops the run between batches"
+
+
+def test_sweep_backlog_keeps_going_through_short_batches_that_make_progress():
+    class RetriesOnly(ExpiredAssets):
+        def expired_media_assets(self, limit):
+            return super().expired_media_assets(limit // 2)  # as after an outage: only retried claims come back
+
+    assets = RetriesOnly(3 * SWEEP_LIMIT)
+    assert sweep_backlog(assets, MemoryMediaStore(), max_batches=4) == 2 * SWEEP_LIMIT
+    assert assets.batches == [SWEEP_LIMIT // 2] * 4, "a short batch that removed something does not end the run"
+
+
+def test_sweep_stops_between_assets_once_stopping():
+    assets = ExpiredAssets(SWEEP_LIMIT)
+    store = MemoryMediaStore()
+    deleted = []
+    original_delete = store.delete
+
+    def delete(key):
+        deleted.append(key)
+        original_delete(key)
+
+    store.delete = delete
+    assert sweep(assets, store, stopping=lambda: len(deleted) >= 4) == (SWEEP_LIMIT, 2)
+    assert len(deleted) == 4 and len(assets.rows) == SWEEP_LIMIT - 2
+
+
+def test_sweep_backlog_stops_when_a_full_batch_makes_no_progress(caplog):
+    assets = ExpiredAssets(SWEEP_LIMIT)
+    store = MemoryMediaStore()
+
+    def failing_delete(key):
+        raise RuntimeError("bucket down")
+
+    store.delete = failing_delete
+    with caplog.at_level(logging.WARNING, logger="media"):
+        assert sweep_backlog(assets, store) == 0
+    assert assets.batches == [SWEEP_LIMIT]
+    failures = [r.getMessage() for r in caplog.records if "object_delete_failed" in r.getMessage()]
+    assert len(failures) == SWEEP_LIMIT
+    assert {failure.split()[1] for failure in failures} == {str(asset_id) for asset_id in assets.rows}, (
+        "each failure names its asset"
+    )
+
+
+def test_media_sweeper_runs_every_interval_survives_errors_and_stops():
+    calls = []
+
+    def run(assets, store, stopping):
+        calls.append((assets, store, stopping()))
+        if len(calls) == 2:
+            raise RuntimeError("database down")
+
+    async def scenario():
+        sweeper = MediaSweeper("assets", "store", interval=0.01, first_delay=0.01, run=run)
+        sweeper.start()
+        for _ in range(500):
+            if len(calls) >= 4:
+                break
+            await asyncio.sleep(0.01)
+        await sweeper.stop()
+        stopped_at = len(calls)
+        await asyncio.sleep(0.05)
+        return stopped_at
+
+    stopped_at = asyncio.run(scenario())
+    assert stopped_at >= 4, "the loop keeps going after a failed run"
+    assert len(calls) == stopped_at, "no run after stop"
+    assert calls[0] == ("assets", "store", False)
+
+
+def test_media_sweeper_waits_before_the_first_run_and_joins_the_worker_on_stop():
+    started, release = threading.Event(), threading.Event()
+    stopped = []
+
+    def slow_run(_assets, _store, stopping):
+        started.set()
+        stopped.append(release.wait(30) and stopping())
+
+    async def scenario():
+        idle = MediaSweeper(None, None, first_delay=60, run=slow_run)
+        idle.start()
+        await asyncio.sleep(0.02)
+        await asyncio.wait_for(idle.stop(), 10)
+        assert not started.is_set(), "nothing runs before the first delay"
+
+        busy = MediaSweeper(None, None, first_delay=0, run=slow_run)
+        busy.start()
+        worker = busy._task
+        shutdown = None
+        try:
+            assert await asyncio.wait_for(asyncio.to_thread(started.wait, 10), 10), "worker did not start"
+            shutdown = asyncio.create_task(busy.stop())
+            # Wait past the old 10 s cutoff without cancelling the shutdown task.
+            done, _ = await asyncio.wait({shutdown}, timeout=12)
+            assert not done, "stop returned while the worker was still running"
+            release.set()
+            await asyncio.wait_for(shutdown, 10)
+            assert stopped == [True], "stop signals the worker and waits for it to finish"
+        finally:
+            release.set()
+            tasks = [task for task in (worker, shutdown) if task is not None]
+            for task in tasks:
+                task.cancel()
+            await asyncio.wait_for(asyncio.gather(*tasks, return_exceptions=True), 10)
+
+    asyncio.run(scenario())
+
+
+def test_lifespan_starts_the_sweeper_only_with_media_and_a_database(monkeypatch):
+    events = []
+
+    class RecordingSweeper:
+        def __init__(self, assets, store):
+            events.append(("init", assets, store))
+
+        def start(self):
+            events.append("start")
+
+        async def stop(self):
+            events.append("stop")
+
+    monkeypatch.setattr(app, "MediaSweeper", RecordingSweeper)
+    store, assets = MemoryMediaStore(), FakeAssets()
+    monkeypatch.setattr(app, "media_store", store)
+    monkeypatch.setattr(app, "timeline_store", assets)
+    with TestClient(app.app):
+        assert events == [("init", assets, store), "start"]
+    assert events[-1] == "stop"
+
+    events.clear()
+    monkeypatch.setattr(app, "media_store", None)
+    with TestClient(app.app):
+        pass
+    assert events == [], "no sweeper without media storage"
+
+
 def test_upload_requires_authentication():
     response = TestClient(app.app).post("/api/admin/media", content=encode(two_tone(), "PNG"))
     assert (response.status_code, response.json()) == (401, {"detail": "authentication required"})
@@ -990,6 +1157,31 @@ def test_sweep_removes_expired_unattached_assets_objects_then_row(media_db, monk
             select(media_sweep_claims.c.asset_id).where(media_sweep_claims.c.asset_id == ids["delete-fails"])
         ).scalar_one_or_none() is None
     assert all(str(ids["delete-fails"]) not in key for key in store.objects)
+
+
+def test_retried_claims_take_at_most_half_the_batch_and_rotate(media_db):
+    _machine, store = media_db
+    timeline: TimelineStore = app.timeline_store
+    expired = datetime.now(UTC) - timedelta(hours=25)
+    stuck = [attachable(store, created_at=expired) for _ in range(20)]
+    fresh = [attachable(store, created_at=expired) for _ in range(5)]
+    long_ago = datetime.now(UTC) - timedelta(days=1)
+    with timeline.engine.begin() as connection:
+        connection.execute(
+            insert(media_sweep_claims),
+            [{"asset_id": asset_id, "claimed_at": long_ago + timedelta(seconds=i)} for i, asset_id in enumerate(stuck)],
+        )
+
+    first = timeline.expired_media_assets(20)
+    assert first[:10] == stuck[:10], "retries are capped at half the batch, oldest claim first"
+    assert sorted(first[10:]) == sorted(fresh), "new candidates still get claimed"
+
+    second = timeline.expired_media_assets(20)
+    assert second == stuck[10:], "retried claims move to the back, so every stuck claim gets its turn"
+
+    third = timeline.expired_media_assets(20)
+    assert sorted(third[:5]) == sorted(fresh), "claims made with the first batch come next"
+    assert third[5:] == sorted(stuck[:10])[:5], "claims retried together are ordered by id"
 
 
 # Attachments (M2): create with images, public read, the /media route, and delete.
