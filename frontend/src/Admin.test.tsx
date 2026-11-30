@@ -504,6 +504,41 @@ test("remove buttons have unique names by position that renumber after a removal
   expect([...document.querySelectorAll(".attachment img")].map((img) => img.getAttribute("src"))).toEqual(["blob:preview-0", "blob:preview-2"]);
 });
 
+// Clicks a remove button the way a keyboard user would: focused first.
+const removeFocused = (n: number) =>
+  act(() => {
+    const button = document.querySelector<HTMLButtonElement>(`[aria-label="remove image ${n}"]`)!;
+    button.focus();
+    button.click();
+  });
+
+test("removing an image moves focus to the next remove button, else the previous one, else the file input", async () => {
+  previews();
+  await render(mediaFetch());
+  pick([png("a"), png("b"), png("c")]);
+  await flush();
+  removeFocused(2);
+  expect(document.activeElement?.getAttribute("aria-label")).toBe("remove image 2");
+  expect(document.activeElement?.closest(".attachment")?.querySelector("img")?.getAttribute("src")).toBe("blob:preview-2");
+  removeFocused(2);
+  expect(document.activeElement?.getAttribute("aria-label")).toBe("remove image 1");
+  removeFocused(1);
+  expect(rows()).toHaveLength(0);
+  expect(document.activeElement).toBe(fileInput());
+});
+
+test("each alt text field is named for its image and keeps the visible label", async () => {
+  previews();
+  await render(mediaFetch());
+  pick([png("a"), png("b")]);
+  await flush();
+  const fields = [...document.querySelectorAll<HTMLInputElement>(".attachment input")];
+  expect(fields.map((f) => f.getAttribute("aria-label"))).toEqual(["alt text for image 1", "alt text for image 2"]);
+  for (const f of fields) expect(f.closest("label")?.textContent).toBe("alt text");
+  removeFocused(1);
+  expect(document.querySelector(".attachment input")?.getAttribute("aria-label")).toBe("alt text for image 1");
+});
+
 test("unmounting the composer revokes each live preview exactly once", async () => {
   const revoked = previews();
   await render(mediaFetch());
