@@ -994,6 +994,7 @@ def admin_login(
         if retry is not None:
             raise HTTPException(429, "too many login attempts", headers={"Retry-After": str(retry)})
         if not _LOGIN_VERIFY_SLOTS.acquire(timeout=LOGIN_VERIFY_WAIT_SECONDS):
+            auth_store.refund_failure(identity)  # no password was tried
             raise HTTPException(429, "too many login attempts", headers={"Retry-After": "1"})
         try:
             verified = verify_password(payload.password, config.password_hash)

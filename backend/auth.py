@@ -377,6 +377,19 @@ class AuthStore:
                     )
             return None
 
+    def refund_failure(self, identity: RateIdentity) -> None:
+        """Give back the failure record_failure reserved, for an attempt that never reached verify."""
+        with self.engine.begin() as connection:
+            self._lock_failures(connection)
+            for bucket_type, bucket_key, _limit in identity.buckets():
+                is_bucket = (admin_login_failures.c.bucket_key == bucket_key) & (admin_login_failures.c.bucket_type == bucket_type)
+                connection.execute(delete(admin_login_failures).where(is_bucket, admin_login_failures.c.failure_count == 1))
+                connection.execute(
+                    admin_login_failures.update()
+                    .where(is_bucket)
+                    .values(failure_count=admin_login_failures.c.failure_count - 1)
+                )
+
     @staticmethod
     def _lock_failures(connection) -> None:
         connection.execute(text("SELECT pg_advisory_xact_lock(843921770)"))
