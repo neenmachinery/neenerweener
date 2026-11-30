@@ -51,7 +51,8 @@ function clearHint() {
 function failure(status: number, detail: unknown, retryAfter?: number): string {
   if (status === 401) return "";
   if (status === 403) return "request refused, reload the page";
-  if (status === 404) return "entry not found";
+  // Generic: a caller that knows what is missing (an entry, a post) says so itself.
+  if (status === 404) return "not found";
   // The server's validation message is a short functional one; schema errors come as a list.
   if ((status === 409 || status === 413 || status === 422) && typeof detail === "string") return detail;
   if (status === 422) return "invalid text";

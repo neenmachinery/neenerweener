@@ -230,6 +230,27 @@ test("a failed delete stays armed and shows the server detail", async () => {
   expect(document.querySelector("#entry-42 [role=alert]")?.textContent).toBe("invalid timeline id");
 });
 
+// A timeline entry removed elsewhere still says entry, though the shared 404 text is the generic "not found".
+test.each([
+  ["delete", "DELETE"],
+  ["edit", "GET"],
+])("a 404 on %s of a timeline entry removes it and says entry not found", async (action, method) => {
+  const fetch = loggedInFetch([[entry(42), entry(43)]]);
+  fetch.mockImplementation(async (url: string, init?: RequestInit) => {
+    if (url === "/api/admin/session") return ok(session);
+    if (url === "/api/timeline") return ok({ entries: [entry(42), entry(43)], next_cursor: null, now });
+    if (url === "/api/admin/timeline/42" && (init?.method ?? "GET") === method) return bad(404, "x");
+    return ok({});
+  });
+  await render(fetch);
+  await flush();
+  act(() => named(`${action} entry 42`)!.click());
+  if (action === "delete") act(() => named("confirm delete entry 42")!.click());
+  await flush();
+  expect(document.querySelector("#entry-42")).toBeNull();
+  expect(document.querySelector('[role="status"].sr-only')?.textContent).toBe("entry not found");
+});
+
 test("edit opens the private body with id names; Escape cancels to edit; a failed save keeps the draft", async () => {
   const fetch = loggedInFetch([[entry(42)]]);
   fetch.mockImplementation(async (url: string, init?: RequestInit) => {
