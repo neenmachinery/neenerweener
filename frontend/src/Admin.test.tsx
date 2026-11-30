@@ -618,7 +618,11 @@ test("while an image uploads, Escape and save do nothing; cancel then discards e
   expect(named("save entry 42")?.getAttribute("aria-disabled")).toBe("true");
   await act(async () => finish());
   await flush();
+  // The image list changed, so Escape asks before it discards.
+  const ask = vi.fn((_message?: string) => true);
+  vi.stubGlobal("confirm", ask);
   key(document.querySelector("#entry-42 textarea")!, "Escape");
+  expect(ask).toHaveBeenCalledWith("discard unsaved changes?");
   expect(document.querySelector("#entry-42 textarea")).toBeNull();
   expect(patches(fetch)).toEqual([]);
   expect([...document.querySelectorAll("#entry-42 .media img")]).toHaveLength(1);

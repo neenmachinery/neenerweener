@@ -19,6 +19,9 @@ export const sendOrExpire =
     return r;
   };
 
+// Asked before Escape or a close throws away an edit.
+export const DISCARD = "discard unsaved changes?";
+
 // A small outlined button; while busy it keeps focus and width and says busyLabel. name, if set, is the
 // accessible name and starts with the visible label.
 export function Button({
@@ -75,6 +78,7 @@ export function Editor({
   onCancel,
   cancelName,
   escapeOff = false,
+  dirty = false,
   attachments,
   children,
 }: {
@@ -89,6 +93,7 @@ export function Editor({
   onCancel?: () => void;
   cancelName?: string;
   escapeOff?: boolean;
+  dirty?: boolean;
   attachments?: ReactNode;
   children: ReactNode;
 }) {
@@ -101,7 +106,17 @@ export function Editor({
         e.preventDefault();
         submit();
       }}
-      onKeyDown={(e) => e.key === "Escape" && onCancel && !busy && !escapeOff && onCancel()}
+      // Escape in an alt text field or during IME composition never closes the form; a changed form asks first.
+      onKeyDown={(e) =>
+        e.key === "Escape" &&
+        onCancel &&
+        !busy &&
+        !escapeOff &&
+        !e.nativeEvent.isComposing &&
+        !(e.target instanceof HTMLInputElement && e.target.type !== "file") &&
+        (!dirty || confirm(DISCARD)) &&
+        onCancel()
+      }
     >
       <textarea
         ref={textarea}
@@ -321,6 +336,12 @@ function EditForm({
   const [text, setText] = useState(entry.body_markdown);
   const images = useAttachments(expire, entry.media);
   const id = `edit-${entry.id}`;
+  // CRLF and LF count as the same text (CLI entries can have CRLF; a textarea edits in LF).
+  const lf = (s: string) => s.replace(/\r\n/g, "\n");
+  const dirty =
+    lf(text) !== lf(entry.body_markdown) ||
+    images.items.length !== entry.media.length ||
+    images.items.some((item, i) => item.id !== entry.media[i].id || item.alt !== entry.media[i].alt);
   return (
     <Editor
       id={id}
@@ -333,6 +354,7 @@ function EditForm({
       onCancel={onCancel}
       cancelName={`cancel edit entry ${entry.id}`}
       escapeOff={images.uploading}
+      dirty={dirty}
       attachments={<Attachments state={images} busy={saving} id={id} />}
     >
       <Button
