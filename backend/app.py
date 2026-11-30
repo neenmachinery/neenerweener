@@ -1729,7 +1729,9 @@ def home_page(request: Request) -> tuple[dict, dict, str, int]:
     except HTTPException:
         # The post DB is down: list the file posts only, with a 503 so crawlers know it is temporary.
         posts, status_code = _list_posts_data(catalog=PostCatalog(post_catalog.file_loader)), 503
-    return {"/api/posts": posts}, {"title": "neenerweener"}, home_markup(posts, request.query_params.get("tag")), status_code
+    # Same as the client's URLSearchParams.get("tag"): the first value, used as is; an empty tag means no filter.
+    tag = next(iter(request.query_params.getlist("tag")), None) or None
+    return {"/api/posts": posts}, {"title": "neenerweener"}, home_markup(posts, tag), status_code
 
 
 def timeline_page_data(request: Request) -> tuple[dict, dict, str, int]:
