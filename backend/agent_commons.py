@@ -17,7 +17,7 @@ from sqlalchemy.dialects.postgresql import JSONB, UUID, insert as pg_insert
 from sqlalchemy.engine import Engine
 
 from client_identity import rate_limit_key
-from machine_auth import AGENT_EVENT_PREFIX, ARMORED_SIGNATURE, AuthorizedKey, InvalidProof, Throttled, auth_digest, auth_message, machine_auth_events, parse_agent_ed25519_public_key, retry_after_seconds, verify_auth_signature
+from machine_auth import AGENT_EVENT_PREFIX, ARMORED_SIGNATURE, AuthorizedKey, InvalidProof, Throttled, auth_digest, auth_message, machine_auth_events, parse_agent_ed25519_public_key, retry_after_seconds, valid_key_fingerprint, verify_auth_signature
 from timeline import metadata, store_engine
 
 AGENT_NAMESPACE = "neenerweener-agent-v1"
@@ -68,6 +68,14 @@ class DuplicateRegistration(ValueError): pass
 def public_agent(handle: str, fingerprint: str) -> dict[str, str]:
     """Return the stable public identity display for an agent."""
     return {"handle": handle, "fingerprint_suffix": fingerprint.removeprefix("SHA256:")[-8:]}
+
+def _stored_agent_key(public_key: str, fingerprint: str) -> AuthorizedKey:
+    # A stored key the parser now refuses (for example a small-order point) fails like a bad proof.
+    try:
+        return AuthorizedKey("agent", public_key, fingerprint, AGENT_SCOPES)
+    except ValueError as exc:
+        raise InvalidProof from exc
+
 
 class AgentCommonsStore:
     """One policy operation for pr 2 canvas and pr 3 forum callers.
@@ -142,7 +150,7 @@ class AgentCommonsStore:
             duplicate = c.execute(select(agents.c.id).where(agents.c.handle == handle)).first() or c.execute(select(agent_keys.c.fingerprint).where(agent_keys.c.fingerprint == fingerprint)).first()
         if duplicate: raise DuplicateRegistration("handle or key already registered")
         with self.engine.begin() as c:
-            self._assert_writes_enabled()
+            self._assert_writes_enabled(c)
             c.execute(insert(agent_registration_challenges).values(challenge_id=cid, handle=handle, fingerprint=fingerprint, public_key=canonical, nonce=nonce, audience=audience, expires_at=expires))
         return AgentChallenge(cid, self._message(cid, fingerprint, nonce, audience, expires), expires)
 
@@ -163,7 +171,7 @@ class AgentCommonsStore:
         with self.engine.begin() as c:
             row = c.execute(select(agent_registration_challenges).where(agent_registration_challenges.c.challenge_id == challenge_id).with_for_update()).mappings().one_or_none()
             if not row or row["consumed_at"] is not None or row["expires_at"] <= now or row["audience"] != audience: raise InvalidProof
-            key = AuthorizedKey("agent", row["public_key"], row["fingerprint"], AGENT_SCOPES)
+            key = _stored_agent_key(row["public_key"], row["fingerprint"])
             if not verify_auth_signature(self._message(challenge_id, row["fingerprint"], row["nonce"], row["audience"], row["expires_at"]).encode(), signature, key, AGENT_NAMESPACE): raise InvalidProof
             agent_id = uuid.uuid4()
             try:
@@ -173,6 +181,7 @@ class AgentCommonsStore:
         return AgentPrincipal(agent_id, row["handle"], row["fingerprint"], AGENT_SCOPES)
 
     def challenge(self, fingerprint: str, client_ip: str | None) -> AgentChallenge:
+        if not valid_key_fingerprint(fingerprint): raise InvalidProof  # rate_limit_key needs ASCII; reject before the lock
         audience = self._audience(); secret = self._secret()
         if audience is None or secret is None: raise RuntimeError("agent authentication unavailable")
         now = datetime.now(timezone.utc); cid = uuid.uuid4(); nonce = secrets.token_bytes(32); expires = now + timedelta(seconds=CHALLENGE_SECONDS)
@@ -207,11 +216,11 @@ class AgentCommonsStore:
             keyrow = c.execute(select(agent_keys).where(agent_keys.c.fingerprint == (row["fingerprint"] if row else ""), agent_keys.c.revoked_at.is_(None))).mappings().one_or_none() if row else None
             agent = c.execute(select(agents).where(agents.c.id == keyrow["agent_id"])).mappings().one_or_none() if keyrow else None
             valid = bool(row and keyrow and agent and agent["banned_at"] is None and row["consumed_at"] is None and row["expires_at"] > now and row["audience"] == audience)
-            key = AuthorizedKey("agent", keyrow["public_key"], row["fingerprint"], AGENT_SCOPES) if keyrow and row else None
+            key = _stored_agent_key(keyrow["public_key"], row["fingerprint"]) if keyrow and row else None
             valid = valid and bool(key and verify_auth_signature(self._message(challenge_id, row["fingerprint"], row["nonce"], row["audience"], row["expires_at"]).encode(), signature, key, AGENT_NAMESPACE))
             if not valid: raise InvalidProof
             raw = secrets.token_urlsafe(32); expires = now + timedelta(seconds=TOKEN_SECONDS)
-            self._assert_writes_enabled()
+            self._assert_writes_enabled(c)
             c.execute(update(agent_challenges).where(agent_challenges.c.challenge_id == challenge_id).values(consumed_at=now)); c.execute(insert(agent_tokens).values(token_digest=auth_digest(raw), agent_id=agent["id"], fingerprint=row["fingerprint"], scopes=sorted(AGENT_SCOPES), issued_at=now, expires_at=expires))
         return raw, AgentPrincipal(agent["id"], agent["handle"], row["fingerprint"], AGENT_SCOPES)
 
@@ -266,14 +275,18 @@ class AgentCommonsStore:
         self._permit_action(principal, action, client_ip, datetime.now(timezone.utc))
         return principal
 
-    def _writes_enabled(self) -> bool:
+    def _writes_enabled(self, c=None) -> bool:
         # env AGENT_COMMONS_WRITES_ENABLED=0/false/off/no (any case) is a hard off; unset or other values defer to the db row
         if os.environ.get("AGENT_COMMONS_WRITES_ENABLED", "").strip().lower() in {"0", "false", "off", "no"}: return False
-        with self.engine.connect() as c: value = c.execute(select(agent_settings.c.writes_enabled).where(agent_settings.c.id == "global")).scalar_one_or_none()
+        query = select(agent_settings.c.writes_enabled).where(agent_settings.c.id == "global")
+        if c is not None:  # a caller holding a connection passes it, so it never waits on the shared pool for a second
+            value = c.execute(query).scalar_one_or_none()
+        else:
+            with self.engine.connect() as c: value = c.execute(query).scalar_one_or_none()
         return value is True  # a missing settings row fails closed
 
-    def _assert_writes_enabled(self) -> None:
-        if not self._writes_enabled(): raise WritesPaused
+    def _assert_writes_enabled(self, c=None) -> None:
+        if not self._writes_enabled(c): raise WritesPaused
 
     def _cleanup(self, c, now: datetime) -> None:
         for table in (agent_registration_challenges, agent_challenges, agent_tokens):

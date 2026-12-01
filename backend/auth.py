@@ -36,10 +36,11 @@ from sqlalchemy import (
     insert,
     select,
     text,
+    tuple_,
 )
 from sqlalchemy.engine import Engine
 
-from client_identity import railway_client_ip
+from client_identity import railway_rate_ip
 from timeline import metadata, store_engine
 
 SESSION_HOURS = 12
@@ -53,6 +54,8 @@ GLOBAL_FAILURE_LIMIT = 1000
 # an account bucket counted only by such requests, and a lower cap on the shared global counter.
 NO_IP_ACCOUNT_FAILURE_LIMIT = 30
 NO_IP_GLOBAL_FAILURE_LIMIT = 300
+# Rows removed per table by one cleanup pass; each pass adds at most a few rows.
+CLEANUP_BATCH = 100
 PRODUCTION_COOKIE = "__Host-ween_session"
 DEVELOPMENT_COOKIE = "ween_session_dev"
 CSRF_HEADER = "X-CSRF-Token"
@@ -187,7 +190,7 @@ class RateIdentity:
 
     @classmethod
     def from_headers(cls, secret: bytes, raw_headers: list[tuple[bytes, bytes]]) -> RateIdentity:
-        canonical_ip = railway_client_ip(raw_headers)
+        canonical_ip = railway_rate_ip(raw_headers)
         return cls(
             ip=_rate_bucket(secret, b"ip", canonical_ip.encode("ascii")) if canonical_ip else None,
             account=_rate_bucket(secret, b"account", b"admin"),
@@ -198,6 +201,14 @@ class RateIdentity:
         if self.ip is not None:
             return (("ip", self.ip, IP_FAILURE_LIMIT), ("global", self.global_, GLOBAL_FAILURE_LIMIT))
         return (("account", self.account, NO_IP_ACCOUNT_FAILURE_LIMIT), ("global", self.global_, NO_IP_GLOBAL_FAILURE_LIMIT))
+
+
+@dataclass(frozen=True)
+class FailureReservation:
+    """Result of AuthStore.reserve_failure: retry_after when limited, else the windows it counted in."""
+
+    retry_after: int | None
+    counted: tuple[tuple[str, bytes, datetime], ...] = ()
 
 
 def _rate_bucket(secret: bytes, domain: bytes, value: bytes) -> bytes:
@@ -304,6 +315,7 @@ class AuthStore:
                 .where(is_global)
                 .values(failure_count=admin_login_failures.c.failure_count - 1)
             )
+            self._cleanup(connection)
             connection.execute(
                 insert(admin_sessions).values(
                     token_digest=token_digest(token),
@@ -340,46 +352,88 @@ class AuthStore:
             return self._retry_after(connection, identity, now)
 
     def record_failure(self, identity: RateIdentity) -> int | None:
+        return self.reserve_failure(identity).retry_after
+
+    def reserve_failure(self, identity: RateIdentity) -> FailureReservation:
+        """Count one failure in each bucket, unless one is already at its limit (then retry_after is set)."""
         with self.engine.begin() as connection:
             self._lock_failures(connection)
             now = connection.execute(select(func.now())).scalar_one()
+            self._cleanup(connection)
             retry = self._retry_after(connection, identity, now)
             if retry is not None:
-                return retry
-            window_start = now
+                return FailureReservation(retry_after=retry)
+            counted = []
             for bucket_type, bucket_key, _limit in identity.buckets():
-                row = connection.execute(
-                    select(admin_login_failures).where(
-                        admin_login_failures.c.bucket_key == bucket_key,
-                        admin_login_failures.c.bucket_type == bucket_type,
-                    )
-                ).mappings().one_or_none()
+                is_bucket = (admin_login_failures.c.bucket_key == bucket_key) & (admin_login_failures.c.bucket_type == bucket_type)
+                row = connection.execute(select(admin_login_failures).where(is_bucket)).mappings().one_or_none()
                 if row is None:
                     connection.execute(insert(admin_login_failures).values(
                         bucket_key=bucket_key,
                         bucket_type=bucket_type,
-                        window_start=window_start,
+                        window_start=now,
                         failure_count=1,
                     ))
+                    window_start = now
                 elif row["window_start"] + timedelta(minutes=RATE_WINDOW_MINUTES) > now:
                     connection.execute(
-                        admin_login_failures.update().where(
-                            admin_login_failures.c.bucket_key == bucket_key,
-                            admin_login_failures.c.bucket_type == bucket_type,
-                        ).values(failure_count=row["failure_count"] + 1)
+                        admin_login_failures.update().where(is_bucket).values(failure_count=row["failure_count"] + 1)
                     )
+                    window_start = row["window_start"]
                 else:
                     connection.execute(
-                        admin_login_failures.update().where(
-                            admin_login_failures.c.bucket_key == bucket_key,
-                            admin_login_failures.c.bucket_type == bucket_type,
-                        ).values(window_start=now, failure_count=1)
+                        admin_login_failures.update().where(is_bucket).values(window_start=now, failure_count=1)
                     )
-            return None
+                    window_start = now
+                counted.append((bucket_type, bucket_key, window_start))
+            return FailureReservation(retry_after=None, counted=tuple(counted))
+
+    def refund_failure(self, reservation: FailureReservation) -> None:
+        """Give back a reserved failure for an attempt that never reached verify.
+
+        Only rows still in the window the reservation counted in are touched, so a window that
+        rolled over or was cleared since then keeps its newer, real failures.
+        """
+        with self.engine.begin() as connection:
+            self._lock_failures(connection)
+            for bucket_type, bucket_key, window_start in reservation.counted:
+                same_window = (
+                    (admin_login_failures.c.bucket_key == bucket_key)
+                    & (admin_login_failures.c.bucket_type == bucket_type)
+                    & (admin_login_failures.c.window_start == window_start)
+                )
+                connection.execute(delete(admin_login_failures).where(same_window, admin_login_failures.c.failure_count == 1))
+                connection.execute(
+                    admin_login_failures.update()
+                    .where(same_window)
+                    .values(failure_count=admin_login_failures.c.failure_count - 1)
+                )
 
     @staticmethod
     def _lock_failures(connection) -> None:
         connection.execute(text("SELECT pg_advisory_xact_lock(843921770)"))
+
+    @staticmethod
+    def _cleanup(connection) -> None:
+        """Delete a bounded batch of expired sessions and ended failure windows.
+
+        Runs under the failure lock. A failure row whose window has ended counts
+        for nothing (retry_after skips it and record_failure restarts it), so
+        removing it never changes a limit, the global bucket included.
+        """
+        expired_sessions = (
+            select(admin_sessions.c.token_digest)
+            .where(admin_sessions.c.expires_at < func.now())
+            .limit(CLEANUP_BATCH)
+        )
+        connection.execute(delete(admin_sessions).where(admin_sessions.c.token_digest.in_(expired_sessions)))
+        failure_key = tuple_(admin_login_failures.c.bucket_key, admin_login_failures.c.bucket_type)
+        ended_failures = (
+            select(admin_login_failures.c.bucket_key, admin_login_failures.c.bucket_type)
+            .where(admin_login_failures.c.window_start < func.now() - timedelta(minutes=RATE_WINDOW_MINUTES))
+            .limit(CLEANUP_BATCH)
+        )
+        connection.execute(delete(admin_login_failures).where(failure_key.in_(ended_failures)))
 
     @staticmethod
     def _retry_after(connection, identity: RateIdentity, now: datetime) -> int | None:

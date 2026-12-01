@@ -131,6 +131,29 @@ def test_http_registration_challenge_token_and_policy_end_to_end(agent_app):
         assert client.post(path, json={}).headers["cache-control"] == "no-store"
 
 
+def test_registration_and_token_hold_one_connection_at_a_time(agent_app):
+    # The stores share one bounded pool; a path that checks out a second connection while holding one
+    # (e.g. while it holds the auth advisory lock) can starve the whole pool.
+    from sqlalchemy import event
+
+    client, store, private, public = agent_app
+    held = []; peak = [0]
+
+    def checkout(*_args):
+        held.append(1); peak[0] = max(peak[0], len(held))
+
+    def checkin(*_args):
+        held.pop()
+
+    event.listen(store.engine, "checkout", checkout); event.listen(store.engine, "checkin", checkin)
+    try:
+        identity = register(client, private, public)
+        authenticate(client, store, private, identity["fingerprint"])
+    finally:
+        event.remove(store.engine, "checkout", checkout); event.remove(store.engine, "checkin", checkin)
+    assert peak[0] == 1
+
+
 def test_token_with_stale_scope_is_rejected(agent_app):
     client, store, _private, _public = agent_app
     identity = register(client, _private, _public, "stale_scope_agent")
@@ -328,6 +351,64 @@ def test_registration_accepts_ssh_keygen_pub_line(agent_app):
     pub_line = private.with_suffix(".pub").read_text().strip()
     identity = register(client, private, pub_line, "pub_line_agent")
     assert identity["fingerprint"].startswith("SHA256:")
+
+
+def _identity_point_key_and_forged_signature():
+    # Auditor repro: key = Ed25519 identity point; the SSHSIG signature R = identity, S = 0
+    # verified for any message under OpenSSH 10.2.
+    import base64
+    import struct
+
+    def field(value: bytes) -> bytes:
+        return struct.pack(">I", len(value)) + value
+
+    identity = b"\x01" + bytes(31)
+    public_blob = field(b"ssh-ed25519") + field(identity)
+    public_key = "ssh-ed25519 " + base64.b64encode(public_blob).decode()
+    fingerprint = "SHA256:" + base64.b64encode(hashlib.sha256(public_blob).digest()).rstrip(b"=").decode()
+    blob = b"SSHSIG" + struct.pack(">I", 1) + field(public_blob) + field(AGENT_NAMESPACE.encode()) + field(b"") + field(b"sha512") + field(field(b"ssh-ed25519") + field(identity + bytes(32)))
+    encoded = base64.b64encode(blob).decode()
+    signature = "-----BEGIN SSH SIGNATURE-----\n" + "\n".join(encoded[i : i + 70] for i in range(0, len(encoded), 70)) + "\n-----END SSH SIGNATURE-----\n"
+    return public_key, fingerprint, signature
+
+
+def test_registration_rejects_small_order_identity_key(agent_app):
+    client, store, _private, _public = agent_app
+    public_key, _fingerprint, _signature = _identity_point_key_and_forged_signature()
+    response = client.post("/api/agents/auth/register/challenge", json={"handle": "identity_agent", "public_key": public_key})
+    assert response.status_code == 422
+    assert response.json() == {"detail": "invalid request"}
+    with store.engine.begin() as connection:
+        assert connection.execute(select(agents.c.id).where(agents.c.handle == "identity_agent")).first() is None
+
+
+def test_pending_registration_with_small_order_key_fails_as_bad_proof(agent_app):
+    client, store, _private, _public = agent_app
+    public_key, fingerprint, signature = _identity_point_key_and_forged_signature()
+    challenge_id = uuid.uuid4()
+    with store.engine.begin() as connection:
+        connection.execute(insert(agent_registration_challenges).values(challenge_id=challenge_id, handle="identity_agent", fingerprint=fingerprint, public_key=public_key, nonce=bytes(32), audience="http://127.0.0.1", expires_at=datetime.now(timezone.utc) + timedelta(minutes=5)))
+    response = client.post("/api/agents/auth/register", json={"challenge_id": str(challenge_id), "signature": signature})
+    assert response.status_code == 401
+    assert response.json() == {"detail": "invalid key proof"}
+    with store.engine.begin() as connection:
+        assert connection.execute(select(agents.c.id).where(agents.c.handle == "identity_agent")).first() is None
+
+
+def test_stored_small_order_agent_key_fails_token_exchange_as_bad_proof(agent_app):
+    client, store, _private, _public = agent_app
+    public_key, fingerprint, signature = _identity_point_key_and_forged_signature()
+    agent_id = uuid.uuid4()
+    with store.engine.begin() as connection:
+        connection.execute(insert(agents).values(id=agent_id, handle="identity_agent", created_at=datetime.now(timezone.utc)))
+        connection.execute(insert(agent_keys).values(fingerprint=fingerprint, agent_id=agent_id, public_key=public_key, created_at=datetime.now(timezone.utc)))
+    challenge = client.post("/api/agents/auth/challenge", json={"key_fingerprint": fingerprint})
+    assert challenge.status_code == 201
+    token = client.post("/api/agents/auth/token", json={"challenge_id": challenge.json()["challenge_id"], "signature": signature})
+    assert token.status_code == 401
+    assert token.json() == {"detail": "invalid key proof"}
+    with store.engine.begin() as connection:
+        assert connection.execute(select(agent_tokens)).first() is None
 
 
 def test_request_byte_limit_and_retry_after(agent_app):
@@ -699,3 +780,48 @@ def test_throttled_registration_proof_returns_429(agent_app):
     responses = [client.post("/api/agents/auth/register", json={"challenge_id": str(uuid.uuid4()), "signature": WRONG_SIGNATURE}) for _ in range(6)]
     assert [response.status_code for response in responses] == [401] * 5 + [429]
     assert int(responses[-1].headers["retry-after"]) > 0
+
+
+MALFORMED_FINGERPRINTS = ["é", "SHA256:" + "é" * 43, "SHA256:" + "a" * 42, "SHA256:" + "a" * 44, "SHA256:" + "a" * 42 + "=", "SHA256:" + "a" * 43 + "\n", "sha256:" + "a" * 43, "", "SHA256:" + "a" * 42 + "-"]
+
+
+@pytest.mark.parametrize("fingerprint", MALFORMED_FINGERPRINTS)
+def test_agent_challenge_rejects_malformed_fingerprint_without_store(monkeypatch, fingerprint):
+    # Validation happens in the request model, before any store, lock or database work.
+    monkeypatch.setattr(app, "agent_commons_store", None)
+    response = TestClient(app.app).post("/api/agents/auth/challenge", json={"key_fingerprint": fingerprint})
+    assert (response.status_code, response.json()) == (422, {"detail": "invalid request"})
+
+
+@pytest.mark.parametrize("fingerprint", MALFORMED_FINGERPRINTS)
+def test_cli_challenge_rejects_malformed_fingerprint_without_store(monkeypatch, fingerprint):
+    monkeypatch.setattr(app, "machine_auth_store", None)
+    response = TestClient(app.app).post("/api/cli/auth/challenge", json={"key_fingerprint": fingerprint})
+    assert (response.status_code, response.json()) == (422, {"detail": "invalid request"})
+
+
+def test_key_fingerprint_rule_accepts_produced_fingerprints(tmp_path):
+    private = tmp_path / "key"
+    subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(private)], check=True)
+    _canonical, fingerprint = parse_agent_ed25519_public_key(private.with_suffix(".pub").read_text().strip())
+    assert machine_auth.valid_key_fingerprint(fingerprint)
+    assert not any(machine_auth.valid_key_fingerprint(value) for value in MALFORMED_FINGERPRINTS)
+
+
+def test_agent_store_challenge_rejects_malformed_fingerprint_before_locking():
+    store = AgentCommonsStore.__new__(AgentCommonsStore)
+    store._audience = lambda: "http://127.0.0.1"
+    store._secret = lambda: b"r" * 32
+    store.engine = None  # any database use would raise AttributeError
+    with pytest.raises(machine_auth.InvalidProof):
+        store.challenge("é", "127.0.0.1")
+
+
+def test_http_agent_challenge_non_ascii_fingerprint_is_rejected_and_records_nothing(agent_app):
+    client, store, _private, _public = agent_app
+    for _ in range(3):
+        response = client.post("/api/agents/auth/challenge", json={"key_fingerprint": "é"})
+        assert (response.status_code, response.json()) == (422, {"detail": "invalid request"})
+    with store.engine.connect() as connection:
+        assert connection.execute(select(machine_auth_events)).first() is None
+        assert connection.execute(select(agent_challenges)).first() is None

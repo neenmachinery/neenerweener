@@ -9,7 +9,7 @@ from fastapi.testclient import TestClient
 import app
 import code_browser
 import file_posts
-from post_catalog import PostCatalog
+from post_catalog import PostCatalog, describe_conflict
 
 
 class PublicStore:
@@ -234,30 +234,115 @@ def test_configured_database_failure_is_503_on_all_public_post_surfaces(tmp_path
         assert client.get(path).status_code == 503
 
 
-def test_readiness_reports_catalog_collision(monkeypatch):
+class HolderStore:
+    """Fake store: every slug a web post ever held, as PostStore.slug_holders describes it."""
+
+    def __init__(self, holders):
+        self.holders = holders
+
+    def slugs(self):
+        return [holder["slug"] for holder in self.holders]
+
+    def slug_holders(self, slugs):
+        return [holder for holder in self.holders if holder["slug"] in slugs]
+
+
+def _holder(slug, post_id, current_slug, status="live", deleted=False):
+    return {
+        "slug": slug,
+        "post_id": post_id,
+        "current_slug": current_slug,
+        "current": slug == current_slug,
+        "status": status,
+        "deleted": deleted,
+    }
+
+
+def _conflict_catalog():
+    files = [{"slug": slug} for slug in ("a-old", "b-deleted", "c-live", "file-only")]
+    store = HolderStore(
+        [
+            _holder("a-old", 7, "a-new", status="draft"),
+            _holder("a-new", 7, "a-new", status="draft"),
+            _holder("b-deleted", 8, "b-deleted", deleted=True),
+            _holder("c-live", 9, "c-live"),
+        ]
+    )
+    return PostCatalog(lambda: files, store)
+
+
+def test_conflict_details_name_the_web_post_holding_each_slug():
+    catalog = _conflict_catalog()
+
+    assert catalog.conflicts() == ["a-old", "b-deleted", "c-live"]
+    assert [detail["post_id"] for detail in catalog.conflict_details()] == [7, 8, 9]
+    assert [describe_conflict(detail) for detail in catalog.conflict_details()] == [
+        "a-old (web post id 7, old slug; current slug a-new, draft)",
+        "b-deleted (web post id 8, current slug, live, deleted)",
+        "c-live (web post id 9, current slug, live)",
+    ]
+    assert describe_conflict({"slug": "gone"}) == "gone (web post not found)"
+    assert PostCatalog(lambda: [{"slug": "file-only"}], HolderStore([])).conflict_details() == []
+    assert PostCatalog(lambda: [{"slug": "x"}]).conflict_details() == []
+
+
+def test_readiness_reports_catalog_collision_slug_only_and_logs_detail(monkeypatch, caplog):
+    async def ready(*_args):
+        return True, None
+
+    monkeypatch.setattr(app, "post_catalog", _conflict_catalog())
+    monkeypatch.setattr(app, "check_readiness", ready)
+    with TestClient(app.app) as client, caplog.at_level("WARNING", logger=app.logger.name):
+        response = client.get("/readyz")
+    assert response.status_code == 503
+    assert response.json() == {"status": "not_ready", "reason": "post catalog conflict: a-old"}
+    assert "a-old (web post id 7, old slug; current slug a-new, draft)" in caplog.text
+    assert "b-deleted (web post id 8, current slug, live, deleted)" in caplog.text
+
+
+def test_readiness_times_out_a_hung_catalog_check(monkeypatch):
+    import threading
+    import time
+
+    import operations
+
+    release = threading.Event()
+
     class Catalog:
-        def conflicts(self):
-            return ["file-wins"]
+        def conflict_details(self):
+            release.wait(5)
+            return []
 
     async def ready(*_args):
         return True, None
 
     monkeypatch.setattr(app, "post_catalog", Catalog())
     monkeypatch.setattr(app, "check_readiness", ready)
+    monkeypatch.setattr(operations, "READINESS_TIMEOUT_SECONDS", 0.05)
     with TestClient(app.app) as client:
-        response = client.get("/readyz")
-    assert response.status_code == 503
-    assert response.json() == {"status": "not_ready", "reason": "post catalog conflict: file-wins"}
+        try:
+            started = time.monotonic()
+            response = client.get("/readyz")
+            elapsed = time.monotonic() - started
+            assert response.status_code == 503
+            assert response.json() == {"status": "not_ready", "reason": "post catalog unavailable"}
+            assert elapsed < 2
+        finally:
+            release.set()
 
 
-def test_deploy_preflight_reports_first_collision_and_database_failure(monkeypatch):
-    class Catalog:
-        def conflicts(self):
-            return ["a-collision", "z-collision"]
-
-    monkeypatch.setattr(app, "post_catalog", Catalog())
-    with pytest.raises(RuntimeError, match="conflicting slug a-collision"):
+def test_deploy_preflight_reports_every_collision_and_database_failure(monkeypatch):
+    monkeypatch.setattr(app, "post_catalog", _conflict_catalog())
+    with pytest.raises(RuntimeError) as failure:
         app.require_post_catalog_ready()
+    message = str(failure.value)
+    assert message.startswith("post catalog preflight failed: ")
+    assert "rename the file post" in message
+    assert message.endswith(
+        "a-old (web post id 7, old slug; current slug a-new, draft); "
+        "b-deleted (web post id 8, current slug, live, deleted); "
+        "c-live (web post id 9, current slug, live)"
+    )
 
     monkeypatch.setattr(app, "post_catalog", PostCatalog(lambda: [], FailingStore()))
     with pytest.raises(RuntimeError, match="database unavailable"):
@@ -298,8 +383,10 @@ def test_annotation_store_outage_serves_plain_file_post(tmp_path, monkeypatch):
 
     page = client.get("/posts/file-post")
     assert (page.status_code, page.headers["content-type"]) == (200, "text/html; charset=utf-8")
-    assert _preload(page.text)["/api/posts/file-post"]["html"] == app.render_post(file_posts.load(app.POSTS_DIR / "file-post.md")["body"])
-    assert client.get("/api/posts/file-post").status_code == 200
+    rendered = _preload(page.text)["/api/posts/file-post"]["html"]
+    assert 'data-annotation-block=' in rendered
+    assert '<mark>' not in rendered
+    assert client.get("/api/posts/file-post").json()["html"] == rendered
 
 
 def test_annotation_render_error_is_not_hidden_as_storage_outage(tmp_path, monkeypatch):

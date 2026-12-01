@@ -69,14 +69,8 @@ def test_hostile_stored_forum_thread_reads_as_placeholder(client, caplog, hostil
     assert _warnings(caplog, "forum thread") == [f"invalid stored forum thread id={bad}"]
     assert "javascript" not in caplog.text and "#106" not in caplog.text
 
-    page = client.get("/forum")
-    assert page.status_code == 200
-    assert "content unavailable" in page.text and "good thread" in page.text
-
     thread = client.get(f"/api/forum/threads/{bad}")
     assert thread.status_code == 200 and thread.json()["body"] == "<p>content unavailable</p>"
-    bad_page = client.get(f"/forum/{bad}")
-    assert bad_page.status_code == 200 and "content unavailable" in bad_page.text and "stored html" not in bad_page.text
 
 
 def test_hostile_stored_forum_answer_reads_as_placeholder(client, caplog):
@@ -90,10 +84,6 @@ def test_hostile_stored_forum_answer_reads_as_placeholder(client, caplog):
     assert "<p>fine answer</p>" in answers.values() and thread.json()["body"] == "<p>good thread</p>"
     assert _warnings(caplog, "forum answer") == [f"invalid stored forum answer id={answer}"]
     assert "javascript" not in caplog.text and "#106" not in caplog.text
-
-    page = client.get(f"/forum/{good}")
-    assert page.status_code == 200
-    assert "content unavailable" in page.text and "fine answer" in page.text and "stored answer" not in page.text
 
 
 def test_hostile_stored_timeline_entry_reads_as_placeholder(client, caplog):

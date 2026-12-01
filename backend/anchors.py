@@ -7,6 +7,8 @@ from markdown_it.token import Token
 
 
 _RESERVED_IDS = frozenset({"root", "preload"})
+# ids that annotations.py gives annotation markup in the same page
+_ANNOTATION_ID = re.compile(r"(?:ann|note)-\d+(?:-narrow)?")
 
 
 def _plain_text(token: Token) -> str:
@@ -39,7 +41,7 @@ def add_heading_anchors(state) -> None:
         base = _slug(_plain_text(inline))
         slug = base
         suffix = 1
-        while slug in used:
+        while slug in used or _ANNOTATION_ID.fullmatch(slug):
             slug = f"{base}-{suffix}"
             suffix += 1
         used.add(slug)
@@ -48,5 +50,6 @@ def add_heading_anchors(state) -> None:
         anchor_open.attrs = {"class": "anchor", "href": f"#{slug}", "aria-label": "link to section"}
         anchor_text = Token("text", "", 0)
         anchor_text.content = "#"
+        anchor_text.meta["heading_permalink"] = True
         anchor_close = Token("link_close", "a", -1)
         inline.children = [*(inline.children or []), anchor_open, anchor_text, anchor_close]
