@@ -30,3 +30,9 @@ def test_image_context_leaves_out_env_files_and_tests():
     ignored = (ROOT / ".dockerignore").read_text().splitlines()
     for pattern in ("**/.env", "**/.env.*", "!**/.env.example", "backend/test_*.py", "backend/conftest.py"):
         assert pattern in ignored, pattern
+
+
+def test_image_context_leaves_out_drafts_and_caches():
+    ignored = (ROOT / ".dockerignore").read_text().splitlines()
+    for pattern in ("drafts/", ".git", "**/__pycache__", "**/.venv", "**/node_modules"):
+        assert pattern in ignored, pattern

@@ -77,6 +77,16 @@ export function useAttachments(onExpired: () => void, initial: Media[] = []) {
 }
 
 export function Attachments({ state, busy, id }: { state: ReturnType<typeof useAttachments>; busy: boolean; id: string }) {
+  // Removing a row unmounts its button, and focus would fall to the page body.
+  // Move it to the next row's remove button, else the previous row's, else the file input.
+  // Rows are keyed, so the target element survives the re-render.
+  const remove = (button: HTMLElement, key: number) => {
+    const row = button.closest(".attachment");
+    const other = row?.nextElementSibling?.matches(".attachment") ? row.nextElementSibling : row?.previousElementSibling;
+    const target = other?.querySelector("button") ?? document.getElementById(`${id}-files`);
+    state.remove(key);
+    target?.focus();
+  };
   return (
     <div className="attachments">
       {state.items.map((item, i) => (
@@ -84,14 +94,19 @@ export function Attachments({ state, busy, id }: { state: ReturnType<typeof useA
           <img src={item.url} alt="" />
           <label>
             alt text
-            <input value={item.alt} readOnly={busy} onChange={(e) => state.setAlt(item.key, e.target.value)} />
+            <input
+              aria-label={`alt text for image ${i + 1}`}
+              value={item.alt}
+              readOnly={busy}
+              onChange={(e) => state.setAlt(item.key, e.target.value)}
+            />
           </label>
           <button
             type="button"
             className="button"
             aria-label={`remove image ${i + 1}`}
             aria-disabled={busy}
-            onClick={() => busy || state.remove(item.key)}
+            onClick={(e) => busy || remove(e.currentTarget, item.key)}
           >
             <span>remove</span>
           </button>
