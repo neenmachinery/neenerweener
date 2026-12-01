@@ -1,10 +1,22 @@
+# Allowlist: the build copies only these directories; everything else at the root
+# (.git, .github, .zeta, .worktrees, cli, scripts, README.md, AGENTS.md, Makefile, ...) stays out.
+*
+!backend
+!frontend
+!posts
+!code
+# Never in the image, even if the allowlist changes.
 drafts/
+.git
+.worktrees
+# Local build output and caches inside the copied directories.
 **/node_modules
 **/.venv
 frontend/dist
-.git
-.worktrees
-__pycache__
+**/__pycache__
+**/*.pyc
+**/.pytest_cache
+**/.DS_Store
 **/.env
 **/.env.*
 !**/.env.example
