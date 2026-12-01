@@ -50,6 +50,10 @@ def load_schema_heads(alembic_ini: Path) -> frozenset[str]:
     return frozenset(ScriptDirectory.from_config(config).get_heads())
 
 
+# Bound on each dependency check in /readyz so a half-open database connection cannot hang the probe.
+READINESS_TIMEOUT_SECONDS = 3.0
+
+
 async def check_readiness(
     store, expected_revisions: frozenset[str], auth_config_valid: bool = True
 ) -> tuple[bool, str | None]:
@@ -59,7 +63,9 @@ async def check_readiness(
     if store is None:
         return False, "database unavailable"
     try:
-        revisions = await asyncio.wait_for(asyncio.to_thread(store.schema_revisions), timeout=3)
+        revisions = await asyncio.wait_for(
+            asyncio.to_thread(store.schema_revisions), timeout=READINESS_TIMEOUT_SECONDS
+        )
         current = "\0".join(sorted(revisions))
         expected = "\0".join(sorted(expected_revisions))
         if not hmac.compare_digest(current, expected):

@@ -6,15 +6,12 @@ import re
 
 # The admin pages the server serves: section -> nav label. The client registry is frontend/src/adminPages.tsx;
 # test_routes.py holds both equal to the admin_pages rows in frontend/src/route_cases.json.
-ADMIN_PAGES = {"": "overview", "timeline": "timeline", "posts": "posts", "profile": "profile", "agents": "agents"}
+ADMIN_PAGES = {"": "overview", "timeline": "timeline", "posts": "posts", "profile": "profile", "agents": "agents", "annotations": "annotations"}
 
 # One line per page: kind and path pattern.
 ROUTES = [
     ("home", r""),
     ("timeline", r"timeline"),
-    ("forum", r"forum"),
-    ("forum-thread", r"forum/(?P<thread_id>[1-9][0-9]*)"),
-    ("canvas", r"canvas"),
     ("admin", r"admin(?:/(?P<section>" + "|".join(s for s in ADMIN_PAGES if s) + "))?"),
     ("post", r"posts/(?P<slug>[a-z0-9-]+)"),
     ("code", r"code/(?P<project>[a-z0-9-]+)(?:/(?P<path>.+))?"),
