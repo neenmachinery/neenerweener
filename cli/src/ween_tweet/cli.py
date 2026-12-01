@@ -16,7 +16,7 @@ from pathlib import Path
 from re import fullmatch
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse, urlunparse
-from urllib.request import HTTPRedirectHandler, Request, build_opener
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 from . import __version__
 
@@ -71,7 +71,25 @@ class NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, *args, **kwargs):
         return None
 
-OPENER = build_opener(NoRedirect)
+
+def _is_loopback(host):
+    host = (host or "").lower().rstrip(".")
+    try:
+        return host == "localhost" or ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+class LoopbackDirectProxyHandler(ProxyHandler):
+    # Plain HTTP is allowed only for loopback servers; sending those requests to a proxy
+    # would expose the bearer token in cleartext, so loopback always goes direct.
+    def proxy_open(self, req, proxy, type):
+        if _is_loopback(urlparse(req.full_url).hostname):
+            return None
+        return super().proxy_open(req, proxy, type)
+
+
+OPENER = build_opener(NoRedirect, LoopbackDirectProxyHandler())
 
 
 def _server(value):
@@ -87,10 +105,7 @@ def _server(value):
         raise UsageConfigError("invalid server URL")
     if p.scheme not in ("http", "https") or not p.netloc or p.query or p.fragment:
         raise UsageConfigError("server must be an HTTPS URL (or HTTP localhost)")
-    try:
-        loopback = host == "localhost" or ipaddress.ip_address(host).is_loopback
-    except ValueError:
-        loopback = False
+    loopback = _is_loopback(host)
     if p.scheme != "https" and not loopback:
         raise UsageConfigError("server must be HTTPS (HTTP is allowed only for localhost)")
     return urlunparse((p.scheme, p.netloc, p.path.rstrip("/"), "", "", ""))

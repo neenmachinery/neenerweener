@@ -346,6 +346,29 @@ class PostStore:
         with self.engine.connect() as connection:
             return list(connection.execute(select(web_post_slugs.c.slug)).scalars())
 
+    def slug_holders(self, slugs: Collection[str]) -> list[dict]:
+        """Describe the web post holding each of slugs, including old slugs and deleted posts."""
+        if not slugs:
+            return []
+        requested = web_post_slugs.alias("requested_slug")
+        current = web_post_slugs.alias("current_slug")
+        with self.engine.connect() as connection:
+            rows = connection.execute(
+                select(
+                    requested.c.slug,
+                    web_posts.c.id.label("post_id"),
+                    current.c.slug.label("current_slug"),
+                    requested.c.canonical.label("current"),
+                    web_posts.c.status,
+                    web_posts.c.deleted_at.is_not(None).label("deleted"),
+                )
+                .join(web_posts, web_posts.c.id == requested.c.post_id)
+                .join(current, (current.c.post_id == web_posts.c.id) & current.c.canonical.is_(True))
+                .where(requested.c.slug.in_(sorted(set(slugs))))
+                .order_by(requested.c.slug)
+            ).mappings()
+            return [dict(row) for row in rows]
+
     def revisions(self, post_id: int) -> list[dict]:
         with self.engine.connect() as connection:
             return [

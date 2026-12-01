@@ -6,6 +6,7 @@ import os
 import pty
 import shutil
 import select
+import socket
 import socketserver
 import sys
 import subprocess
@@ -799,5 +800,91 @@ class CliTests(unittest.TestCase):
         sig = Path(self.tmp.name) / "sig"; sig.write_bytes(signed)
         result = subprocess.run(["ssh-keygen", "-Y", "verify", "-n", cli.NAMESPACE, "-f", str(allowed), "-I", "test", "-s", str(sig)], input=message, capture_output=True, check=False)
         self.assertEqual(result.returncode, 0, result.stderr.decode())
+
+class FakeProxy:
+    # Records the first bytes of every connection; never answers, so a proxied request fails fast.
+    def __init__(self):
+        self.sock = socket.create_server(("127.0.0.1", 0))
+        self.url = "http://127.0.0.1:%d" % self.sock.getsockname()[1]
+        self.received = []
+        threading.Thread(target=self._serve, daemon=True).start()
+
+    def _serve(self):
+        while True:
+            try:
+                conn, _ = self.sock.accept()
+            except OSError:
+                return
+            with conn:
+                conn.settimeout(2)
+                try:
+                    self.received.append(conn.recv(65536))
+                except OSError:
+                    self.received.append(b"")
+
+    def close(self):
+        self.sock.close()
+
+
+PROXY_CLIENT = """
+import sys
+from ween_tweet import cli
+try:
+    print(cli._request(sys.argv[1], "/api/admin/timeline", {"text": "x"}, bearer="secret-token"))
+except cli.CliError as error:
+    print("error:", error)
+"""
+
+
+class ProxyTests(unittest.TestCase):
+    def setUp(self):
+        self.proxy = FakeProxy()
+        self.addCleanup(self.proxy.close)
+
+    def run_client(self, server):
+        # A fresh interpreter, so urllib reads the proxy settings at import as the real CLI does.
+        # With proxy variables in the environment, urllib ignores the macOS system proxy config.
+        env = {k: v for k, v in os.environ.items() if not k.lower().endswith("_proxy")}
+        env.update(http_proxy=self.proxy.url, HTTP_PROXY=self.proxy.url,
+                   https_proxy=self.proxy.url, HTTPS_PROXY=self.proxy.url)
+        return subprocess.run([sys.executable, "-c", PROXY_CLIENT, server], env=env,
+                              capture_output=True, text=True, timeout=30)
+
+    def test_loopback_http_server_bypasses_proxy(self):
+        seen = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                seen.append(self.headers.get("Authorization"))
+                self.rfile.read(int(self.headers.get("Content-Length", 0)))
+                body = b'{"ok":true}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        server = LocalServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        for host in ("127.0.0.1", "localhost"):
+            with self.subTest(host=host):
+                seen.clear()
+                result = self.run_client(f"http://{host}:{server.server_port}")
+                self.assertEqual(result.stdout.strip(), "{'ok': True}", result.stderr)
+                self.assertEqual(seen, ["Bearer secret-token"])
+        self.assertEqual(self.proxy.received, [])
+
+    def test_https_server_still_uses_proxy(self):
+        result = self.run_client("https://ween.invalid")
+        self.assertIn("error:", result.stdout, result.stderr)
+        self.assertTrue(self.proxy.received)
+        self.assertTrue(self.proxy.received[0].startswith(b"CONNECT ween.invalid:443 "))
+        self.assertNotIn(b"secret-token", b"".join(self.proxy.received))
+
 
 if __name__ == "__main__": unittest.main()

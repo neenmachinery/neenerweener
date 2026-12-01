@@ -15,8 +15,21 @@ router = APIRouter()
 ATOM = "http://www.w3.org/2005/Atom"
 SITEMAP = "http://www.sitemaps.org/schemas/sitemap/0.9"
 CACHE_CONTROL = "public, max-age=300"
-# The src of a raw <img> that the editor writes for a resized image; other raw HTML stays as Henry wrote it.
-RAW_MEDIA_SRC = re.compile(r"""(<img\b[^>]*?\ssrc=["']?)(?=/media/)""", re.IGNORECASE)
+# Characters XML 1.0 does not allow; one in any post would make the whole feed unparseable.
+XML_ILLEGAL = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff\ufffe\uffff]")
+# In raw HTML: a comment (left as is; an unterminated one runs to the end, as in HTML) or the name of a start tag.
+RAW_COMMENT_OR_TAG = re.compile(r"<!--.*?(?:-->|\Z)|<(?P<tag>[A-Za-z][^\s/>]*)", re.DOTALL)
+# Script, style, textarea and title bodies are not parsed as tags and are left as is.
+RAW_TEXT_END = {
+    name: re.compile(rf"</{name}\s*>", re.IGNORECASE) for name in ("script", "style", "textarea", "title")
+}
+# One attribute of a start tag, in order, with an optional quoted or unquoted value.
+RAW_ATTR = re.compile(
+    r"""(?P<lead>\s+(?P<name>[^\s"'>/=]+)\s*=\s*)(?P<value>"[^"]*"|'[^']*'|[^\s"'=<>`]+)|\s+[^\s"'>/=]+|\s+|/""",
+)
+RAW_URL_ATTRS = {"src", "href", "poster", "srcset"}
+SRCSET_URL = re.compile(r"[,\t\n\f\r ]*(?P<url>[^,\t\n\f\r ][^\t\n\f\r ]*)")
+SRCSET_DESCRIPTORS = re.compile(r"(?:[^,(]|\([^)]*(?:\)|$))*,?")
 
 
 def origin() -> str:
@@ -27,7 +40,18 @@ def atom_date(value: str) -> str:
     return f"{value}T00:00:00Z"
 
 
+def strip_xml_illegal(root: Element) -> None:
+    for element in root.iter():
+        if element.text:
+            element.text = XML_ILLEGAL.sub("", element.text)
+        if element.tail:
+            element.tail = XML_ILLEGAL.sub("", element.tail)
+        for name, value in element.attrib.items():
+            element.attrib[name] = XML_ILLEGAL.sub("", value)
+
+
 def xml_response(request: Request, root: Element, media_type: str) -> Response:
+    strip_xml_illegal(root)
     return etag_response(
         request,
         tostring(root, encoding="utf-8", xml_declaration=True),
@@ -36,12 +60,80 @@ def xml_response(request: Request, root: Element, media_type: str) -> Response:
     )
 
 
+def absolute_path(value: str) -> str:
+    # Browsers strip leading whitespace from URLs and read "//" and "/\\" as protocol-relative.
+    path = value.lstrip()
+    if path.startswith("/") and not path.startswith(("//", "/\\")):
+        return origin() + path
+    return value
+
+
+def absolute_srcset(value: str) -> str:
+    out = []
+    position = 0
+    while (found := SRCSET_URL.match(value, position)) is not None:
+        url = found.group("url")
+        out.append(value[position:found.start("url")])
+        out.append(absolute_path(url) if url.startswith("/") else url)
+        position = found.end()
+        # A comma inside a URL is literal; a trailing comma ends the candidate without descriptors.
+        if not url.endswith(","):
+            end = SRCSET_DESCRIPTORS.match(value, position).end()
+            out.append(value[position:end])
+            position = end
+    out.append(value[position:])
+    return "".join(out)
+
+
+def absolute_attributes(html: str, start: int) -> tuple[str, int]:
+    """Rewrite the attributes of the start tag whose name ends at start; return them and where the tag ends."""
+    out = []
+    position = start
+    while position < len(html) and html[position] != ">":
+        found = RAW_ATTR.match(html, position)
+        if found is None:
+            break
+        text = found.group(0)
+        if found.group("name") and found.group("name").lower() in RAW_URL_ATTRS:
+            fix = absolute_srcset if found.group("name").lower() == "srcset" else absolute_path
+            value = found.group("value")
+            if value[0] in "\"'":
+                value = value[0] + fix(value[1:-1]) + value[0]
+            else:
+                value = fix(value)
+            text = found.group("lead") + value
+        out.append(text)
+        position = found.end()
+    return "".join(out), position
+
+
+def absolute_raw_urls(html: str) -> str:
+    """Make root-relative src, href, poster and srcset values in raw HTML start tags absolute."""
+    out = []
+    position = 0
+    while (found := RAW_COMMENT_OR_TAG.search(html, position)) is not None:
+        out.append(html[position:found.end()])
+        position = found.end()
+        if found.group("tag") is None:
+            continue
+        attributes, position = absolute_attributes(html, position)
+        out.append(attributes)
+        end = RAW_TEXT_END.get(found.group("tag").lower())
+        if end is not None:
+            close = end.search(html, position)
+            stop = close.end() if close else len(html)
+            out.append(html[position:stop])
+            position = stop
+    out.append(html[position:])
+    return "".join(out)
+
+
 def feed_html(body: str, post_url: str) -> str:
     tokens = post_markdown.md.parse(body, {})
     for token in tokens:
         for item in [token, *(token.children or [])]:
             if item.type in ("html_block", "html_inline"):
-                item.content = RAW_MEDIA_SRC.sub(lambda found: found.group(1) + origin(), item.content)
+                item.content = absolute_raw_urls(item.content)
             for attribute in ("href", "src"):
                 value = item.attrGet(attribute)
                 if value is None:
@@ -144,15 +236,12 @@ def sitemap(request: Request) -> Response:
 
     add("/")
     add("/timeline")
-    add("/canvas")
-    add("/forum")
     try:
         posts = [post for post in app.post_catalog.list_public() if not post["draft"]]
     except app.CatalogUnavailable as exc:
         raise app._catalog_unavailable(exc) from exc
     for post in posts:
         add(f"/posts/{post['slug']}", post["date"])
-    projects = code_browser.CODE_DIR.iterdir() if code_browser.CODE_DIR.is_dir() else ()
-    for project in sorted(path.name for path in projects if path.is_dir() and code_browser.PROJECT.fullmatch(path.name)):
+    for project in code_browser.project_names():
         add(f"/code/{project}")
     return xml_response(request, root, "application/xml; charset=utf-8")
