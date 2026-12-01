@@ -125,12 +125,12 @@ test("csrf protects create, duplicate create is ignored, and a 401 preserves the
 });
 
 test("pagination deduplicates ids", async () => {
-  const fetch = loggedInFetch([[entry(1), entry(2)], [entry(2), entry(3)]]);
+  const fetch = loggedInFetch([[entry(3), entry(2)], [entry(2), entry(1)]]);
   await render(fetch);
   await flush();
   click("load more");
   await flush();
-  expect([...document.querySelectorAll(".timeline-entry")].map((e) => e.id)).toEqual(["entry-1", "entry-2", "entry-3"]);
+  expect([...document.querySelectorAll(".timeline-entry")].map((e) => e.id)).toEqual(["entry-3", "entry-2", "entry-1"]);
 });
 
 test("create is guarded and edit saves the full replacement", async () => {
@@ -164,7 +164,7 @@ test("delete cancel preserves the entry, delete removes it and restores focus", 
   const fetch = loggedInFetch();
   fetch.mockImplementation(async (url: string) => {
     if (url === "/api/admin/session") return ok(session);
-    if (url === "/api/timeline") return ok({ entries: [entry(1), entry(2)], next_cursor: null, now });
+    if (url === "/api/timeline") return ok({ entries: [entry(2), entry(1)], next_cursor: null, now });
     return ok({});
   });
   await render(fetch);
@@ -173,11 +173,11 @@ test("delete cancel preserves the entry, delete removes it and restores focus", 
   click("delete");
   expect((document.activeElement as HTMLButtonElement)?.textContent?.startsWith("cancel")).toBe(true);
   click("cancel");
-  expect(document.querySelector("#entry-1")).not.toBeNull();
+  expect(document.querySelector("#entry-2")).not.toBeNull();
   click("delete");
   click("confirm delete");
   await flush();
-  expect(document.querySelector("#entry-1")).toBeNull();
+  expect(document.querySelector("#entry-2")).toBeNull();
   expect((document.activeElement as HTMLButtonElement)?.getAttribute("data-action")).toBe("edit");
 });
 
