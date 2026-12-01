@@ -595,6 +595,34 @@ function PostPage({ slug }: { slug: string }) {
     }
     return () => copiers.forEach((c) => c.stop());
   }, [data]);
+  useEffect(() => {
+    if (!data) return;
+    // createRoot replaces the server markup the browser already matched to the URL's #fragment, so the new nodes
+    // are not :target and a note's <details> the browser opened is closed again. Redo that here; .target stands in
+    // for :target in the CSS. No scroll: the new markup has the same layout, so the browser's fragment scroll (or the
+    // reader's own scroll since) still holds. hashchange keeps .target on the current fragment only; only the element
+    // this effect marked loses it, so a "target" class in the post's own html stays.
+    let marked: Element | null = null;
+    const show = () => {
+      const root = body.current;
+      if (!root) return;
+      marked?.classList.remove("target");
+      marked = null;
+      const el = fragmentTarget(root);
+      if (!el) return;
+      if (!el.classList.contains("target")) {
+        el.classList.add("target");
+        marked = el;
+      }
+      for (let d = el.closest("details"); d; d = d.parentElement?.closest("details") ?? null) d.open = true;
+    };
+    show();
+    addEventListener("hashchange", show);
+    return () => {
+      removeEventListener("hashchange", show);
+      marked?.classList.remove("target");
+    };
+  }, [data]);
   const back = <Back href="/" />;
   if (error)
     return (
@@ -621,6 +649,23 @@ function PostPage({ slug }: { slug: string }) {
       {admin && root && <admin.PostAnnotationAdmin root={root} slug={slug} expire={expire} onChanged={() => refreshPost((signal) => reload(signal))} />}
     </article>
   );
+}
+
+// The element in `root` the URL's #fragment names, as the browser finds it: the raw id, then the percent-decoded one.
+function fragmentTarget(root: HTMLElement) {
+  const raw = location.hash.slice(1);
+  if (!raw) return null;
+  let decoded = raw;
+  try {
+    decoded = decodeURIComponent(raw);
+  } catch {
+    // a malformed escape: only the raw id can match
+  }
+  for (const id of [raw, decoded]) {
+    const el = document.getElementById(id);
+    if (el && root.contains(el)) return el;
+  }
+  return null;
 }
 
 // Each wrapped code block's copier, so a second run over the same block finds the one it already has.
