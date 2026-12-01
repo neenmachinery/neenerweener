@@ -190,7 +190,7 @@ test("delete arms inline with id names, Escape disarms back to delete, one DELET
   await flush();
   expect(named("edit entry 42")?.textContent).toBe("editloading");
   const del = named("delete entry 42")!;
-  expect(del.textContent).toBe("deletedelete");
+  expect(del.textContent).toBe("delete");
   act(() => del.click());
   const group = named("delete entry 42?")!;
   expect(group.getAttribute("role")).toBe("group");
@@ -230,6 +230,27 @@ test("a failed delete stays armed and shows the server detail", async () => {
   expect(document.querySelector("#entry-42 [role=alert]")?.textContent).toBe("invalid timeline id");
 });
 
+// A timeline entry removed elsewhere still says entry, though the shared 404 text is the generic "not found".
+test.each([
+  ["delete", "DELETE"],
+  ["edit", "GET"],
+])("a 404 on %s of a timeline entry removes it and says entry not found", async (action, method) => {
+  const fetch = loggedInFetch([[entry(42), entry(43)]]);
+  fetch.mockImplementation(async (url: string, init?: RequestInit) => {
+    if (url === "/api/admin/session") return ok(session);
+    if (url === "/api/timeline") return ok({ entries: [entry(42), entry(43)], next_cursor: null, now });
+    if (url === "/api/admin/timeline/42" && (init?.method ?? "GET") === method) return bad(404, "x");
+    return ok({});
+  });
+  await render(fetch);
+  await flush();
+  act(() => named(`${action} entry 42`)!.click());
+  if (action === "delete") act(() => named("confirm delete entry 42")!.click());
+  await flush();
+  expect(document.querySelector("#entry-42")).toBeNull();
+  expect(document.querySelector('[role="status"].sr-only')?.textContent).toBe("entry not found");
+});
+
 test("edit opens the private body with id names; Escape cancels to edit; a failed save keeps the draft", async () => {
   const fetch = loggedInFetch([[entry(42)]]);
   fetch.mockImplementation(async (url: string, init?: RequestInit) => {
@@ -247,7 +268,7 @@ test("edit opens the private body with id names; Escape cancels to edit; a faile
   expect(box.value).toBe("private *markdown*");
   expect(document.activeElement).toBe(box);
   expect(named("save entry 42")?.textContent).toBe("savesaving");
-  expect(named("cancel edit entry 42")?.textContent).toBe("cancelcancel");
+  expect(named("cancel edit entry 42")?.textContent).toBe("cancel");
   key(box, "Escape");
   expect(document.querySelector("textarea[aria-label='edit entry 42']")).toBeNull();
   expect(document.activeElement).toBe(named("edit entry 42"));
@@ -502,6 +523,41 @@ test("remove buttons have unique names by position that renumber after a removal
   act(() => document.querySelector<HTMLButtonElement>('[aria-label="remove image 2"]')!.click());
   expect(removeNames()).toEqual(["remove image 1", "remove image 2"]);
   expect([...document.querySelectorAll(".attachment img")].map((img) => img.getAttribute("src"))).toEqual(["blob:preview-0", "blob:preview-2"]);
+});
+
+// Clicks a remove button the way a keyboard user would: focused first.
+const removeFocused = (n: number) =>
+  act(() => {
+    const button = document.querySelector<HTMLButtonElement>(`[aria-label="remove image ${n}"]`)!;
+    button.focus();
+    button.click();
+  });
+
+test("removing an image moves focus to the next remove button, else the previous one, else the file input", async () => {
+  previews();
+  await render(mediaFetch());
+  pick([png("a"), png("b"), png("c")]);
+  await flush();
+  removeFocused(2);
+  expect(document.activeElement?.getAttribute("aria-label")).toBe("remove image 2");
+  expect(document.activeElement?.closest(".attachment")?.querySelector("img")?.getAttribute("src")).toBe("blob:preview-2");
+  removeFocused(2);
+  expect(document.activeElement?.getAttribute("aria-label")).toBe("remove image 1");
+  removeFocused(1);
+  expect(rows()).toHaveLength(0);
+  expect(document.activeElement).toBe(fileInput());
+});
+
+test("each alt text field is named for its image and keeps the visible label", async () => {
+  previews();
+  await render(mediaFetch());
+  pick([png("a"), png("b")]);
+  await flush();
+  const fields = [...document.querySelectorAll<HTMLInputElement>(".attachment input")];
+  expect(fields.map((f) => f.getAttribute("aria-label"))).toEqual(["alt text for image 1", "alt text for image 2"]);
+  for (const f of fields) expect(f.closest("label")?.textContent).toBe("alt text");
+  removeFocused(1);
+  expect(document.querySelector(".attachment input")?.getAttribute("aria-label")).toBe("alt text for image 1");
 });
 
 test("unmounting the composer revokes each live preview exactly once", async () => {
