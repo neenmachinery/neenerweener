@@ -744,6 +744,74 @@ def test_challenge_and_exchange_rates_persist(machine_app):
     )
 
 
+def _challenge(client, fingerprint, ip):
+    return client.post(
+        "/api/cli/auth/challenge",
+        headers={"X-Real-IP": ip},
+        json={"key_fingerprint": fingerprint},
+    )
+
+
+def test_unknown_fingerprint_flood_does_not_block_admin_challenges(machine_app):
+    _private, _public, _store, _secret = machine_app
+    client = TestClient(app.app, base_url="http://127.0.0.1")
+    known = next(iter(MachineAuthConfig.from_env().keys))
+    unknown = "SHA256:" + "a" * 43
+    for host in range(machine_auth.CHALLENGE_GLOBAL_LIMIT // machine_auth.CHALLENGE_IP_LIMIT):
+        for _ in range(machine_auth.CHALLENGE_IP_LIMIT):
+            assert _challenge(client, unknown, f"203.0.113.{host}").status_code == 201
+    limited = _challenge(client, unknown, "192.0.2.60")
+    assert limited.status_code == 429
+    assert limited.headers["Retry-After"].isdigit()
+    assert _challenge(client, known, "192.0.2.61").status_code == 201
+    assert _challenge(client, unknown, "192.0.2.62").status_code == 429
+
+
+def test_admin_challenges_keep_the_per_ip_limit_shared_with_other_traffic(machine_app):
+    _private, _public, _store, _secret = machine_app
+    client = TestClient(app.app, base_url="http://127.0.0.1")
+    known = next(iter(MachineAuthConfig.from_env().keys))
+    unknown = "SHA256:" + "a" * 43
+    for _ in range(machine_auth.CHALLENGE_IP_LIMIT):
+        assert _challenge(client, unknown, "198.51.100.8").status_code == 201
+    assert _challenge(client, known, "198.51.100.8").status_code == 429
+    assert _challenge(client, known, "198.51.100.9").status_code == 201
+
+
+def test_admin_challenge_bucket_is_limited_and_separate(machine_app):
+    _private, _public, store, secret = machine_app
+    client = TestClient(app.app, base_url="http://127.0.0.1")
+    known = next(iter(MachineAuthConfig.from_env().keys))
+    unknown = "SHA256:" + "a" * 43
+    fingerprint_key = rate_limit_key(secret, "fingerprint", known)
+    with store.engine.begin() as connection:
+        connection.execute(
+            insert(machine_auth_events),
+            [
+                {
+                    "event": "challenge",
+                    "ip_key": index.to_bytes(32, "big"),
+                    "fingerprint_key": fingerprint_key,
+                }
+                for index in range(machine_auth.CHALLENGE_ADMIN_KEY_LIMIT - 1)
+            ],
+        )
+    assert _challenge(client, known, "192.0.2.70").status_code == 201
+    limited = _challenge(client, known, "192.0.2.71")
+    assert limited.status_code == 429
+    assert limited.headers["Retry-After"].isdigit()
+    # Admin challenges never count against the bucket other traffic shares.
+    assert _challenge(client, unknown, "192.0.2.72").status_code == 201
+    with store.engine.connect() as connection:
+        tagged = connection.execute(
+            select(machine_auth_events.c.fingerprint_key).where(
+                machine_auth_events.c.event == "challenge"
+            )
+        ).scalars().all()
+    assert tagged.count(None) == 1
+    assert tagged.count(fingerprint_key) == machine_auth.CHALLENGE_ADMIN_KEY_LIMIT
+
+
 def test_successful_exchange_clears_ip_and_fingerprint_failures(machine_app):
     private, _public, store, _secret = machine_app
     client = TestClient(app.app, base_url="http://127.0.0.1")

@@ -59,6 +59,13 @@ RATE_WINDOW_MINUTES = 15
 EXCHANGE_GLOBAL_FAILURE_LIMIT = 1000
 # A request with no usable client IP has no per-IP bucket, so it keeps the old global cap.
 NO_IP_EXCHANGE_GLOBAL_FAILURE_LIMIT = 30
+# Challenge issuance per RATE_WINDOW_MINUTES. The per-IP cap applies to every request.
+CHALLENGE_IP_LIMIT = 30
+# Challenges for fingerprints not in ADMIN_SSH_KEYS share this global bucket.
+CHALLENGE_GLOBAL_LIMIT = 300
+# Each ADMIN_SSH_KEYS fingerprint has its own bucket (tagged by fingerprint_key), so
+# other traffic cannot exhaust the challenges the `tweet` CLI needs.
+CHALLENGE_ADMIN_KEY_LIMIT = 300
 MAX_REQUEST_BYTES = 16_384
 ARMORED_SIGNATURE = re.compile(
     r"\A-----BEGIN SSH SIGNATURE-----\n"
@@ -455,24 +462,40 @@ class MachineAuthStore:
         ip_key = (
             rate_limit_key(config.rate_secret, "ip", client_ip) if client_ip else None
         )
+        known = fingerprint in config.keys
+        # Challenges for a configured key are tagged with that key's fingerprint_key and
+        # counted in its own bucket; all other challenges have none and share one bucket.
+        fingerprint_key = (
+            rate_limit_key(config.rate_secret, "fingerprint", fingerprint)
+            if known
+            else None
+        )
+        fingerprint_column = machine_auth_events.c.fingerprint_key
+        global_limit = (
+            (fingerprint_column == fingerprint_key, CHALLENGE_ADMIN_KEY_LIMIT)
+            if known
+            else (fingerprint_column.is_(None), CHALLENGE_GLOBAL_LIMIT)
+        )
         with self.engine.begin() as connection:
             self._lock(connection)
             retry = self._retry_after(
                 connection,
                 "challenge",
                 (
-                    ((machine_auth_events.c.ip_key == ip_key, 30),)
+                    ((machine_auth_events.c.ip_key == ip_key, CHALLENGE_IP_LIMIT),)
                     if ip_key is not None
                     else ()
                 )
-                + ((None, 300),),
+                + (global_limit,),
                 now,
-                15,
+                RATE_WINDOW_MINUTES,
             )
             if retry:
                 raise Throttled(retry)
             connection.execute(
-                insert(machine_auth_events).values(event="challenge", ip_key=ip_key)
+                insert(machine_auth_events).values(
+                    event="challenge", ip_key=ip_key, fingerprint_key=fingerprint_key
+                )
             )
             connection.execute(
                 insert(machine_auth_challenges).values(
@@ -483,7 +506,7 @@ class MachineAuthStore:
                     expires_at=expires_at,
                 )
             )
-            discard_id = dummy_id if fingerprint in config.keys else challenge_id
+            discard_id = dummy_id if known else challenge_id
             connection.execute(
                 delete(machine_auth_challenges).where(
                     machine_auth_challenges.c.challenge_id == discard_id
