@@ -92,7 +92,8 @@ test("signed out, a deep link shows sign in without nav, then the requested page
   await render("/admin/profile", server({ signedIn: false }));
   expect(h1s()).toEqual(["admin"]);
   expect(visible("h2").map((h) => h.textContent)).toEqual(["sign in"]);
-  expect(document.querySelector("nav")).toBeNull();
+  // Only the site links in the footer; no admin nav.
+  expect(document.querySelector('nav:not([aria-label="site"])')).toBeNull();
   expect(document.title).toBe("sign in · admin");
   const password = document.querySelector<HTMLInputElement>("#password")!;
   password.value = "fixture";
@@ -179,6 +180,26 @@ test("a failed overview count shows the error and retry loads it again", async (
   expect(visible(".admin-links a").map((a) => a.textContent)[0]).toBe("timeline2 entries");
 });
 
+test("a failed overview refresh keeps the shown count with the error, and a later success clears it", async () => {
+  let fail = false;
+  let n = 2;
+  await render("/admin", server({ count: () => (fail ? bad(503) : ok({ entry_count: n })) }));
+  const count = () => visible(".admin-links a")[0]?.textContent;
+  const alerts = () => visible('[role="alert"]').map((p) => p.textContent);
+  expect(count()).toBe("timeline2 entries");
+  fail = true;
+  await click(navLink("timeline"));
+  await click(navLink("overview"));
+  expect(count()).toBe("timeline2 entries");
+  expect(alerts()).toContain("unavailable, try again");
+  fail = false;
+  n = 3;
+  await click(navLink("timeline"));
+  await click(navLink("overview"));
+  expect(count()).toBe("timeline3 entries");
+  expect(alerts()).not.toContain("unavailable, try again");
+});
+
 test("the overview count is current after a post and a delete on the timeline page", async () => {
   let n = 1;
   let gate: Promise<void> | undefined;
@@ -214,6 +235,215 @@ test("the overview count is current after a post and a delete on the timeline pa
   await act(async () => open());
   await flush();
   expect(count()).toBe("timeline1 entry");
+});
+
+// The timeline answers its first page from entries and cursor (or fails while fail is set), and older pages from
+// older[before]. Post, edit and delete answer as the server would. hold("first") or hold("more") holds those answers.
+function liveTimeline(first: unknown[]) {
+  const state = {
+    entries: first,
+    cursor: null as number | null,
+    fail: false,
+    profileFail: false,
+    older: {} as Record<number, { entries: unknown[]; next_cursor: number | null }>,
+    gates: {} as Record<"first" | "more", Promise<void> | undefined>,
+    posted: undefined as unknown,
+    saved: undefined as unknown,
+  };
+  const base = server();
+  const now = "2026-01-03T00:00:00Z";
+  const fetch = vi.fn(async (url: string, init?: RequestInit) => {
+    if (url === "/api/timeline") {
+      // Read before waiting: the answer is what the server had when the request arrived.
+      const [entries, cursor, fail] = [state.entries, state.cursor, state.fail];
+      await state.gates.first;
+      return fail ? bad(503) : ok({ entries, next_cursor: cursor, now });
+    }
+    if (url.startsWith("/api/timeline?before=")) {
+      const page = state.older[Number(url.split("=")[1])] ?? { entries: [], next_cursor: null };
+      await state.gates.more;
+      return ok({ ...page, now });
+    }
+    if (url === "/api/profile" && state.profileFail) return bad(503);
+    if (url === "/api/admin/timeline" && init?.method === "POST") return ok(state.posted);
+    if (url.startsWith("/api/admin/timeline/") && init?.method === "DELETE") return { ok: true, status: 204, headers: new Headers(), json: () => Promise.reject() };
+    if (url === "/api/admin/timeline/1" && init?.method === "PATCH") return ok(state.saved);
+    if (url === "/api/admin/timeline/1" && init?.method === "GET") return ok({ ...entry, body_markdown: "fixture markdown" });
+    return base(url);
+  });
+  // Holds the next answers of that kind until the returned function is called.
+  const hold = (kind: "first" | "more" = "first") => {
+    let open = () => {};
+    state.gates[kind] = new Promise((resolve) => (open = resolve));
+    return async () => {
+      state.gates[kind] = undefined;
+      await act(async () => open());
+      for (let i = 0; i < 3; i++) await flush();
+    };
+  };
+  return { state, fetch, hold };
+}
+const second = { ...entry, id: 2, html: "<p>fixture second</p>" };
+const third = { ...entry, id: 3, html: "<p>fixture third</p>" };
+const shownEntries = () => visible(".timeline-entry").map((e) => e.id);
+const typeInto = (el: HTMLTextAreaElement, value: string) =>
+  act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(el, value);
+    el.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+const at = (id: number) => ({ ...entry, id, html: `<p>fixture ${id}</p>` });
+const button = (label: string) => visible("button").find((b) => b.textContent?.startsWith(label));
+const named = (name: string) => visible("button").find((b) => b.getAttribute("aria-label") === name)!;
+const away = async () => {
+  await click(navLink("overview"));
+  await click(navLink("timeline"));
+};
+
+test("showing the timeline page again fetches it again, quietly, and shows an entry added elsewhere", async () => {
+  const { state, fetch, hold } = liveTimeline([entry]);
+  await render("/admin/timeline", fetch);
+  expect(shownEntries()).toEqual(["entry-1"]);
+  // Posted with the tweet CLI or from another tab while the page was hidden.
+  state.entries = [second, entry];
+  const release = hold();
+  await away();
+  expect(fetch.mock.calls.filter(([url]) => url === "/api/timeline")).toHaveLength(2);
+  // While the refresh runs, the shown entries stay and no loading line shows.
+  expect(shownEntries()).toEqual(["entry-1"]);
+  expect(visible(".entries .admin-state")).toEqual([]);
+  await release();
+  expect(shownEntries()).toEqual(["entry-2", "entry-1"]);
+});
+
+test("a timeline refresh keeps an open edit's unsaved text and the compose draft, and shows changes made elsewhere", async () => {
+  const { state, fetch } = liveTimeline([second, entry]);
+  await render("/admin/timeline", fetch);
+  await typeInto(visible('[aria-label="new entry"]')[0] as HTMLTextAreaElement, "unsaved draft");
+  await click(named("edit entry 1"));
+  const box = () => visible('[aria-label="edit entry 1"]')[0] as HTMLTextAreaElement | undefined;
+  expect(box()?.value).toBe("fixture markdown");
+  await typeInto(box()!, "unsaved edit");
+  state.entries = [third, { ...second, html: "<p>fixture changed</p>", edited_at: "2026-01-02T05:00:00Z" }, entry];
+  await away();
+  expect(shownEntries()).toEqual(["entry-3", "entry-2", "entry-1"]);
+  expect(visible("#entry-2")[0].textContent).toContain("fixture changed");
+  expect(box()?.value).toBe("unsaved edit");
+  expect((visible('[aria-label="new entry"]')[0] as HTMLTextAreaElement).value).toBe("unsaved draft");
+});
+
+test("an entry deleted here while a timeline refresh runs stays deleted", async () => {
+  const { fetch, hold } = liveTimeline([second, entry]);
+  await render("/admin/timeline", fetch);
+  const release = hold();
+  await away();
+  await click(named("delete entry 2"));
+  await click(named("confirm delete entry 2"));
+  expect(shownEntries()).toEqual(["entry-1"]);
+  // The refresh was answered before the delete, so it still has entry 2.
+  await release();
+  expect(shownEntries()).toEqual(["entry-1"]);
+});
+
+test("an entry posted here while a timeline refresh runs stays on top, in order with the refreshed ones", async () => {
+  const { state, fetch, hold } = liveTimeline([entry]);
+  await render("/admin/timeline", fetch);
+  state.entries = [second, entry];
+  const release = hold();
+  await away();
+  state.posted = third;
+  await typeInto(visible('[aria-label="new entry"]')[0] as HTMLTextAreaElement, "fixture third");
+  await click(visible("button").find((b) => b.textContent?.startsWith("post"))!);
+  expect(shownEntries()).toEqual(["entry-3", "entry-1"]);
+  await release();
+  expect(shownEntries()).toEqual(["entry-3", "entry-2", "entry-1"]);
+});
+
+test("an edit saved here while a timeline refresh runs is not reverted by the refresh", async () => {
+  const { state, fetch, hold } = liveTimeline([entry]);
+  await render("/admin/timeline", fetch);
+  await click(named("edit entry 1"));
+  const release = hold();
+  await away();
+  state.saved = { ...entry, html: "<p>fixture saved</p>", edited_at: "2026-01-03T00:00:00Z", edited_zone: "EST", body_markdown: "fixture saved" };
+  await typeInto(visible('[aria-label="edit entry 1"]')[0] as HTMLTextAreaElement, "fixture saved");
+  await click(named("save entry 1"));
+  expect(visible("#entry-1")[0].textContent).toContain("fixture saved");
+  await release();
+  expect(visible("#entry-1")[0].textContent).toContain("fixture saved");
+});
+
+test("a failed timeline refresh keeps the entries and load more, and shows the error with a retry", async () => {
+  const { state, fetch } = liveTimeline([second]);
+  state.cursor = 2;
+  await render("/admin/timeline", fetch);
+  state.fail = true;
+  await away();
+  expect(shownEntries()).toEqual(["entry-2"]);
+  const alerts = () => visible(".entries .admin-state [role='alert']");
+  expect(alerts()).toHaveLength(1);
+  expect(alerts()[0].textContent).not.toBe("");
+  expect(visible("button").some((b) => b.textContent?.startsWith("load more"))).toBe(true);
+  state.fail = false;
+  await click(visible("button").find((b) => b.textContent?.startsWith("retry"))!);
+  expect(alerts()).toHaveLength(0);
+  expect(shownEntries()).toEqual(["entry-2"]);
+});
+
+test("when the profile fails on the first load, retry shows the list and load more", async () => {
+  const { state, fetch } = liveTimeline([second]);
+  state.cursor = 2;
+  state.profileFail = true;
+  await render("/admin/timeline", fetch);
+  expect(visible(".entries .admin-state [role='alert']")).toHaveLength(1);
+  state.profileFail = false;
+  await click(button("retry")!);
+  expect(visible(".entries .admin-state [role='alert']")).toHaveLength(0);
+  expect(shownEntries()).toEqual(["entry-2"]);
+  expect(button("load more")).toBeDefined();
+});
+
+test("a refresh past a gap keeps the older entries and an open edit, and load more fills the gap in order", async () => {
+  const { state, fetch } = liveTimeline([at(11), at(10)]);
+  state.cursor = 10;
+  state.older[10] = { entries: [entry], next_cursor: null };
+  await render("/admin/timeline", fetch);
+  await click(button("load more")!);
+  expect(shownEntries()).toEqual(["entry-11", "entry-10", "entry-1"]);
+  expect(button("load more")).toBeUndefined();
+  await click(named("edit entry 1"));
+  await typeInto(visible('[aria-label="edit entry 1"]')[0] as HTMLTextAreaElement, "unsaved edit");
+  // More than a page was posted elsewhere: the fresh first page ends above everything shown.
+  [state.entries, state.cursor] = [[at(30), at(29)], 29];
+  await away();
+  expect(shownEntries()).toEqual(["entry-30", "entry-29", "entry-11", "entry-10", "entry-1"]);
+  expect((visible('[aria-label="edit entry 1"]')[0] as HTMLTextAreaElement).value).toBe("unsaved edit");
+  state.older[29] = { entries: [at(13), at(12), at(11)], next_cursor: 11 };
+  state.older[11] = { entries: [at(10), entry], next_cursor: null };
+  await click(button("load more")!);
+  expect(shownEntries()).toEqual(["entry-30", "entry-29", "entry-13", "entry-12", "entry-11", "entry-10", "entry-1"]);
+  await click(button("load more")!);
+  expect(button("load more")).toBeUndefined();
+  expect((visible('[aria-label="edit entry 1"]')[0] as HTMLTextAreaElement).value).toBe("unsaved edit");
+});
+
+test("a load more answered after a refresh found a gap keeps the gap loadable", async () => {
+  const { state, fetch, hold } = liveTimeline([at(11), at(10)]);
+  state.cursor = 10;
+  state.older[10] = { entries: [entry], next_cursor: null };
+  await render("/admin/timeline", fetch);
+  const release = hold("more");
+  await click(button("load more")!);
+  [state.entries, state.cursor] = [[at(30), at(29)], 29];
+  await away();
+  await release();
+  expect(shownEntries()).toEqual(["entry-30", "entry-29", "entry-11", "entry-10", "entry-1"]);
+  state.older[29] = { entries: [at(12), at(11)], next_cursor: 11 };
+  state.older[11] = { entries: [at(10), entry], next_cursor: null };
+  await click(button("load more")!);
+  expect(fetch.mock.calls.map(([url]) => url).filter((url) => url.startsWith("/api/timeline?"))).toEqual(["/api/timeline?before=10", "/api/timeline?before=29"]);
+  expect(shownEntries()).toEqual(["entry-30", "entry-29", "entry-12", "entry-11", "entry-10", "entry-1"]);
+  await click(button("load more")!);
+  expect(button("load more")).toBeUndefined();
 });
 
 // Each overview request waits until the test answers it with a count.

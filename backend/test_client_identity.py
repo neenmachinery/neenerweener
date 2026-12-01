@@ -106,3 +106,74 @@ def test_spoofed_forwarded_for_does_not_change_identity(monkeypatch):
     monkeypatch.setattr(client_identity, "_missing_header_warned", True)
     spoofed = [(b"x-forwarded-for", b"192.0.2.99, 198.51.100.1"), *real_ip(b"203.0.113.50")]
     assert railway_client_ip(spoofed) == railway_client_ip([CDN, *real_ip(b"203.0.113.50")]) == "203.0.113.50"
+
+
+# Per-IP rate limits key IPv6 on its /64: one host or customer usually holds a whole /64.
+@pytest.mark.parametrize(
+    ("ip", "expected"),
+    [
+        ("198.51.100.7", "198.51.100.7"),
+        ("::ffff:192.0.2.1", "192.0.2.1"),
+        ("2001:db8:1:2::1", "2001:db8:1:2::/64"),
+        ("2001:db8:1:2:ffff:ffff:ffff:ffff", "2001:db8:1:2::/64"),
+    ],
+)
+def test_rate_limit_ip(ip, expected):
+    from client_identity import rate_limit_ip
+
+    assert rate_limit_ip(ip) == expected
+
+
+def test_same_ipv6_64_shares_one_rate_key(monkeypatch):
+    from client_identity import railway_rate_ip
+
+    monkeypatch.setattr(client_identity, "_missing_header_warned", True)
+    first = railway_rate_ip(real_ip(b"2001:db8:1:2::1"))
+    assert first == railway_rate_ip(real_ip(b"2001:db8:1:2::1e"))
+    assert first == railway_rate_ip(real_ip(b"2001:0db8:0001:0002:abcd:1234:5678:9abc"))
+    assert first != railway_rate_ip(real_ip(b"2001:db8:1:3::1"))
+
+
+def test_ipv4_mapped_ipv6_shares_the_ipv4_rate_key(monkeypatch):
+    from client_identity import railway_rate_ip
+
+    monkeypatch.setattr(client_identity, "_missing_header_warned", True)
+    assert railway_rate_ip(real_ip(b"::ffff:192.0.2.1")) == railway_rate_ip(real_ip(b"192.0.2.1")) == "192.0.2.1"
+    assert railway_rate_ip(real_ip(b"192.0.2.1")) != railway_rate_ip(real_ip(b"192.0.2.2"))
+
+
+def test_missing_real_ip_has_no_rate_ip(monkeypatch):
+    from client_identity import railway_rate_ip
+
+    monkeypatch.setattr(client_identity, "_missing_header_warned", True)
+    assert railway_rate_ip([CDN]) is None
+    assert railway_rate_ip(real_ip(b"bogus")) is None
+
+
+def test_admin_login_ip_bucket_covers_the_ipv6_64(monkeypatch):
+    from auth import RateIdentity
+
+    monkeypatch.setattr(client_identity, "_missing_header_warned", True)
+    secret = b"r" * 32
+    a = RateIdentity.from_headers(secret, real_ip(b"2001:db8:1:2::1")).ip
+    assert a is not None
+    assert a == RateIdentity.from_headers(secret, real_ip(b"2001:db8:1:2::1e")).ip
+    assert a != RateIdentity.from_headers(secret, real_ip(b"2001:db8:1:3::1")).ip
+    mapped = RateIdentity.from_headers(secret, real_ip(b"::ffff:192.0.2.1")).ip
+    assert mapped == RateIdentity.from_headers(secret, real_ip(b"192.0.2.1")).ip
+
+
+def test_app_rate_ip_for_cli_agent_canvas_forum_limits_is_the_64(monkeypatch):
+    from starlette.requests import Request
+
+    import app
+
+    monkeypatch.setattr(client_identity, "_missing_header_warned", True)
+
+    def request(ip: bytes) -> Request:
+        return Request({"type": "http", "method": "POST", "path": "/", "headers": [(b"x-real-ip", ip)]})
+
+    assert app.trusted_client_ip(request(b"2001:db8:1:2::1")) == "2001:db8:1:2::/64"
+    assert app.trusted_client_ip(request(b"2001:db8:1:2::1e")) == "2001:db8:1:2::/64"
+    assert app.trusted_client_ip(request(b"::ffff:192.0.2.1")) == "192.0.2.1"
+    assert app.trusted_client_ip(request(b"198.51.100.7")) == "198.51.100.7"

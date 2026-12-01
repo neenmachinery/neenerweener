@@ -1,4 +1,5 @@
 import functools
+import io
 import os
 import posixpath
 import re
@@ -6,7 +7,6 @@ from pathlib import Path
 
 from fastapi import APIRouter, HTTPException
 from fastapi.responses import FileResponse
-from pygments import highlight as pygments_highlight
 from pygments.formatters import HtmlFormatter
 from pygments.lexers import TextLexer, get_lexer_for_filename
 from pygments.util import ClassNotFound
@@ -33,11 +33,29 @@ def contained_file(root: Path, path: str) -> Path | None:
         return None
 
 
-def project_root(project: str) -> Path:
+def is_project(project: str) -> bool:
+    """Whether CODE_DIR/project is a real project directory: a valid name, not a symlink, directly inside CODE_DIR."""
+    if not PROJECT.fullmatch(project):
+        return False
     root = CODE_DIR / project
-    if not PROJECT.fullmatch(project) or not root.is_dir():
+    try:
+        return not root.is_symlink() and root.is_dir() and root.resolve().parent == CODE_DIR.resolve()
+    except OSError:
+        return False
+
+
+def project_names() -> list[str]:
+    try:
+        entries = list(CODE_DIR.iterdir()) if CODE_DIR.is_dir() else []
+    except OSError:
+        return []
+    return sorted(path.name for path in entries if is_project(path.name))
+
+
+def project_root(project: str) -> Path:
+    if not is_project(project):
         raise HTTPException(404, "project not found")
-    return root.resolve()
+    return (CODE_DIR / project).resolve()
 
 
 def project_file(project: str, path: str) -> Path:
@@ -116,16 +134,61 @@ def get_code_file(project: str, path: str):
         code = None
     if code is None or "\0" in code:  # NUL: git's binary check, catches ASCII-only data files
         return {"path": path, "binary": True}
+    return {"path": path, "html": "".join(f'<span class="line">{line}</span>\n' for line in highlighted_lines(file.name, code))}
+
+
+def highlighted_lines(name: str, code: str) -> list[str]:
+    """One HTML line per line of code, numbered as /code-raw and editors number them: split on \\n only (CRLF counts as one
+    line end), and a final newline adds no empty line."""
     try:
-        lexer = get_lexer_for_filename(file.name, code)
+        lexer = get_lexer_for_filename(name, code)
     except ClassNotFound:
         lexer = TextLexer()
-    # Pygments closes its spans at each line end, so every line can be wrapped for CSS line numbers.
-    lines = pygments_highlight(code, lexer, HtmlFormatter(nowrap=True)).splitlines()
-    return {"path": path, "html": "".join(f'<span class="line">{line}</span>\n' for line in lines)}
+    text = code.replace("\r\n", "\n")
+    if not text.endswith("\n"):
+        text += "\n"
+    # get_tokens would strip leading and trailing blank lines and turn a lone \r into a line break, so lex the text as is.
+    tokens = [(token, value) for _, token, value in lexer.get_tokens_unprocessed(text)]
+    if "".join(value for _, value in tokens) != text:  # a lexer that rewrites its input (RobotFramework splits on \x0c and U+2028)
+        tokens = [(token, value) for _, token, value in TextLexer().get_tokens_unprocessed(text)]
+    out = io.StringIO()
+    # Pygments closes its spans at each \n, so every line can be wrapped for CSS line numbers.
+    HtmlFormatter(nowrap=True).format(tokens, out)
+    # An HTML parser would read a lone \r as a line break; &#13; keeps it inside its line.
+    return out.getvalue().replace("\r", "&#13;").split("\n")[:-1]
+
+
+# Only images keep their own type. Anything else served with a guessed type (text/html, text/javascript, ...)
+# could be loaded as a script or page on the site origin, e.g. by README raw HTML.
+RAW_IMAGE_TYPES = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".gif": "image/gif",
+    ".webp": "image/webp",
+    ".avif": "image/avif",
+    ".ico": "image/x-icon",
+    ".svg": "image/svg+xml",
+}
+
+
+def raw_media_type(file: Path) -> str:
+    image = RAW_IMAGE_TYPES.get(file.suffix.lower())
+    if image:
+        return image
+    try:
+        text = file.read_bytes().decode("utf-8")
+    except UnicodeDecodeError:
+        return "application/octet-stream"
+    return "application/octet-stream" if "\0" in text else "text/plain; charset=utf-8"
 
 
 @router.api_route("/code-raw/{project}/{path:path}", methods=["GET", "HEAD"])
 def get_code_raw(project: str, path: str):
-    # sandbox: a raw SVG or HTML file opened directly cannot run scripts on the site origin.
-    return FileResponse(project_file(project, path), headers={"Content-Security-Policy": "sandbox"})
+    file = project_file(project, path)
+    # sandbox: a raw SVG opened directly cannot run scripts on the site origin; nosniff keeps the types above binding.
+    return FileResponse(
+        file,
+        media_type=raw_media_type(file),
+        headers={"Content-Security-Policy": "sandbox", "X-Content-Type-Options": "nosniff"},
+    )
