@@ -28,8 +28,30 @@ dollarmath_plugin(md, allow_digits=False)
 md.core.ruler.after("inline", "heading_anchors", add_heading_anchors)
 
 
+def image_alt_text(state) -> None:
+    # renderInlineAsText skips several inline token types. Only normalize image children.
+    def join(children) -> None:
+        for child in children or []:
+            if child.type in {"text_special", "code_inline", "html_inline", "math_inline"}:
+                child.type = "text"
+            elif child.type in {"hardbreak", "softbreak"}:
+                child.type = "text"
+                child.content = " "
+            elif child.type == "image":
+                join(child.children)
+
+    for token in state.tokens:
+        if token.type == "inline":
+            for child in token.children or []:
+                if child.type == "image":
+                    join(child.children)
+
+
+md.core.ruler.after("text_join", "image_alt_text", image_alt_text)
+
+
 # A paragraph holding only an image with a title, ![alt](src "caption"), becomes a figure with that caption.
-CAPTIONED = re.compile(r'<p>(<img [^>]*?title="([^"]*)"[^>]*>)</p>')
+CAPTIONED = re.compile(r'<p>(<img\s(?:[^>]*?\s)?title="([^"]*)"[^>]*>)</p>')
 
 
 def caption_figures(html: str) -> str:

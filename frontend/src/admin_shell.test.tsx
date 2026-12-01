@@ -92,7 +92,8 @@ test("signed out, a deep link shows sign in without nav, then the requested page
   await render("/admin/profile", server({ signedIn: false }));
   expect(h1s()).toEqual(["admin"]);
   expect(visible("h2").map((h) => h.textContent)).toEqual(["sign in"]);
-  expect(document.querySelector("nav")).toBeNull();
+  // Only the site links in the footer; no admin nav.
+  expect(document.querySelector('nav:not([aria-label="site"])')).toBeNull();
   expect(document.title).toBe("sign in · admin");
   const password = document.querySelector<HTMLInputElement>("#password")!;
   password.value = "fixture";
